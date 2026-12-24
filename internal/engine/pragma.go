@@ -13,19 +13,38 @@ import (
 // metaUserVersion is the header meta slot of PRAGMA user_version.
 const metaUserVersion = 3
 
+// noPragmas are settings of SQLite that BangDB has no use for: reading them
+// gives nothing, and setting them is accepted so that programs written for
+// SQLite keep working.
+var noPragmas = map[string]bool{"analysis_limit": true, "auto_vacuum": true, "automatic_index": true, "busy_timeout": true,
+	"cache_size": true, "cache_spill": true, "case_sensitive_like": true, "cell_size_check": true, "checkpoint_fullfsync": true,
+	"fullfsync": true, "ignore_check_constraints": true, "incremental_vacuum": true, "journal_size_limit": true,
+	"legacy_alter_table": true, "locking_mode": true, "mmap_size": true, "optimize": true, "query_only": true,
+	"read_uncommitted": true, "recursive_triggers": true, "reverse_unordered_selects": true, "secure_delete": true,
+	"shrink_memory": true, "soft_heap_limit": true, "synchronous": true, "temp_store": true, "threads": true,
+	"trusted_schema": true, "wal_autocheckpoint": true, "wal_checkpoint": true, "writable_schema": true}
+
+// refusedPragmas may not be turned on: ignoring them would change what a
+// program relies on.
+var refusedPragmas = map[string]bool{"case_sensitive_like": true, "ignore_check_constraints": true, "query_only": true, "writable_schema": true}
+
 // pragma runs PRAGMA statements, mostly as in SQLite:
 //
 //	user_version [= n]    schema version kept for the application (migrations)
 //	table_list            tables and views with their storage kind
-//	table_info(t)         columns of t
+//	table_info(t)         columns of t (table_xinfo: with hidden ones)
 //	index_list(t)         indexes of t
-//	index_info(i)         columns of index i
+//	index_info(i)         columns of index i (index_xinfo: with collation)
+//	foreign_key_list(t)   foreign keys of t
 //	schema [(name)]       the CREATE statements of everything (or of one table
 //	                      with its indexes and triggers, or one view)
-//	integrity_check       "ok" or the problems found
-//	foreign_keys [= on]   always on (1)
-//	journal_mode [= wal]  always "wal"
-//	page_count, page_size
+//	integrity_check       "ok" or the problems found (also quick_check)
+//	foreign_key_check [(t)]     rows without a parent
+//	foreign_keys [= on]         always on (1)
+//	defer_foreign_keys [= on]   check foreign keys at COMMIT in this transaction
+//	journal_mode [= wal]        always "wal"
+//	page_count, page_size, encoding, data_version
+//	collation_list, database_list, function_list, pragma_list
 func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 	one := func(name string, v any) (Result, error) {
 		return Result{Columns: []string{name}, Rows: [][]any{{v}}}, nil
@@ -34,13 +53,26 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 		if st.Value == nil {
 			return nil, fmt.Errorf("bangdb: PRAGMA %s needs an argument", st.Name)
 		}
-		f, err := (&compiler{}).compile(st.Value)
+		f, err := (&compiler{x: x}).compile(st.Value)
 		if err != nil {
 			return nil, err
 		}
-		return f(&env{args: x.args})
+		return f(x.newEnv(0))
 	}
+	list := func() Result { return Result{Columns: pragmaColumns[st.Name]} }
 	setting := st.Value != nil && !st.Call
+	if noPragmas[st.Name] {
+		if refusedPragmas[st.Name] && st.Value != nil {
+			v, err := arg()
+			if err != nil {
+				return Result{}, err
+			}
+			if on, _ := pragmaBool(v); on {
+				return Result{}, fmt.Errorf("bangdb: PRAGMA %s is not supported", st.Name)
+			}
+		}
+		return Result{}, nil
+	}
 	switch st.Name {
 	case "user_version":
 		if !setting {
@@ -67,15 +99,27 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 			}
 		}
 		return one("foreign_keys", int64(1))
+	case "defer_foreign_keys":
+		if setting {
+			v, err := arg()
+			if err != nil {
+				return Result{}, err
+			}
+			x.tx.deferAllFKs, _ = pragmaBool(v)
+			return Result{}, nil
+		}
+		return one("defer_foreign_keys", boolInt(x.tx != nil && x.tx.deferAllFKs))
 	case "journal_mode":
 		return one("journal_mode", "wal") // the only mode; setting another is ignored, as SQLite reports
+	case "encoding":
+		return one("encoding", "UTF-8")
 	case "page_size":
 		return one("page_size", int64(pager.PageSize))
 	case "page_count":
 		return one("page_count", int64(x.v.PageCount()))
-	case "integrity_check":
+	case "integrity_check", "quick_check":
 		problems := x.integrityCheck()
-		res := Result{Columns: []string{"integrity_check"}}
+		res := Result{Columns: []string{st.Name}}
 		if len(problems) == 0 {
 			res.Rows = [][]any{{"ok"}}
 		}
@@ -92,44 +136,18 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 			}
 			want, _ = v.(string)
 		}
-		res := Result{Columns: []string{"type", "name", "tbl_name", "sql"}}
-		add := func(typ, name, table, sql string) {
-			if want == "" || strings.EqualFold(want, name) || strings.EqualFold(want, table) {
-				res.Rows = append(res.Rows, []any{typ, name, table, sql})
+		res := list()
+		for _, o := range x.schemaObjects(false) {
+			if want == "" || strings.EqualFold(want, o.name) || strings.EqualFold(want, o.table) {
+				res.Rows = append(res.Rows, []any{o.typ, o.name, o.table, o.sql})
 			}
-		}
-		tables := x.cat.TableNames()
-		sort.Strings(tables)
-		for _, n := range tables {
-			t := x.cat.table(n)
-			cl := x.cat.closure(n)
-			if cl != nil {
-				add("closure", t.Name, cl.Source, x.cat.DescribeClosure(n))
-			} else {
-				add("table", t.Name, t.Name, t.createSQL())
-			}
-			ixs := append([]*Index(nil), t.indexes...)
-			sort.Slice(ixs, func(i, j int) bool { return ixs[i].Name < ixs[j].Name })
-			for _, ix := range ixs {
-				if !ix.Auto && (cl == nil || !strings.EqualFold(ix.Name, cl.DesIndex)) {
-					add("index", ix.Name, t.Name, ix.createSQL())
-				}
-			}
-		}
-		views := x.cat.ViewNames()
-		sort.Strings(views)
-		for _, n := range views {
-			add("view", x.cat.view(n).Name, x.cat.view(n).Name, x.cat.DescribeView(n))
-		}
-		for _, n := range x.cat.TriggerNames() {
-			add("trigger", n, x.cat.trigger(n).Table, x.cat.DescribeTrigger(n))
 		}
 		if want != "" && len(res.Rows) == 0 {
 			return Result{}, fmt.Errorf("bangdb: no such table or view: %s", want)
 		}
 		return res, nil
 	case "table_list":
-		res := Result{Columns: []string{"name", "type", "kind", "ncol"}}
+		res := list()
 		for _, n := range x.cat.TableNames() {
 			t := x.cat.table(n)
 			res.Rows = append(res.Rows, []any{t.Name, "table", kindName(t.Store), int64(len(t.Columns))})
@@ -140,23 +158,55 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 		}
 		sort.Slice(res.Rows, func(i, j int) bool { return res.Rows[i][0].(string) < res.Rows[j][0].(string) })
 		return res, nil
-	case "table_info", "index_list":
+	case "table_info", "table_xinfo", "index_list", "foreign_key_list":
 		v, err := arg()
 		if err != nil {
 			return Result{}, err
 		}
 		name, _ := v.(string)
 		t := x.cat.table(name)
-		if t == nil {
-			if st.Name == "table_info" && x.cat.view(name) != nil {
-				return x.viewInfo(name)
+		if view := x.cat.view(name); t == nil && view != nil {
+			if t, err = x.viewShape(view); err != nil {
+				return Result{}, err
 			}
+		}
+		if t == nil {
 			return Result{}, fmt.Errorf("bangdb: no such table: %v", v)
 		}
-		if st.Name == "table_info" {
+		switch st.Name {
+		case "table_info":
 			return tableInfo(t), nil
+		case "table_xinfo":
+			res := tableInfo(t)
+			res.Columns = pragmaColumns[st.Name]
+			for i, c := range t.Columns {
+				hidden := int64(0)
+				if c.Generated != "" {
+					hidden = 3 // as SQLite marks a STORED generated column
+				}
+				res.Rows[i] = append(res.Rows[i], hidden)
+			}
+			return res, nil
+		case "foreign_key_list":
+			res := list()
+			action := func(s string) string {
+				if s == "" {
+					return "NO ACTION"
+				}
+				return s
+			}
+			for i, fk := range t.ForeignKeys {
+				for k, c := range fk.Columns {
+					var to any
+					if k < len(fk.RefColumns) {
+						to = fk.RefColumns[k]
+					}
+					res.Rows = append(res.Rows, []any{int64(i), int64(k), fk.RefTable, c, to, action(fk.OnUpdate), action(fk.OnDelete), "NONE"})
+				}
+			}
+			return res, nil
 		}
-		res := Result{Columns: []string{"seq", "name", "unique", "origin", "partial"}}
+		res := list()
 		ixs := append([]*Index(nil), t.indexes...)
 		sort.Slice(ixs, func(i, j int) bool { return ixs[i].Name < ixs[j].Name })
 		for i, ix := range ixs {
@@ -167,10 +217,10 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 					origin = "pk"
 				}
 			}
-			res.Rows = append(res.Rows, []any{int64(i), ix.Name, boolInt(ix.Unique), origin, int64(0)})
+			res.Rows = append(res.Rows, []any{int64(i), ix.Name, boolInt(ix.Unique), origin, boolInt(ix.Where != "")})
 		}
 		return res, nil
-	case "index_info":
+	case "index_info", "index_xinfo":
 		v, err := arg()
 		if err != nil {
 			return Result{}, err
@@ -181,13 +231,89 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 			return Result{}, fmt.Errorf("bangdb: no such index: %v", v)
 		}
 		t := x.cat.table(ix.Table)
-		res := Result{Columns: []string{"seqno", "cid", "name"}}
+		res := list()
 		for i, c := range ix.cols {
-			if c < 0 { // an expression, as SQLite reports it
-				res.Rows = append(res.Rows, []any{int64(i), int64(-2), nil})
+			row := []any{int64(i), int64(-2), nil} // an expression, as SQLite reports it
+			if c >= 0 {
+				row = []any{int64(i), int64(c), t.Columns[c].Name}
+			}
+			if st.Name == "index_xinfo" {
+				coll := ix.colls[i]
+				if coll == "" {
+					coll = "BINARY"
+				}
+				row = append(row, int64(0), coll, int64(1))
+			}
+			res.Rows = append(res.Rows, row)
+		}
+		if st.Name == "index_xinfo" { // the rowid ends every entry
+			res.Rows = append(res.Rows, []any{int64(len(ix.cols)), int64(-1), nil, int64(0), "BINARY", int64(0)})
+		}
+		return res, nil
+	case "foreign_key_check":
+		var tables []string
+		if st.Value != nil {
+			v, err := arg()
+			if err != nil {
+				return Result{}, err
+			}
+			name, _ := v.(string)
+			if x.cat.table(name) == nil {
+				return Result{}, fmt.Errorf("bangdb: no such table: %v", v)
+			}
+			tables = []string{name}
+		} else {
+			tables = x.cat.TableNames()
+			sort.Strings(tables)
+		}
+		res := list()
+		for _, name := range tables {
+			t := x.cat.table(name)
+			if len(t.ForeignKeys) == 0 {
 				continue
 			}
-			res.Rows = append(res.Rows, []any{int64(i), int64(c), t.Columns[c].Name})
+			err := x.scanAll(t, func(rowid int64, row []any) (bool, error) {
+				for i := range t.ForeignKeys {
+					fk := &t.ForeignKeys[i]
+					ok, err := x.hasParent(t, fk, row)
+					if err != nil {
+						return false, err
+					}
+					if !ok {
+						res.Rows = append(res.Rows, []any{t.Name, rowid, fk.RefTable, int64(i)})
+					}
+				}
+				return true, nil
+			})
+			if err != nil {
+				return Result{}, err
+			}
+		}
+		return res, nil
+	case "collation_list":
+		res := list()
+		for i, name := range []string{"BINARY", "NOCASE", "RTRIM"} {
+			res.Rows = append(res.Rows, []any{int64(i), name})
+		}
+		return res, nil
+	case "database_list":
+		res := list()
+		res.Rows = [][]any{{int64(0), "main", ""}}
+		return res, nil
+	case "function_list":
+		res := list()
+		res.Rows = x.functionList()
+		return res, nil
+	case "pragma_list":
+		res := list()
+		var names []string
+		for name := range pragmaColumns {
+			names = append(names, name)
+		}
+		names = append(names, "defer_foreign_keys", "encoding", "foreign_keys", "journal_mode", "quick_check")
+		sort.Strings(names)
+		for _, name := range names {
+			res.Rows = append(res.Rows, []any{name})
 		}
 		return res, nil
 	}
@@ -217,14 +343,6 @@ func tableInfo(t *Table) Result {
 	return res
 }
 
-func (x *execCtx) viewInfo(name string) (Result, error) {
-	t, _, _, err := x.viewTable(x.cat.view(name), name)
-	if err != nil {
-		return Result{}, err
-	}
-	return tableInfo(t), nil
-}
-
 func boolInt(b bool) int64 {
 	if b {
 		return 1
@@ -238,7 +356,7 @@ func pragmaBool(v any) (bool, bool) {
 		return x != 0, true
 	case string:
 		switch strings.ToLower(x) {
-		case "on", "true", "yes", "1":
+		case "on", "true", "yes", "full", "1":
 			return true, true
 		case "off", "false", "no", "0":
 			return false, true

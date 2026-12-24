@@ -49,7 +49,7 @@ func TestSubqueries(t *testing.T) {
 	for _, q := range []string{
 		`SELECT (SELECT id, name FROM users)`,
 		`SELECT * FROM users WHERE id IN (SELECT id, name FROM users)`,
-		`SELECT * FROM (SELECT 1)`, // derived table needs an alias
+		`SELECT * FROM (SELECT 1, 2) WHERE nope = 1`,
 	} {
 		if _, err := db.Query(q); err == nil {
 			t.Errorf("%s: expected error", q)

@@ -61,7 +61,7 @@ func TestTriggers(t *testing.T) {
 	for q, want := range map[string]string{
 		"CREATE TRIGGER acct_upd AFTER INSERT ON acct BEGIN SELECT 1; END":    "already exists",
 		"CREATE TRIGGER x AFTER INSERT ON nope BEGIN SELECT 1; END":           "no such table",
-		"CREATE TRIGGER x INSTEAD OF INSERT ON acct BEGIN SELECT 1; END":      "not supported",
+		"CREATE TRIGGER x INSTEAD OF INSERT ON acct BEGIN SELECT 1; END":      "it is not a view",
 		"CREATE TRIGGER x AFTER INSERT ON acct BEGIN CREATE TABLE y (a); END": "trigger body",
 		"CREATE TRIGGER x AFTER UPDATE OF nope ON acct BEGIN SELECT 1; END":   "no such column",
 		"DROP TRIGGER nope":                   "no such trigger",

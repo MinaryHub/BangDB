@@ -65,6 +65,10 @@ var (
 	ErrTxDone = engine.ErrTxDone
 )
 
+// Aggregate computes one group of an application's aggregate function; see
+// DB.CreateAggregate.
+type Aggregate = engine.Aggregate
+
 // DB is a database handle, safe for concurrent use by multiple goroutines.
 type DB struct{ e *engine.DB }
 
@@ -83,6 +87,32 @@ func OpenWithOptions(path string, opts *Options) (*DB, error) {
 
 // Close closes the database.
 func (db *DB) Close() error { return db.e.Close() }
+
+// CreateFunction adds an SQL function implemented in Go to this DB (functions
+// are not stored in the file):
+//
+//	db.CreateFunction("slug", 1, func(args []any) (any, error) {
+//		s, _ := args[0].(string)
+//		return strings.ReplaceAll(strings.ToLower(s), " ", "-"), nil
+//	})
+//	db.Query(`SELECT slug(title) FROM posts`)
+//
+// nArgs is the number of arguments, -1 for any. The arguments are nil, int64,
+// float64, string, []byte or Decimal and must not be modified; fn may return
+// any type that a parameter may have, and must be safe for concurrent use. A
+// nil fn removes the function. Built-in functions cannot be replaced, and
+// functions of the application cannot be used in CHECK constraints,
+// generated columns and indexes, which have to work without it.
+func (db *DB) CreateFunction(name string, nArgs int, fn func(args []any) (any, error)) error {
+	return db.e.CreateFunction(name, nArgs, fn)
+}
+
+// CreateAggregate adds an aggregate function implemented in Go, which also
+// works as a window function. start begins the computation of a group. See
+// CreateFunction for the arguments and the rules.
+func (db *DB) CreateAggregate(name string, nArgs int, start func() Aggregate) error {
+	return db.e.CreateAggregate(name, nArgs, start)
+}
 
 // Exec executes one or more ';'-separated statements. Each statement outside
 // an explicit transaction is atomic and durable when Exec returns.

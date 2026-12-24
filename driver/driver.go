@@ -151,6 +151,11 @@ type tx struct{ c *conn }
 
 func (t *tx) Commit() error {
 	_, err := t.c.c.Exec("COMMIT")
+	if err != nil && t.c.c.InTx() {
+		// A deferred foreign key does not hold. database/sql regards the
+		// transaction as finished either way.
+		t.c.c.Exec("ROLLBACK")
+	}
 	return err
 }
 

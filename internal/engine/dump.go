@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,7 +25,7 @@ import (
 // dump is consistent. Load it with ImportSQL (or by executing it).
 func (db *DB) Dump(ctx context.Context, w io.Writer) error {
 	bw := bufio.NewWriterSize(w, 64<<10)
-	_, err := db.read(ctx, func(x *execCtx) (Result, error) { return Result{}, x.dump(bw) }, nil)
+	_, err := db.read(ctx, nil, func(x *execCtx) (Result, error) { return Result{}, x.dump(bw) }, nil)
 	if err != nil {
 		return err
 	}
@@ -70,7 +69,7 @@ func (x *execCtx) dump(w *bufio.Writer) error {
 				if i > 0 {
 					w.WriteByte(',')
 				}
-				w.WriteString(sqlLiteral(row[c]))
+				w.WriteString(value.Quote(row[c]))
 			}
 			_, err := w.WriteString(");\n")
 			return err == nil, err
@@ -85,7 +84,7 @@ func (x *execCtx) dump(w *bufio.Writer) error {
 				return err
 			}
 			if hw > last {
-				fmt.Fprintf(w, "INSERT INTO sqlite_sequence VALUES(%s,%d);\n", sqlLiteral(t.Name), hw)
+				fmt.Fprintf(w, "INSERT INTO sqlite_sequence VALUES(%s,%d);\n", value.Quote(t.Name), hw)
 			}
 		}
 	}
@@ -147,37 +146,6 @@ func dumpOrder(c *Catalog) []*Table {
 	return out
 }
 
-// sqlLiteral formats v as an SQL literal that reads back as the same value.
-func sqlLiteral(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return "NULL"
-	case int64:
-		return strconv.FormatInt(x, 10)
-	case float64:
-		switch {
-		case math.IsInf(x, 1):
-			return "9e999"
-		case math.IsInf(x, -1):
-			return "-9e999"
-		case math.IsNaN(x):
-			return "NULL"
-		}
-		s := strconv.FormatFloat(x, 'g', -1, 64)
-		if !strings.ContainsAny(s, ".eEn") {
-			s += ".0"
-		}
-		return s
-	case string:
-		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
-	case []byte:
-		return "X'" + hex.EncodeToString(x) + "'"
-	case value.Decimal:
-		return "'" + x.String() + "'" // text keeps every digit; the column type converts it
-	}
-	return "'" + strings.ReplaceAll(value.Format(v), "'", "''") + "'"
-}
-
 // ---- SQL import ----
 
 // ImportResult describes an import.
@@ -232,20 +200,11 @@ func (db *DB) ImportSQL(ctx context.Context, r io.Reader) (ImportResult, error) 
 }
 
 type importer struct {
-	tx  *Tx
-	ctx context.Context
-	res *ImportResult
-	// Statements waiting for a table: CREATE TABLEs whose referenced table
-	// does not exist yet, with the statements that use them, and CREATE
-	// VIEWs that failed (they are retried at the end).
-	waiting  []*waitingTable
-	views    []string
+	tx       *Tx
+	ctx      context.Context
+	res      *ImportResult
+	views    []string // CREATE VIEWs that failed; retried at the end
 	triggers []string
-}
-
-type waitingTable struct {
-	name  string   // the table being created (lower case)
-	stmts []string // its CREATE TABLE, then statements on it
 }
 
 func (im *importer) statement(text string) error {
@@ -284,32 +243,10 @@ func (im *importer) statement(text string) error {
 		if strings.HasPrefix(strings.ToLower(target), "sqlite_") {
 			return im.sqliteTable(text)
 		}
-		if w := im.waitingFor(target); w != nil {
-			w.stmts = append(w.stmts, text)
-			return nil
-		}
 	}
 	n, err := im.exec(text)
-	var ref *unknownRefError
-	if errors.As(err, &ref) && len(words) > 2 && words[1] == "TABLE" {
-		// Created before the table it references: wait for that table.
-		name := words[2]
-		if name == "IF" {
-			if w := sql.LeadingWords(text, 6); len(w) == 6 {
-				name = w[5]
-			}
-		}
-		im.waiting = append(im.waiting, &waitingTable{name: strings.ToLower(name), stmts: []string{text}})
-		return nil
-	}
-	if err != nil {
-		return err
-	}
 	im.res.Rows += n
-	if len(words) > 1 && words[0] == "CREATE" && words[1] == "TABLE" {
-		return im.retry()
-	}
-	return nil
+	return err
 }
 
 func (im *importer) skip(text string) {
@@ -350,54 +287,7 @@ func (im *importer) exec(text string) (int64, error) {
 	return n, nil
 }
 
-// waitingFor returns the waiting table named name, if any.
-func (im *importer) waitingFor(name string) *waitingTable {
-	name = strings.ToLower(name)
-	for _, w := range im.waiting {
-		if w.name == name {
-			return w
-		}
-	}
-	return nil
-}
-
-// retry runs the waiting tables whose referenced tables now exist.
-func (im *importer) retry() error {
-	for progress := true; progress; {
-		progress = false
-		for i := 0; i < len(im.waiting); i++ {
-			w := im.waiting[i]
-			_, err := im.exec(w.stmts[0])
-			var ref *unknownRefError
-			if errors.As(err, &ref) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			im.waiting = append(im.waiting[:i], im.waiting[i+1:]...)
-			i--
-			progress = true
-			for _, s := range w.stmts[1:] {
-				n, err := im.exec(s)
-				if err != nil {
-					return err
-				}
-				im.res.Rows += n
-			}
-		}
-	}
-	return nil
-}
-
 func (im *importer) finish() error {
-	if err := im.retry(); err != nil {
-		return err
-	}
-	if len(im.waiting) > 0 {
-		_, err := im.exec(im.waiting[0].stmts[0])
-		return fmt.Errorf("bangdb: import: table %s: %w", im.waiting[0].name, err)
-	}
 	for len(im.views) > 0 {
 		var failed []string
 		var lastErr error
@@ -434,7 +324,7 @@ func (im *importer) sqliteTable(text string) error {
 		im.skip(text)
 		return nil
 	}
-	x := &execCtx{v: im.tx.v, cat: im.tx.cat, tx: im.tx, ctx: im.ctx}
+	x := im.tx.newExec(im.ctx, nil)
 	for _, row := range ins.Rows {
 		if len(row) != 2 {
 			return errors.New("sqlite_sequence rows have two values")
@@ -497,7 +387,7 @@ func stripTableOptions(text string) string {
 
 // checkForeignKeys verifies every row of every table with foreign keys.
 func (tx *Tx) checkForeignKeys() error {
-	x := &execCtx{v: tx.v, cat: tx.cat, tx: tx, ctx: context.Background()}
+	x := tx.newExec(context.Background(), nil)
 	names := tx.cat.TableNames()
 	sort.Strings(names)
 	for _, n := range names {
@@ -507,7 +397,7 @@ func (tx *Tx) checkForeignKeys() error {
 		}
 		var bad error
 		err := x.rows(t).Scan(store.MinRowid, store.MaxRowid, false, func(rowid int64, row []any) (bool, error) {
-			if err := x.checkParents(t, padRow(t, row), nil); err != nil {
+			if err := x.checkRowParents(t, padRow(t, row)); err != nil {
 				bad = fmt.Errorf("bangdb: import: table %s row %d: %w", t.Name, rowid, err)
 				return false, nil
 			}
@@ -724,7 +614,7 @@ func init() {
 		if a[0] == nil {
 			return nil, nil
 		}
-		for _, r := range value.Format(a[0]) {
+		for _, r := range value.ToString(a[0]) {
 			return int64(r), nil
 		}
 		return nil, nil
@@ -736,14 +626,14 @@ func init() {
 		case []byte:
 			return strings.ToUpper(hex.EncodeToString(x)), nil
 		default:
-			return strings.ToUpper(hex.EncodeToString([]byte(value.Format(x)))), nil
+			return strings.ToUpper(hex.EncodeToString([]byte(value.ToString(x)))), nil
 		}
 	}, nil}
 	scalarFuncs["UNHEX"] = scalarFunc{1, 1, func(a []any) (any, error) {
 		if a[0] == nil {
 			return nil, nil
 		}
-		b, err := hex.DecodeString(value.Format(a[0]))
+		b, err := hex.DecodeString(value.ToString(a[0]))
 		if err != nil {
 			return nil, nil
 		}

@@ -169,23 +169,23 @@ func (c *Conn) query(ctx context.Context, src string, args []any, maxRows int) (
 	if err != nil {
 		return nil, err
 	}
-	return c.db.stream(ctx, sel, nargs, maxRows, src, args, nil)
+	return c.db.stream(ctx, c.session, sel, nargs, maxRows, src, args, nil)
 }
 
 // QueryRows is Conn.QueryRows on a fresh session.
 func (db *DB) QueryRows(ctx context.Context, src string, args ...any) (*Rows, error) {
-	return db.Conn().QueryRows(ctx, src, args...)
+	return (&Conn{db: db, session: &db.session}).QueryRows(ctx, src, args...)
 }
 
 // QueryFirst is Conn.QueryFirst.
 func (db *DB) QueryFirst(ctx context.Context, src string, args ...any) (*Rows, error) {
-	return db.Conn().QueryFirst(ctx, src, args...)
+	return (&Conn{db: db, session: &db.session}).QueryFirst(ctx, src, args...)
 }
 
 // stream runs sel on a snapshot. Queries with a small, bounded result (and
 // all of them when maxRows > 0, which stops after that many rows) run
 // synchronously; others produce rows from a goroutine as they are read.
-func (db *DB) stream(ctx context.Context, sel *sql.Select, args []any, maxRows int, src string, rawArgs []any, plans *planCache) (rows *Rows, err error) {
+func (db *DB) stream(ctx context.Context, ses *session, sel *sql.Select, args []any, maxRows int, src string, rawArgs []any, plans *planCache) (rows *Rows, err error) {
 	if plans == nil {
 		plans = &db.plans
 	}
@@ -214,7 +214,8 @@ func (db *DB) stream(ctx context.Context, sel *sql.Select, args []any, maxRows i
 		stopTimeout()
 		return nil, err
 	}
-	x := &execCtx{v: snap.View(), cat: snap.Meta().(*Catalog), args: args, ctx: ctx, spill: db.spill, plans: plans}
+	x := &execCtx{v: snap.View(), cat: snap.Meta().(*Catalog), args: args, ctx: ctx, spill: db.spill, plans: plans,
+		funcs: &db.funcs, session: ses, clock: new(time.Time)}
 	run, err := x.prepareSelect(sel)
 	if err != nil {
 		snap.Release()

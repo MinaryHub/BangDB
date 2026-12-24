@@ -85,6 +85,9 @@ type remoteTx struct{ c *remoteConn }
 
 func (t *remoteTx) Commit() error {
 	_, err := t.c.c.Exec(context.Background(), "COMMIT")
+	if err != nil && t.c.c.InTx() { // see tx.Commit
+		t.c.c.Exec(context.Background(), "ROLLBACK")
+	}
 	return err
 }
 

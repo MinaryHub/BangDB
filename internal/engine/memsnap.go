@@ -237,7 +237,7 @@ func (db *DB) restoreMemory(data []byte) error {
 			tx.Rollback()
 		}
 	}()
-	x := &execCtx{v: tx.v, cat: tx.cat, tx: tx, ctx: context.Background()}
+	x := tx.newExec(context.Background(), nil)
 	r := bytes.NewReader(payload)
 	uv := func() uint64 { v, _ := binary.ReadUvarint(r); return v }
 	ntables := uv()

@@ -21,7 +21,10 @@ import (
 type Type string
 
 const (
-	Any     Type = "ANY"
+	Any Type = "ANY"
+
+	// Unknown is the type of an expression that is not a column.
+	Unknown Type = "?"
 	Integer Type = "INTEGER"
 	Real    Type = "REAL"
 	Text    Type = "TEXT"
@@ -55,7 +58,12 @@ func ParseType(name string) Type {
 // Normalize converts common Go types to canonical value types.
 func Normalize(v any) (any, error) {
 	switch x := v.(type) {
-	case nil, int64, float64, string, []byte, Decimal:
+	case float64:
+		if math.IsNaN(x) {
+			return nil, nil // not a number: NULL, as in SQLite
+		}
+		return x, nil
+	case nil, int64, string, []byte, Decimal:
 		return x, nil
 	case int:
 		return int64(x), nil
@@ -82,7 +90,7 @@ func Normalize(v any) (any, error) {
 		}
 		return int64(x), nil
 	case float32:
-		return float64(x), nil
+		return Normalize(float64(x))
 	case bool:
 		if x {
 			return int64(1), nil
@@ -120,8 +128,8 @@ func Coerce(v any, t Type) (any, error) {
 				return int64(x), nil
 			}
 		case string:
-			if i, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil {
-				return i, nil
+			if n, ok := ParseNumber(x); ok {
+				return Coerce(n, Integer)
 			}
 		}
 	case Real:
@@ -133,8 +141,11 @@ func Coerce(v any, t Type) (any, error) {
 		case float64:
 			return x, nil
 		case string:
-			if f, err := strconv.ParseFloat(strings.TrimSpace(x), 64); err == nil {
-				return f, nil
+			switch n, _ := ParseNumber(x); n := n.(type) {
+			case int64:
+				return float64(n), nil
+			case float64:
+				return n, nil
 			}
 		}
 	case Text:
@@ -142,7 +153,7 @@ func Coerce(v any, t Type) (any, error) {
 		case string:
 			return x, nil
 		case int64, float64, Decimal:
-			return Format(x), nil
+			return ToString(x), nil
 		}
 	case Blob:
 		switch x := v.(type) {
@@ -197,6 +208,43 @@ func Format(v any) string {
 	return fmt.Sprint(v)
 }
 
+// ToString converts v (not NULL) to text as SQL does: unlike Format, which is
+// for people, it writes a REAL so that it can be told from an INTEGER (2.0),
+// and takes the bytes of a BLOB as they are.
+func ToString(v any) string {
+	switch x := v.(type) {
+	case float64:
+		return formatReal(x)
+	case []byte:
+		return string(x)
+	}
+	return Format(v)
+}
+
+func formatReal(x float64) string {
+	if math.IsInf(x, 0) {
+		if x > 0 {
+			return "Inf"
+		}
+		return "-Inf"
+	}
+	if x == 0 {
+		return "0.0" // also for -0.0
+	}
+	verb := byte('f')
+	if a := math.Abs(x); a < 1e-4 || a >= 1e17 {
+		verb = 'e'
+	}
+	s := strconv.FormatFloat(x, verb, -1, 64)
+	if !strings.Contains(s, ".") {
+		if i := strings.IndexByte(s, 'e'); i >= 0 {
+			return s[:i] + ".0" + s[i:]
+		}
+		s += ".0"
+	}
+	return s
+}
+
 func rank(v any) int {
 	switch v.(type) {
 	case nil:
@@ -230,10 +278,10 @@ func Compare(a, b any) int {
 		if y, ok := b.(int64); ok {
 			return cmpInt64(x, y)
 		}
-		return cmpFloat(float64(x), b.(float64))
+		return cmpIntFloat(x, b.(float64))
 	case float64:
 		if y, ok := b.(int64); ok {
-			return cmpFloat(x, float64(y))
+			return -cmpIntFloat(y, x)
 		}
 		return cmpFloat(x, b.(float64))
 	case string:
@@ -260,7 +308,7 @@ func cmpDecimal(d Decimal, b any) int {
 		}
 		// Through the float's shortest decimal form, so that a literal
 		// 0.1 (a float) equals DECIMAL 0.10.
-		if f, err := DecimalFromFloat(y); err == nil {
+		if f, ok := exactDecimal(y); ok {
 			return d.Cmp(f)
 		}
 		return d.rat().Cmp(new(big.Rat).SetFloat64(y))
@@ -298,6 +346,24 @@ func cmpFloat(a, b float64) int {
 	return 0
 }
 
+// cmpIntFloat compares exactly, also where a float64 cannot hold i.
+func cmpIntFloat(i int64, f float64) int {
+	const exact = 1 << 53
+	switch {
+	case -exact <= i && i <= exact || math.IsNaN(f):
+		return cmpFloat(float64(i), f)
+	case f >= math.MaxInt64: // 2^63 as a float
+		return -1
+	case f < math.MinInt64:
+		return 1
+	}
+	t := math.Trunc(f)
+	if c := cmpInt64(i, int64(t)); c != 0 {
+		return c
+	}
+	return cmpFloat(t, f)
+}
+
 // Truthy evaluates a value as a SQL boolean: NULL is unknown (nil, false).
 func Truthy(v any) (bool, bool) {
 	switch x := v.(type) {
@@ -310,8 +376,13 @@ func Truthy(v any) (bool, bool) {
 	case Decimal:
 		return x.Unscaled != 0, true
 	case string:
-		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		return err == nil && f != 0, true
+		switch n, _ := ParseNumber(x); n := n.(type) {
+		case int64:
+			return n != 0, true
+		case float64:
+			return n != 0, true
+		}
+		return false, true
 	case []byte:
 		return len(x) > 0, true
 	}
@@ -476,6 +547,28 @@ func AppendKey(b []byte, v any) []byte {
 		return append(b, x.Scale)
 	}
 	panic(fmt.Sprintf("value: cannot key-encode %T", v))
+}
+
+// AppendEqualKey appends a key under which values that compare equal
+// collide, unlike AppendKey, which keeps 1, 1.0 and DECIMAL 1.00 apart.
+func AppendEqualKey(b []byte, v any) []byte {
+	switch x := v.(type) {
+	case float64:
+		if x == math.Trunc(x) {
+			if x >= math.MinInt64 && x < math.MaxInt64 {
+				v = int64(x)
+			}
+		} else if d, ok := exactDecimal(x); ok {
+			v = d.trimmed()
+		}
+	case Decimal:
+		if d := x.trimmed(); d.Scale == 0 {
+			v = d.Unscaled
+		} else {
+			v = d
+		}
+	}
+	return AppendKey(b, v)
 }
 
 // appendEscaped writes 0x00 as 0x00 0xFF and terminates with 0x00 0x01, so

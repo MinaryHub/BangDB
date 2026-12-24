@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/knoxxr/bangdb/internal/btree"
 	"github.com/knoxxr/bangdb/internal/pager"
@@ -28,16 +29,19 @@ type execCtx struct {
 	ctes      *cteScope   // the WITH tables visible to what is being planned
 	curSelect *sql.Select // the SELECT being planned
 
-	fkDepth int          // nesting of foreign key actions and views
+	fkDepth int          // nesting of views and WITH tables
 	spill   *spillConfig // nil: defaults
 
 	// keepJoinOrder disables join reordering while a SELECT whose ORDER BY
 	// and LIMIT may use the first table's order is planned.
 	keepJoinOrder bool
 
+	pushed bool // running a copy of a query with pushed filters
+
 	keyPart []byte // key part of the index entry being visited (covering scans)
 
 	triggerDepth int // nesting of trigger bodies
+	actionDepth  int // nesting of foreign key actions
 
 	closureWrite bool                   // closure maintenance: may write closure tables
 	graphs       map[string]*graphEdges // edge sets read by graph_walk/graph_path in this statement
@@ -46,6 +50,11 @@ type execCtx struct {
 	lastRoot  uint32
 	lastRows  store.TableStore
 	plans     *planCache // nil: no plan reuse
+
+	funcs   *funcRegistry            // the application's functions
+	session *session                 // for last_insert_rowid() and changes()
+	clock   *time.Time               // the time of the statement, once asked for
+	shared  map[*sql.Select]*subplan // subqueries used as row values
 }
 
 // tick is called once per row visited; every 256 rows it checks whether the
@@ -80,6 +89,13 @@ func (x *execCtx) exec(s sql.Stmt) (Result, error) {
 	if err := x.closureGuard(s); err != nil {
 		return Result{}, err
 	}
+	switch s.(type) {
+	case *sql.DropIndex, *sql.DropTable: // may be what gets rid of the index
+	default:
+		if err := x.refreshIndexes(); err != nil {
+			return Result{}, err
+		}
+	}
 	switch st := s.(type) {
 	case *sql.Insert:
 		defer x.pushCTEs(st.With)()
@@ -112,6 +128,8 @@ func (x *execCtx) exec(s sql.Stmt) (Result, error) {
 		return Result{}, x.closureRenamed(st)
 	case *sql.AlterTableDropColumn:
 		return Result{}, x.dropColumn(st)
+	case *sql.AlterTableAlterColumn:
+		return Result{}, x.alterColumn(st)
 	case *sql.CreateView:
 		return Result{}, x.createView(st)
 	case *sql.DropView:
@@ -126,6 +144,8 @@ func (x *execCtx) exec(s sql.Stmt) (Result, error) {
 		return Result{}, x.dropClosure(st)
 	case *sql.Analyze:
 		return Result{}, x.analyze(st)
+	case *sql.Reindex:
+		return Result{}, x.reindex(st)
 	case *sql.Pragma:
 		return x.pragma(st)
 	}
@@ -136,15 +156,22 @@ func (x *execCtx) exec(s sql.Stmt) (Result, error) {
 // its own (not a trigger body), the closures over the tables it changed are
 // brought up to date.
 func (x *execCtx) afterDML(res Result, err error) (Result, error) {
-	if x.triggerDepth > 0 || x.closureWrite || x.tx == nil {
+	if err == nil && x.session != nil {
+		x.session.changes.Store(res.RowsAffected)
+	}
+	if x.triggerDepth > 0 || x.closureWrite && len(x.tx.fkNow) == 0 {
 		return res, err
+	}
+	checks := x.tx.fkNow
+	x.tx.fkNow = nil
+	if err == nil {
+		err = x.verifyForeignKeys(checks)
+	}
+	if err == nil && !x.closureWrite {
+		err = x.flushClosures()
 	}
 	if err != nil {
 		x.tx.closureDirty = nil // the statement is rolled back
-		return res, err
-	}
-	if err := x.flushClosures(); err != nil {
-		x.tx.closureDirty = nil
 		return Result{}, err
 	}
 	return res, nil
@@ -476,10 +503,8 @@ func (x *execCtx) insertRow(t *Table, row []any) (int64, error) {
 			return 0, err
 		}
 	}
-	if len(t.ForeignKeys) > 0 {
-		if err := x.checkParents(t, row, nil); err != nil {
-			return 0, err
-		}
+	if err := x.checkParents(t, rowid, row, nil); err != nil {
+		return 0, err
 	}
 	for _, ix := range t.indexes {
 		k, err := indexEntry(ix, row, rowid)
@@ -537,8 +562,11 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 	if x.cat.view(st.Name) != nil {
 		return fmt.Errorf("bangdb: there is already a view named %s", st.Name)
 	}
-	if strings.HasPrefix(strings.ToLower(st.Name), "bangdb_") {
-		return fmt.Errorf("bangdb: table names starting with bangdb_ are reserved")
+	if err := reservedName(st.Name); err != nil {
+		return err
+	}
+	if st.As != nil {
+		return x.createTableAs(st)
 	}
 	t := &Table{Name: st.Name, RowidCol: -1}
 	var pkCols []int
@@ -559,19 +587,12 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 		return fmt.Errorf("bangdb: table %s must have at least one column", st.Name)
 	}
 	for i, cd := range st.Columns {
-		if cd.Generated == nil {
-			continue
+		if err := t.setGenerated(i, cd.Generated); err != nil {
+			return err
 		}
-		err := t.checkGenerated(i, cd.Generated)
-		if err == nil {
-			t.Columns[i].Generated, err = t.storedText(cd.Generated)
-		}
-		if err == nil {
-			_, err = t.compileStored(cd.Generated)
-		}
-		if err != nil {
-			return fmt.Errorf("bangdb: generated column %s.%s: %w", st.Name, cd.Name, trimBangdb(err))
-		}
+	}
+	if _, err := t.generatedOrder(); err != nil {
+		return err
 	}
 	if len(t.storedColumns()) == 0 {
 		return fmt.Errorf("bangdb: table %s must have a column that is not generated", st.Name)
@@ -652,14 +673,9 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 		}
 	}
 	for _, e := range checks {
-		if err := validateCheck(e); err != nil {
-			return fmt.Errorf("bangdb: %w", err)
+		if err := t.addCheck(e); err != nil {
+			return err
 		}
-		src := sql.FormatExpr(e)
-		if _, err := compileCheck(t, src); err != nil {
-			return fmt.Errorf("bangdb: CHECK constraint: %w", err)
-		}
-		t.Checks = append(t.Checks, src)
 	}
 
 	t.Store = st.Using
@@ -689,20 +705,21 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 		return err
 	}
 	for _, a := range autos {
-		name := fmt.Sprintf("bangdb_autoindex_%s_%s", t.Name, strings.Join(a.cols, "_"))
-		if a.pk {
-			name = fmt.Sprintf("bangdb_autoindex_%s_pk", t.Name)
-		}
-		if x.cat.index(name) != nil {
-			continue // e.g. UNIQUE (a) next to a UNIQUE column a
-		}
-		if err := x.addIndex(&Index{Name: name, Table: t.Name, Columns: a.cols, Unique: true, Auto: true}); err != nil {
+		if err := x.addAutoIndex(t, a.cols, a.pk); err != nil {
 			return err
 		}
 	}
 	x.cat.link()
-	if len(st.ForeignKeys) > 0 || hasReferences(st) {
-		if err := x.buildForeignKeys(t, st); err != nil {
+	fks := append([]sql.ForeignKey(nil), st.ForeignKeys...)
+	for _, cd := range st.Columns {
+		if cd.References != nil {
+			fk := *cd.References
+			fk.Columns = []string{cd.Name}
+			fks = append(fks, fk)
+		}
+	}
+	if len(fks) > 0 {
+		if err := x.buildForeignKeys(t, fks); err != nil {
 			return err
 		}
 		if err := saveEntry(x.v, tableKey(t.Name), t); err != nil {
@@ -710,16 +727,78 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 		}
 		x.cat.link()
 	}
+	return x.resolveChildren(t)
+}
+
+// reservedName refuses names kept for the database itself.
+func reservedName(name string) error {
+	for _, prefix := range []string{"bangdb_", "sqlite_", "pragma_"} {
+		if strings.HasPrefix(strings.ToLower(name), prefix) {
+			return fmt.Errorf("bangdb: names starting with %s are reserved: %s", prefix, name)
+		}
+	}
 	return nil
 }
 
-func hasReferences(st *sql.CreateTable) bool {
-	for _, cd := range st.Columns {
-		if cd.References != nil {
-			return true
+// addAutoIndex creates the index of a UNIQUE or PRIMARY KEY constraint.
+func (x *execCtx) addAutoIndex(t *Table, cols []string, pk bool) error {
+	name := fmt.Sprintf("bangdb_autoindex_%s_%s", t.Name, strings.Join(cols, "_"))
+	if pk {
+		name = fmt.Sprintf("bangdb_autoindex_%s_pk", t.Name)
+	}
+	if x.cat.index(name) != nil {
+		return nil // e.g. UNIQUE (a) next to a UNIQUE column a
+	}
+	return x.addIndex(&Index{Name: name, Table: t.Name, Columns: cols, Unique: true, Auto: true})
+}
+
+// addCheck adds a CHECK constraint to the definition of t.
+func (t *Table) addCheck(e sql.Expr) error {
+	if err := validateCheck(e); err != nil {
+		return fmt.Errorf("bangdb: %w", err)
+	}
+	src := sql.FormatExpr(e)
+	if _, err := compileCheck(t, src); err != nil {
+		return fmt.Errorf("bangdb: CHECK constraint: %w", err)
+	}
+	t.Checks = append(t.Checks, src)
+	return nil
+}
+
+// createTableAs runs CREATE TABLE ... AS SELECT: the table gets the columns
+// of the query, without constraints, and its rows.
+func (x *execCtx) createTableAs(st *sql.CreateTable) error {
+	res, err := x.execSelect(st.As)
+	if err != nil {
+		return err
+	}
+	def := &sql.CreateTable{Name: st.Name, Using: st.Using, UsingOptions: st.UsingOptions}
+	used := map[string]bool{}
+	for i, name := range res.Columns {
+		base := name
+		for n := 1; used[strings.ToLower(name)]; n++ {
+			name = fmt.Sprintf("%s:%d", base, n)
+		}
+		used[strings.ToLower(name)] = true
+		typ := ""
+		if t := res.outTypes[i]; t != value.Any && t != value.Unknown {
+			typ = string(t)
+		}
+		def.Columns = append(def.Columns, sql.ColumnDef{Name: name, Type: typ})
+	}
+	if err := x.createTable(def); err != nil {
+		return err
+	}
+	t := x.cat.table(st.Name)
+	for _, row := range res.Rows {
+		if err := prepareRow(t, row); err != nil {
+			return err
+		}
+		if _, err := x.insertRow(t, row); err != nil {
+			return err
 		}
 	}
-	return false
+	return nil
 }
 
 func columnFromDef(cd sql.ColumnDef) (Column, error) {
@@ -770,7 +849,7 @@ func (x *execCtx) dropTable(st *sql.DropTable) error {
 	}
 	x.mutableCatalog()
 	t = x.cat.table(st.Name)
-	if err := x.dropTableTriggers(t); err != nil {
+	if err := x.dropTriggersOf(t.Name); err != nil {
 		return err
 	}
 	for _, ix := range t.indexes {
@@ -804,41 +883,54 @@ func (x *execCtx) createIndex(st *sql.CreateIndex) error {
 		}
 		return fmt.Errorf("bangdb: index %s already exists", st.Name)
 	}
+	if err := reservedName(st.Name); err != nil {
+		return err
+	}
 	t, err := x.table(st.Table)
 	if err != nil {
 		return err
 	}
-	var cols, exprs []string
+	n := len(st.Columns)
+	cols, exprs, colls := make([]string, n), make([]string, n), make([]string, n)
 	for k, name := range st.Columns {
-		if k < len(st.Exprs) && st.Exprs[k] != nil {
-			text, err := t.storedText(st.Exprs[k])
+		var e sql.Expr
+		if k < len(st.Exprs) {
+			e = st.Exprs[k]
+		}
+		if c, ok := e.(*sql.Collate); ok { // the collation of the key part
+			colls[k], e = c.Name, c.X
+			if r, ok := e.(*sql.ColumnRef); ok && r.Table == "" {
+				name, e = r.Name, nil
+			}
+		}
+		if e != nil {
+			text, err := t.storedText(e)
 			if err == nil {
-				_, err = t.compileStored(st.Exprs[k])
+				_, err = t.compileStored(e)
 			}
 			if err != nil {
 				return fmt.Errorf("bangdb: expression of index %s: %w", st.Name, trimBangdb(err))
 			}
-			for _, c := range cols {
-				if c == text {
-					return fmt.Errorf("bangdb: expression %s listed twice in index %s", text, st.Name)
-				}
+			name, exprs[k] = text, text
+		} else {
+			i := t.ColIndex(name)
+			if i < 0 {
+				return fmt.Errorf("bangdb: no such column: %s.%s", t.Name, name)
 			}
-			for len(exprs) < len(cols) {
-				exprs = append(exprs, "")
-			}
-			cols, exprs = append(cols, text), append(exprs, text)
-			continue
+			name = t.Columns[i].Name
 		}
-		i := t.ColIndex(name)
-		if i < 0 {
-			return fmt.Errorf("bangdb: no such column: %s.%s", t.Name, name)
-		}
-		for _, c := range cols {
-			if strings.EqualFold(c, name) {
-				return fmt.Errorf("bangdb: column %s listed twice in index %s", name, st.Name)
+		for i, c := range cols[:k] {
+			if c == name && exprs[i] == exprs[k] && colls[i] == colls[k] {
+				return fmt.Errorf("bangdb: %s listed twice in index %s", name, st.Name)
 			}
 		}
-		cols = append(cols, t.Columns[i].Name)
+		cols[k] = name
+	}
+	if strings.Join(exprs, "") == "" {
+		exprs = nil
+	}
+	if strings.Join(colls, "") == "" {
+		colls = nil
 	}
 	where := ""
 	if st.Where != nil {
@@ -851,10 +943,7 @@ func (x *execCtx) createIndex(st *sql.CreateIndex) error {
 		}
 	}
 	x.mutableCatalog()
-	for exprs != nil && len(exprs) < len(cols) {
-		exprs = append(exprs, "")
-	}
-	if err := x.addIndex(&Index{Name: st.Name, Table: t.Name, Columns: cols, Exprs: exprs, Unique: st.Unique, Where: where}); err != nil {
+	if err := x.addIndex(&Index{Name: st.Name, Table: t.Name, Columns: cols, Exprs: exprs, Colls: colls, Unique: st.Unique, Where: where}); err != nil {
 		return err
 	}
 	x.cat.link()
@@ -865,6 +954,9 @@ func (x *execCtx) createIndex(st *sql.CreateIndex) error {
 // in the catalog. The catalog must already be mutable.
 func (x *execCtx) addIndex(ix *Index) error {
 	t := x.cat.table(ix.Table)
+	if ix.dependsOnRules() {
+		ix.Sem = indexSem
+	}
 	ix.resolve(t)
 	root, err := t.kind.CreateIndex(x.v)
 	if err != nil {
@@ -910,251 +1002,4 @@ func (x *execCtx) dropIndex(st *sql.DropIndex) error {
 	delete(x.cat.indexes, strings.ToLower(ix.Name))
 	x.cat.link()
 	return deleteEntry(x.v, indexKey(ix.Name))
-}
-
-func (x *execCtx) addColumn(st *sql.AlterTableAddColumn) error {
-	t, err := x.table(st.Table)
-	if err != nil {
-		return err
-	}
-	if t.ColIndex(st.Column.Name) >= 0 {
-		return fmt.Errorf("bangdb: duplicate column name: %s", st.Column.Name)
-	}
-	if st.Column.PrimaryKey || st.Column.Unique {
-		return fmt.Errorf("bangdb: cannot add a PRIMARY KEY or UNIQUE column")
-	}
-	if st.Column.Check != nil || st.Column.References != nil {
-		return fmt.Errorf("bangdb: cannot add a column with a CHECK or REFERENCES constraint")
-	}
-	if st.Column.Generated != nil {
-		return fmt.Errorf("bangdb: cannot add a generated column (existing rows would lack its value)")
-	}
-	col, err := columnFromDef(st.Column)
-	if err != nil {
-		return err
-	}
-	if col.defExpr != nil && col.defConst == nil {
-		if _, isNull := col.defExpr.(*sql.Literal); !isNull {
-			return fmt.Errorf("bangdb: cannot add a column with non-constant default")
-		}
-	}
-	if col.NotNull && col.defConst == nil {
-		return fmt.Errorf("bangdb: cannot add a NOT NULL column with default value NULL")
-	}
-	x.mutableCatalog()
-	t = x.cat.table(st.Table)
-	t.Columns = append(t.Columns, col)
-	if err := t.configure(); err != nil {
-		return err
-	}
-	x.cat.link()
-	return saveEntry(x.v, tableKey(t.Name), t)
-}
-
-// saveTable rewrites the catalog entries of t and its indexes.
-func (x *execCtx) saveTable(t *Table) error {
-	if err := saveEntry(x.v, tableKey(t.Name), t); err != nil {
-		return err
-	}
-	for _, ix := range t.indexes {
-		if err := saveEntry(x.v, indexKey(ix.Name), ix); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (x *execCtx) renameTable(st *sql.AlterTableRename) error {
-	t, err := x.table(st.Table)
-	if err != nil {
-		return err
-	}
-	if x.cat.table(st.NewName) != nil || x.cat.view(st.NewName) != nil {
-		return fmt.Errorf("bangdb: there is already a table or view named %s", st.NewName)
-	}
-	if strings.HasPrefix(strings.ToLower(st.NewName), "bangdb_") {
-		return fmt.Errorf("bangdb: table names starting with bangdb_ are reserved")
-	}
-	if x.hasTriggers(t) {
-		return fmt.Errorf("bangdb: table %s has triggers; drop them before renaming it", t.Name)
-	}
-	x.mutableCatalog()
-	t = x.cat.table(st.Table)
-	old := t.Name
-	if err := deleteEntry(x.v, tableKey(old)); err != nil {
-		return err
-	}
-	delete(x.cat.tables, strings.ToLower(old))
-	t.Name = st.NewName
-	x.cat.tables[strings.ToLower(t.Name)] = t
-	oldPrefix := strings.ToLower("bangdb_autoindex_" + old + "_")
-	for _, ix := range t.indexes {
-		ix.Table = t.Name
-		if ix.Auto && strings.HasPrefix(strings.ToLower(ix.Name), oldPrefix) {
-			// Keep automatic index names tied to the table name, so that a
-			// new table with the old name can create its own.
-			if err := deleteEntry(x.v, indexKey(ix.Name)); err != nil {
-				return err
-			}
-			delete(x.cat.indexes, strings.ToLower(ix.Name))
-			ix.Name = "bangdb_autoindex_" + t.Name + "_" + ix.Name[len(oldPrefix):]
-			x.cat.indexes[strings.ToLower(ix.Name)] = ix
-		}
-	}
-	// Move the AUTOINCREMENT high-water mark.
-	if hw, err := x.sequence(&Table{Name: old, RowidCol: t.RowidCol, Columns: t.Columns}); err != nil {
-		return err
-	} else if hw > 0 {
-		if err := x.dropSequence(&Table{Name: old}); err != nil {
-			return err
-		}
-		if err := x.recordSequence(t, hw); err != nil {
-			return err
-		}
-	}
-	if id, ok := x.tx.rowids[strings.ToLower(old)]; ok {
-		delete(x.tx.rowids, strings.ToLower(old))
-		x.tx.rowids[strings.ToLower(t.Name)] = id
-	}
-	// Foreign keys of other tables (and self references) follow the rename.
-	for _, ref := range t.referencedBy {
-		ref.fk.RefTable = t.Name
-		if ref.child != t {
-			if err := saveEntry(x.v, tableKey(ref.child.Name), ref.child); err != nil {
-				return err
-			}
-		}
-	}
-	x.cat.link()
-	return x.saveTable(t)
-}
-
-func (x *execCtx) renameColumn(st *sql.AlterTableRenameColumn) error {
-	t, err := x.table(st.Table)
-	if err != nil {
-		return err
-	}
-	i := t.ColIndex(st.Old)
-	if i < 0 {
-		return fmt.Errorf("bangdb: no such column: %s.%s", t.Name, st.Old)
-	}
-	if j := t.ColIndex(st.New); j >= 0 && j != i {
-		return fmt.Errorf("bangdb: duplicate column name: %s", st.New)
-	}
-	x.mutableCatalog()
-	t = x.cat.table(st.Table)
-	old := t.Columns[i].Name
-	t.Columns[i].Name = st.New
-	for k, c := range t.PrimaryKey {
-		if strings.EqualFold(c, old) {
-			t.PrimaryKey[k] = st.New
-		}
-	}
-	for k := range t.Columns {
-		if g := t.Columns[k].Generated; g != "" {
-			t.Columns[k].Generated = renameInExpr(g, old, st.New)
-		}
-	}
-	for _, ix := range t.indexes {
-		for k, c := range ix.Columns {
-			if k < len(ix.Exprs) && ix.Exprs[k] != "" {
-				ix.Exprs[k] = renameInExpr(ix.Exprs[k], old, st.New)
-				ix.Columns[k] = ix.Exprs[k]
-			} else if strings.EqualFold(c, old) {
-				ix.Columns[k] = st.New
-			}
-		}
-		if ix.Where != "" {
-			ix.Where = renameInExpr(ix.Where, old, st.New)
-		}
-	}
-	for k := range t.ForeignKeys {
-		renameIn(t.ForeignKeys[k].Columns, old, st.New)
-	}
-	renameInChecks(t, old, st.New)
-	for k, v := range t.StoreOptions { // e.g. a time-series table's time_column
-		if strings.EqualFold(v, old) {
-			t.StoreOptions[k] = st.New
-		}
-	}
-	if err := t.configure(); err != nil {
-		return err
-	}
-	for _, ref := range t.referencedBy {
-		renameIn(ref.fk.RefColumns, old, st.New)
-		if ref.child != t {
-			if err := saveEntry(x.v, tableKey(ref.child.Name), ref.child); err != nil {
-				return err
-			}
-		}
-	}
-	x.cat.link()
-	return x.saveTable(t)
-}
-
-func (x *execCtx) dropColumn(st *sql.AlterTableDropColumn) error {
-	t, err := x.table(st.Table)
-	if err != nil {
-		return err
-	}
-	i := t.ColIndex(st.Column)
-	if i < 0 {
-		return fmt.Errorf("bangdb: no such column: %s.%s", t.Name, st.Column)
-	}
-	if len(t.Columns) == 1 {
-		return fmt.Errorf("bangdb: cannot drop the only column of %s", t.Name)
-	}
-	if t.Columns[i].PrimaryKey {
-		return fmt.Errorf("bangdb: cannot drop PRIMARY KEY column %s", t.Columns[i].Name)
-	}
-	if why := columnInUse(t, i); why != "" {
-		return fmt.Errorf("bangdb: cannot drop column %s: %s", t.Columns[i].Name, why)
-	}
-	if t.storeCfg != nil { // the storage kind must accept the new columns
-		tmp := *t
-		tmp.Columns = append(t.Columns[:i:i], t.Columns[i+1:]...)
-		if err := tmp.configure(); err != nil {
-			return fmt.Errorf("bangdb: cannot drop column %s: %w", t.Columns[i].Name, err)
-		}
-	}
-	for _, ix := range t.indexes {
-		for _, c := range ix.cols {
-			if c == i {
-				if ix.Auto {
-					return fmt.Errorf("bangdb: cannot drop UNIQUE column %s", t.Columns[i].Name)
-				}
-				return fmt.Errorf("bangdb: cannot drop column %s: it is used by index %s (drop the index first)", t.Columns[i].Name, ix.Name)
-			}
-		}
-	}
-	// Rewrite every row without the column (rows are collected first).
-	type rec struct {
-		rowid int64
-		row   []any
-	}
-	var rows []rec
-	err = x.scanAll(t, func(rowid int64, row []any) (bool, error) {
-		rows = append(rows, rec{rowid, append(row[:i:i], row[i+1:]...)})
-		return true, nil
-	})
-	if err != nil {
-		return err
-	}
-	stored := x.rows(t)
-	for _, r := range rows {
-		if err := stored.Put(r.rowid, r.row); err != nil {
-			return err
-		}
-	}
-	x.mutableCatalog()
-	t = x.cat.table(st.Table)
-	t.Columns = append(t.Columns[:i:i], t.Columns[i+1:]...)
-	if t.RowidCol > i {
-		t.RowidCol--
-	}
-	if err := t.configure(); err != nil { // the time column may have moved
-		return err
-	}
-	x.cat.link()
-	return x.saveTable(t)
 }

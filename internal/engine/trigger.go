@@ -19,7 +19,10 @@ import (
 // change (NEW for INSERT and UPDATE, OLD for UPDATE and DELETE).
 // RAISE(ABORT|FAIL|ROLLBACK, 'message') fails the statement;
 // RAISE(IGNORE) in a BEFORE trigger skips the row. Rows changed by foreign
-// key actions (CASCADE, SET NULL) do not fire triggers.
+// key actions (CASCADE, SET NULL, SET DEFAULT) fire the triggers of their
+// table, rows removed by OR REPLACE do not.
+//
+// INSTEAD OF triggers on a view run in place of the change.
 
 // Trigger is a catalog entry.
 type Trigger struct {
@@ -88,11 +91,18 @@ func (x *execCtx) createTrigger(st *sql.CreateTrigger) error {
 		return fmt.Errorf("bangdb: trigger %s already exists", st.Name)
 	}
 	t := x.cat.table(st.Table)
-	if t == nil {
-		if x.cat.view(st.Table) != nil {
-			return fmt.Errorf("bangdb: cannot create a trigger on view %s (INSTEAD OF triggers are not supported)", st.Table)
+	if v := x.cat.view(st.Table); v != nil {
+		if st.Timing != "INSTEAD OF" {
+			return fmt.Errorf("bangdb: cannot create a %s trigger on view %s (use INSTEAD OF)", st.Timing, v.Name)
 		}
+		var err error
+		if t, err = x.viewShape(v); err != nil {
+			return err
+		}
+	} else if t == nil {
 		return fmt.Errorf("bangdb: no such table: %s", st.Table)
+	} else if st.Timing == "INSTEAD OF" {
+		return fmt.Errorf("bangdb: cannot create an INSTEAD OF trigger on table %s (it is not a view)", t.Name)
 	}
 	for _, c := range st.Columns {
 		if t.ColIndex(c) < 0 {
@@ -121,10 +131,10 @@ func (x *execCtx) dropTrigger(st *sql.DropTrigger) error {
 	return deleteEntry(x.v, triggerKey(tr.Name))
 }
 
-// dropTableTriggers removes the triggers of a dropped table.
-func (x *execCtx) dropTableTriggers(t *Table) error {
+// dropTriggersOf removes the triggers of a dropped table or view.
+func (x *execCtx) dropTriggersOf(name string) error {
 	for key, tr := range x.cat.triggers {
-		if strings.EqualFold(tr.Table, t.Name) {
+		if strings.EqualFold(tr.Table, name) {
 			delete(x.cat.triggers, key)
 			if err := deleteEntry(x.v, triggerKey(tr.Name)); err != nil {
 				return err
@@ -162,7 +172,7 @@ func (x *execCtx) fireTriggers(t *Table, timing, event string, oldID int64, old 
 	// NEW and OLD are an enclosing "row" of the trigger's statements.
 	n := len(t.Columns) + 1
 	sc := &scope{cols: append(tableScope(t, "old", 0, true), tableScope(t, "new", 1, true)...)}
-	cur := &env{row: make([]any, 2*n), args: x.args}
+	cur := &env{row: make([]any, 2*n), args: x.args, x: x}
 	if old != nil {
 		copy(cur.row, padRow(t, old))
 		cur.row[n-1] = oldID
@@ -172,6 +182,12 @@ func (x *execCtx) fireTriggers(t *Table, timing, event string, oldID int64, old 
 		cur.row[2*n-1] = newID
 	}
 	outer := &outerCtx{sc: sc, cur: cur}
+	if s := x.session; s != nil {
+		// last_insert_rowid() and changes() inside a trigger are about its
+		// own statements.
+		id, n := s.lastID.Load(), s.changes.Load()
+		defer func() { s.lastID.Store(id); s.changes.Store(n) }()
+	}
 	for _, tr := range triggers {
 		def := tr.def
 		if len(def.Columns) > 0 && set != nil {
@@ -187,14 +203,14 @@ func (x *execCtx) fireTriggers(t *Table, timing, event string, oldID int64, old 
 		}
 		y := *x // the trigger's statements run in this statement's transaction
 		y.outer, y.triggerDepth, y.args = outer, x.triggerDepth+1, nil
-		y.lastTable, y.plans, y.ctes = nil, nil, nil
+		y.lastTable, y.plans, y.ctes, y.shared = nil, nil, nil, nil
 		if def.When != nil {
 			c := &compiler{x: &y, sc: &scope{outer: outer}}
 			f, err := c.compile(def.When)
 			if err != nil {
 				return fmt.Errorf("bangdb: trigger %s: %w", tr.Name, err)
 			}
-			v, err := f(&env{})
+			v, err := f(y.newEnv(0))
 			if err != nil {
 				return triggerErr(tr, err)
 			}
@@ -265,7 +281,7 @@ func (c *compiler) compileRaise(f *sql.Func) (evalFn, error) {
 			if err != nil {
 				return nil, err
 			}
-			return nil, &raiseError{value.Format(m)}
+			return nil, &raiseError{value.ToString(m)}
 		}, nil
 	}
 	return nil, errors.New("bangdb: RAISE needs IGNORE, ABORT, FAIL or ROLLBACK")

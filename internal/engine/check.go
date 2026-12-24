@@ -26,7 +26,7 @@ import (
 // It does not block readers or writers.
 func (db *DB) IntegrityCheck(ctx context.Context) ([]string, error) {
 	var problems []string
-	_, err := db.read(ctx, func(x *execCtx) (Result, error) {
+	_, err := db.read(ctx, nil, func(x *execCtx) (Result, error) {
 		problems = x.integrityCheck()
 		return Result{}, x.ctx.Err()
 	}, nil)
@@ -153,7 +153,7 @@ func (x *execCtx) checkRows(t *Table, add func(string, ...any)) int {
 			add("table %s row %d: primary key column holds %v", t.Name, rowid, row[t.RowidCol])
 		}
 		if len(t.ForeignKeys) > 0 {
-			if err := x.checkParents(t, padRow(t, row), nil); err != nil {
+			if err := x.checkRowParents(t, padRow(t, row)); err != nil {
 				add("table %s row %d: %v", t.Name, rowid, err)
 			}
 		}
@@ -193,6 +193,9 @@ func (x *execCtx) checkRows(t *Table, add func(string, ...any)) int {
 
 // checkIndex verifies that ix has exactly one correct entry per row.
 func (x *execCtx) checkIndex(t *Table, ix *Index, rows int, add func(string, ...any)) {
+	if ix.stale {
+		return // its entries follow the rules of an older version
+	}
 	entries := 0
 	var prevVal []byte
 	c := x.index(ix).Seek(nil)

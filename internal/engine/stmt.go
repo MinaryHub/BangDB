@@ -46,7 +46,7 @@ func (s *Stmt) NumInput() (int, bool) {
 
 // Exec runs the statement(s).
 func (s *Stmt) Exec(ctx context.Context, args ...any) (Result, error) {
-	c := s.db.Conn()
+	c := &Conn{db: s.db, session: &s.db.session}
 	start := time.Now()
 	res, err := c.execParsed(ctx, s.pr, args)
 	if c.tx != nil {
@@ -79,7 +79,7 @@ func (s *Stmt) query(ctx context.Context, args []any, maxRows int) (*Rows, error
 	if err != nil {
 		return nil, err
 	}
-	return s.db.stream(ctx, s.sel, nargs, maxRows, s.src, args, &s.plans)
+	return s.db.stream(ctx, &s.db.session, s.sel, nargs, maxRows, s.src, args, &s.plans)
 }
 
 // ReadOnlySQL reports whether src parses and consists only of statements
@@ -133,7 +133,7 @@ func stmtAccess(s sql.Stmt) Access {
 			return AccessRead
 		}
 		return AccessAdmin
-	case *sql.Insert, *sql.Update, *sql.Delete, *sql.Begin, *sql.Commit, *sql.Rollback:
+	case *sql.Insert, *sql.Update, *sql.Delete, *sql.Begin, *sql.Commit, *sql.Rollback, *sql.Savepoint, *sql.Release:
 		return AccessWrite
 	}
 	return AccessAdmin

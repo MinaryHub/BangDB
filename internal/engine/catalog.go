@@ -36,6 +36,8 @@ type Column struct {
 	defExpr  sql.Expr // parsed DefaultSQL
 	defConst any      // value used to pad rows written before ADD COLUMN
 	genFn    evalFn   // compiled Generated
+
+	outType value.Type // derived tables: the type of the expression it comes from
 }
 
 // Table describes a table. Rows are stored in a B+tree keyed by rowid.
@@ -64,6 +66,7 @@ type Table struct {
 	referencedBy []fkRef    // foreign keys of other tables pointing here
 	keyExprs     []*keyExpr // the expressions of its expression indexes
 	hasGen       bool       // it has generated columns
+	genOrder     []int      // the order to compute them in
 }
 
 // Index is a secondary index on one or more columns. Entries are keyed by
@@ -75,7 +78,10 @@ type Index struct {
 	Columns []string `json:"columns"`
 	// Exprs is empty, or has an entry per key part: the SQL of a part that
 	// is an expression (Columns then holds the same text), "" for a column.
-	Exprs  []string `json:"exprs,omitempty"`
+	Exprs []string `json:"exprs,omitempty"`
+	// Colls is empty, or has the COLLATE of each key part ("": that of the
+	// column).
+	Colls  []string `json:"colls,omitempty"`
 	Column string   `json:"column,omitempty"` // legacy single-column form
 	Unique bool     `json:"unique,omitempty"`
 	Auto   bool     `json:"auto,omitempty"` // created for UNIQUE / PRIMARY KEY
@@ -86,7 +92,11 @@ type Index struct {
 	// Where makes a partial index: only rows for which it is true have
 	// entries.
 	Where string `json:"where,omitempty"`
+	// Sem is the version of the evaluation rules that the entries of an
+	// expression or partial index were computed with (see reindex.go).
+	Sem int `json:"sem,omitempty"`
 
+	stale bool   // the entries follow older rules: not usable
 	pred  evalFn // compiled Where
 	defs  []any  // the table's column defaults, for rows shorter than it
 	table *Table
@@ -244,8 +254,9 @@ type ForeignKey struct {
 	Columns    []string `json:"columns"`
 	RefTable   string   `json:"refTable"`
 	RefColumns []string `json:"refColumns"`
-	OnDelete   string   `json:"onDelete,omitempty"` // "", NO ACTION, RESTRICT, CASCADE, SET NULL
+	OnDelete   string   `json:"onDelete,omitempty"` // "", NO ACTION, RESTRICT, CASCADE, SET NULL, SET DEFAULT
 	OnUpdate   string   `json:"onUpdate,omitempty"`
+	Deferred   bool     `json:"deferred,omitempty"` // checked at COMMIT
 
 	cols []int
 }
@@ -347,6 +358,7 @@ func (c *Catalog) clone() *Catalog {
 		ni := *ix
 		ni.Columns = append([]string(nil), ix.Columns...)
 		ni.Exprs = append([]string(nil), ix.Exprs...)
+		ni.Colls = append([]string(nil), ix.Colls...)
 		ni.cols, ni.colls, ni.exprs, ni.types, ni.table = nil, nil, nil, nil, nil
 		n.indexes[k] = &ni
 	}
@@ -409,6 +421,7 @@ func (ix *Index) resolve(t *Table) {
 			ke, id := t.keyExpr(ix.Exprs[k])
 			ix.cols, ix.colls = append(ix.cols, id), append(ix.colls, "")
 			ix.exprs, ix.types = append(ix.exprs, ke), append(ix.types, ke.typ)
+			ix.collate(k)
 			continue
 		}
 		i := t.ColIndex(c)
@@ -419,6 +432,15 @@ func (ix *Index) resolve(t *Table) {
 		}
 		ix.colls = append(ix.colls, coll)
 		ix.exprs, ix.types = append(ix.exprs, nil), append(ix.types, typ)
+		ix.collate(k)
+	}
+	ix.checkRules(t)
+}
+
+// collate applies the COLLATE of key part k.
+func (ix *Index) collate(k int) {
+	if k < len(ix.Colls) && ix.Colls[k] != "" {
+		ix.colls[k] = indexCollation(ix.Colls[k])
 	}
 }
 
@@ -632,12 +654,18 @@ func (t *Table) createSQL() string {
 		constraints = append(constraints, "CHECK ("+chk+")")
 	}
 	for _, fk := range t.ForeignKeys {
-		s := fmt.Sprintf("FOREIGN KEY (%s) REFERENCES %s (%s)", quoteIdents(fk.Columns), sql.QuoteIdent(fk.RefTable), quoteIdents(fk.RefColumns))
+		s := fmt.Sprintf("FOREIGN KEY (%s) REFERENCES %s", quoteIdents(fk.Columns), sql.QuoteIdent(fk.RefTable))
+		if len(fk.RefColumns) > 0 { // else the primary key of a table not yet created
+			s += " (" + quoteIdents(fk.RefColumns) + ")"
+		}
 		if fk.OnDelete != "" {
 			s += " ON DELETE " + fk.OnDelete
 		}
 		if fk.OnUpdate != "" {
 			s += " ON UPDATE " + fk.OnUpdate
+		}
+		if fk.Deferred {
+			s += " DEFERRABLE INITIALLY DEFERRED"
 		}
 		constraints = append(constraints, s)
 	}

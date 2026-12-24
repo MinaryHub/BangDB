@@ -222,6 +222,8 @@ func (x *execCtx) closureGuard(s sql.Stmt) error {
 		return owned(st.Table)
 	case *sql.AlterTableAddColumn:
 		return owned(st.Table)
+	case *sql.AlterTableAlterColumn:
+		return owned(st.Table)
 	case *sql.AlterTableRename:
 		return owned(st.Table)
 	case *sql.AlterTableRenameColumn:
@@ -705,7 +707,7 @@ func (x *execCtx) refreshClosure(cl *Closure, dirty map[string]any) error {
 
 func closureCycle(cl *Closure, node any) error {
 	return fmt.Errorf("bangdb: closure %s: the edges of %s.%s -> %s would make a cycle through %s",
-		cl.Name, cl.Source, cl.Child, cl.Parent, sqlLiteral(node))
+		cl.Name, cl.Source, cl.Child, cl.Parent, value.Quote(node))
 }
 
 // checkClosure compares a closure table with the closure of its source,
@@ -763,7 +765,7 @@ func (x *execCtx) checkClosure(cl *Closure, add func(string, ...any)) {
 		}
 		for a, d := range dist {
 			if a == n && d != 0 {
-				add("closure %s: %s is its own ancestor (a cycle)", cl.Name, sqlLiteral(vals[n]))
+				add("closure %s: %s is its own ancestor (a cycle)", cl.Name, value.Quote(vals[n]))
 			}
 			want[a+"\x00"+n] = d
 		}
@@ -775,10 +777,10 @@ func (x *execCtx) checkClosure(cl *Closure, add func(string, ...any)) {
 		d, ok := want[key]
 		switch {
 		case !ok:
-			add("closure %s: row (%s, %s, %s) should not be there", cl.Name, sqlLiteral(row[0]), sqlLiteral(row[1]), sqlLiteral(row[2]))
+			add("closure %s: row (%s, %s, %s) should not be there", cl.Name, value.Quote(row[0]), value.Quote(row[1]), value.Quote(row[2]))
 			bad++
 		case row[2] != any(d):
-			add("closure %s: depth of (%s, %s) is %s, should be %d", cl.Name, sqlLiteral(row[0]), sqlLiteral(row[1]), sqlLiteral(row[2]), d)
+			add("closure %s: depth of (%s, %s) is %s, should be %d", cl.Name, value.Quote(row[0]), value.Quote(row[1]), value.Quote(row[2]), d)
 			bad++
 		}
 		delete(want, key)

@@ -1228,6 +1228,7 @@ type View struct {
 	spGen    int
 	undo     []undoEntry
 	undoSeen map[uint32]struct{}
+	marks    []mark // savepoints below the active one (marks.go)
 
 	lazy map[uint32]Lazy // pages held in decoded form (lazy.go)
 
@@ -1383,6 +1384,7 @@ type Savepoint struct {
 
 // Savepoint starts a new undo log and returns its marker.
 func (v *View) Savepoint() Savepoint {
+	v.foldUndo()
 	v.spGen++
 	v.undo = v.undo[:0]
 	if v.undoSeen == nil || len(v.undoSeen) > 256 {
@@ -1399,8 +1401,19 @@ func (v *View) Restore(sp Savepoint) {
 	if sp.gen != v.spGen {
 		panic("pager: restore of a released savepoint")
 	}
-	for i := len(v.undo) - 1; i >= 0; i-- {
-		u := v.undo[i]
+	v.undoPages(v.undo)
+	v.undo = v.undo[:0]
+	clear(v.undoSeen)
+	v.undoObjs(v.objUndo)
+	v.objUndo = v.objUndo[:0]
+	clear(v.objSeen)
+	v.hdr = sp.hdr
+}
+
+// undoPages returns the pages in log to their recorded states.
+func (v *View) undoPages(log []undoEntry) {
+	for i := len(log) - 1; i >= 0; i-- {
+		u := log[i]
 		if v.sp != nil {
 			if u.spHad {
 				v.sp.offs[u.pg] = u.spOff
@@ -1419,10 +1432,6 @@ func (v *View) Restore(sp Savepoint) {
 			delete(v.lazy, u.pg)
 		}
 	}
-	v.undo = v.undo[:0]
-	clear(v.undoSeen)
-	v.objRestore()
-	v.hdr = sp.hdr
 }
 
 // loadSpilled returns the full page set of a commit that spilled pages,

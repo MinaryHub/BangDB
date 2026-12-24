@@ -73,6 +73,10 @@ type Result struct {
 	Rows         [][]any
 	RowsAffected int64
 	LastInsertID int64
+
+	// The types and collations comparisons with the columns use.
+	outTypes []value.Type
+	colls    []string
 }
 
 // DB is an open database. It is safe for concurrent use.
@@ -97,6 +101,8 @@ type DB struct {
 	txSpillPages int // pager spill limit (Options.TxMemory)
 	cacheSize    int
 	plans        planCache
+	funcs        funcRegistry
+	session      session // of statements run on the DB itself
 
 	cacheMu   sync.Mutex
 	stmtCache map[string]parsed
@@ -375,7 +381,7 @@ func (db *DB) Exec(src string, args ...any) (Result, error) {
 // ExecContext is Exec with cancellation: when ctx is done, the running
 // statement stops and is rolled back.
 func (db *DB) ExecContext(ctx context.Context, src string, args ...any) (Result, error) {
-	c := db.Conn()
+	c := &Conn{db: db, session: &db.session}
 	res, err := c.ExecContext(ctx, src, args...)
 	if c.tx != nil {
 		c.tx.Rollback()
@@ -413,11 +419,11 @@ func (db *DB) BeginContext(ctx context.Context) (*Tx, error) {
 		db.unlockWrite()
 		return nil, pager.ErrClosed
 	}
-	return &Tx{db: db, v: db.p.NewView(), cat: db.committedCatalog(), rowids: map[string]int64{}}, nil
+	return &Tx{db: db, v: db.p.NewView(), cat: db.committedCatalog(), rowids: map[string]int64{}, session: &db.session}, nil
 }
 
 // read runs fn against a snapshot of the latest commit.
-func (db *DB) read(ctx context.Context, fn func(x *execCtx) (Result, error), args []any) (Result, error) {
+func (db *DB) read(ctx context.Context, ses *session, fn func(x *execCtx) (Result, error), args []any) (Result, error) {
 	db.swapMu.RLock()
 	defer db.swapMu.RUnlock()
 	if db.isClosed() {
@@ -428,7 +434,8 @@ func (db *DB) read(ctx context.Context, fn func(x *execCtx) (Result, error), arg
 		return Result{}, err
 	}
 	defer snap.Release()
-	x := &execCtx{v: snap.View(), cat: snap.Meta().(*Catalog), args: args, ctx: ctx, spill: db.spill, plans: &db.plans}
+	x := &execCtx{v: snap.View(), cat: snap.Meta().(*Catalog), args: args, ctx: ctx, spill: db.spill, plans: &db.plans,
+		funcs: &db.funcs, session: ses, clock: new(time.Time)}
 	return fn(x)
 }
 
@@ -483,6 +490,13 @@ type Tx struct {
 	// deferFK skips foreign key checks of new and changed rows (ImportSQL
 	// checks every row at the end).
 	deferFK bool
+	// fkNow and fkLater are foreign keys to look at again: at the end of the
+	// statement, and at COMMIT (see fk.go).
+	fkNow, fkLater []fkCheck
+	deferAllFKs    bool // PRAGMA defer_foreign_keys: fkLater for all of them
+
+	session *session
+	saves   []savepoint
 	// closureDirty holds, per closure, the child nodes whose edges changed
 	// in the running statement (applied when it finishes).
 	closureDirty map[string]map[string]any
@@ -524,8 +538,12 @@ func (tx *Tx) execScript(ctx context.Context, src string, args []any) (Result, e
 	}
 	var res Result
 	for _, s := range pr.stmts {
+		rb, _ := s.(*sql.Rollback)
 		switch s.(type) {
 		case *sql.Begin, *sql.Commit, *sql.Rollback:
+			if rb != nil && rb.To != "" {
+				break
+			}
 			return res, errors.New("bangdb: use Tx.Commit / Tx.Rollback instead of transaction statements")
 		case *sql.Vacuum:
 			return res, errors.New("bangdb: cannot VACUUM from within a transaction")
@@ -547,31 +565,57 @@ func (tx *Tx) QueryContext(ctx context.Context, src string, args ...any) (Result
 	return tx.ExecContext(ctx, src, args...)
 }
 
+// newExec returns what a statement of the transaction runs with.
+func (tx *Tx) newExec(ctx context.Context, args []any) *execCtx {
+	return &execCtx{v: tx.v, cat: tx.cat, tx: tx, args: args, ctx: ctx, spill: tx.db.spill, closureWrite: tx.rawClosures,
+		funcs: &tx.db.funcs, session: tx.session, clock: new(time.Time)}
+}
+
+// checkDeferred fails if a DEFERRABLE INITIALLY DEFERRED foreign key does
+// not hold.
+func (tx *Tx) checkDeferred() error {
+	if len(tx.fkLater) == 0 {
+		return nil
+	}
+	return tx.newExec(context.Background(), nil).verifyForeignKeys(tx.fkLater)
+}
+
 func (tx *Tx) execStmt(ctx context.Context, s sql.Stmt, args []any) (Result, error) {
+	switch st := s.(type) {
+	case *sql.Savepoint:
+		tx.savepoint(st.Name)
+		return Result{}, nil
+	case *sql.Release:
+		return Result{}, tx.release(st.Name)
+	case *sql.Rollback:
+		return Result{}, tx.rollbackTo(st.To)
+	}
 	ctx, cancel := tx.db.stmtContext(ctx)
 	defer cancel()
 	sp := tx.v.Savepoint()
-	cat := tx.cat
-	rowids := make(map[string]int64, len(tx.rowids))
-	for k, v := range tx.rowids {
-		rowids[k] = v
-	}
-	x := &execCtx{v: tx.v, cat: tx.cat, tx: tx, args: args, ctx: ctx, spill: tx.db.spill, closureWrite: tx.rawClosures}
+	cat, rowids, later := tx.cat, copyRowids(tx.rowids), len(tx.fkLater)
+	x := tx.newExec(ctx, args)
 	res, err := x.exec(s)
 	if err != nil {
 		tx.v.Restore(sp)
-		tx.cat = cat
-		tx.rowids = rowids
+		tx.cat, tx.rowids = cat, rowids
+		tx.fkNow, tx.fkLater = nil, tx.fkLater[:later]
 		return Result{}, err
 	}
 	tx.cat = x.cat
 	return res, nil
 }
 
-// Commit makes the transaction's changes durable and visible.
+// Commit makes the transaction's changes durable and visible. If a deferred
+// foreign key does not hold, it fails with ErrConstraint and the transaction
+// is rolled back.
 func (tx *Tx) Commit() error {
 	if tx.done {
 		return ErrTxDone
+	}
+	if err := tx.checkDeferred(); err != nil {
+		tx.Rollback()
+		return err
 	}
 	tx.done = true
 	start := time.Now()
@@ -612,12 +656,16 @@ func (tx *Tx) Rollback() error {
 // Conn is a session that understands BEGIN / COMMIT / ROLLBACK statements.
 // It is not safe for concurrent use; use one Conn per goroutine.
 type Conn struct {
-	db *DB
-	tx *Tx
+	db      *DB
+	tx      *Tx
+	session *session
+	// bySavepoint: the transaction was started by SAVEPOINT, so releasing
+	// that savepoint commits it.
+	bySavepoint bool
 }
 
 // Conn returns a new session.
-func (db *DB) Conn() *Conn { return &Conn{db: db} }
+func (db *DB) Conn() *Conn { return &Conn{db: db, session: new(session)} }
 
 // InTx reports whether the session has an open transaction.
 func (c *Conn) InTx() bool { return c.tx != nil }
@@ -673,31 +721,66 @@ func (c *Conn) execParsed(ctx context.Context, pr parsed, args []any) (Result, e
 	return res, nil
 }
 
+// begin starts the session's transaction.
+func (c *Conn) begin(ctx context.Context) error {
+	tx, err := c.db.BeginContext(ctx)
+	if err != nil {
+		return err
+	}
+	tx.session = c.session
+	c.tx, c.bySavepoint = tx, false
+	return nil
+}
+
+// commit ends the session's transaction, which stays open if a deferred
+// foreign key does not hold.
+func (c *Conn) commit() error {
+	if err := c.tx.checkDeferred(); err != nil {
+		return err
+	}
+	tx := c.tx
+	c.tx = nil
+	return tx.Commit()
+}
+
 func (c *Conn) execStmt(ctx context.Context, s sql.Stmt, args []any) (Result, error) {
-	switch s.(type) {
+	switch st := s.(type) {
 	case *sql.Begin:
 		if c.tx != nil {
 			return Result{}, errors.New("bangdb: cannot start a transaction within a transaction")
 		}
-		tx, err := c.db.BeginContext(ctx)
-		if err != nil {
-			return Result{}, err
-		}
-		c.tx = tx
-		return Result{}, nil
+		return Result{}, c.begin(ctx)
 	case *sql.Commit:
 		if c.tx == nil {
 			return Result{}, errors.New("bangdb: cannot commit - no transaction is active")
 		}
-		tx := c.tx
-		c.tx = nil
-		return Result{}, tx.Commit()
+		return Result{}, c.commit()
+	case *sql.Savepoint:
+		if c.tx == nil {
+			if err := c.begin(ctx); err != nil {
+				return Result{}, err
+			}
+			c.bySavepoint = true
+		}
+	case *sql.Release:
+		if c.tx == nil {
+			return Result{}, fmt.Errorf("bangdb: no such savepoint: %s", st.Name)
+		}
+		if i, err := c.tx.findSavepoint(st.Name); err == nil && i == 0 && c.bySavepoint {
+			return Result{}, c.commit()
+		}
 	case *sql.Vacuum:
 		if c.tx != nil {
 			return Result{}, errors.New("bangdb: cannot VACUUM from within a transaction")
 		}
 		return Result{}, c.db.Vacuum(ctx)
 	case *sql.Rollback:
+		if st.To != "" {
+			if c.tx == nil {
+				return Result{}, fmt.Errorf("bangdb: no such savepoint: %s", st.To)
+			}
+			break
+		}
 		if c.tx == nil {
 			return Result{}, errors.New("bangdb: cannot rollback - no transaction is active")
 		}
@@ -711,12 +794,13 @@ func (c *Conn) execStmt(ctx context.Context, s sql.Stmt, args []any) (Result, er
 	if isReadOnly(s) {
 		ctx, cancel := c.db.stmtContext(ctx)
 		defer cancel()
-		return c.db.read(ctx, func(x *execCtx) (Result, error) { return x.exec(s) }, args)
+		return c.db.read(ctx, c.session, func(x *execCtx) (Result, error) { return x.exec(s) }, args)
 	}
 	tx, err := c.db.BeginContext(ctx)
 	if err != nil {
 		return Result{}, err
 	}
+	tx.session = c.session
 	res, err := tx.execStmt(ctx, s, args)
 	if err != nil {
 		tx.Rollback()
@@ -727,7 +811,7 @@ func (c *Conn) execStmt(ctx context.Context, s sql.Stmt, args []any) (Result, er
 
 func isTxControl(s sql.Stmt) bool {
 	switch s.(type) {
-	case *sql.Begin, *sql.Commit, *sql.Rollback:
+	case *sql.Begin, *sql.Commit, *sql.Rollback, *sql.Savepoint, *sql.Release:
 		return true
 	}
 	return false

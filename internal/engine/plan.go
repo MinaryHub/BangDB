@@ -55,7 +55,9 @@ type access struct {
 
 	subs    []*access // accUnion
 	hashCol int       // accHash: hashed column (-1 = rowid)
-	hash    map[string][]hashRow
+	// hashConv converts the hashed column's values for the comparison.
+	hashConv conv
+	hash     map[string][]hashRow
 }
 
 type hashRow struct {
@@ -67,12 +69,20 @@ type hashRow struct {
 type level struct {
 	t       *Table
 	alias   string
-	offset  int // first slot of this table in env.row
-	left    bool
+	offset  int  // first slot of this table in env.row
+	left    bool // LEFT or FULL JOIN
+	right   bool // RIGHT or FULL JOIN
 	acc     *access
 	filters []evalFn    // conditions checked once this level's row is bound
 	virtual [][]any     // rows of a derived table (FROM (SELECT ...))
 	stats   *levelStats // set by EXPLAIN ANALYZE
+
+	// lazy computes virtual before each run, for a derived table that
+	// depends on the row of an enclosing query.
+	lazy func() ([][]any, error)
+
+	hint    string // INDEXED BY
+	noIndex bool   // NOT INDEXED
 
 	// A table-valued function (virtual is then empty, not nil): its rows
 	// are computed from fnArgs for every row of the levels before it.
@@ -91,6 +101,34 @@ type levelStats struct {
 
 func (l *level) rowidSlot() int { return l.offset + len(l.t.Columns) }
 
+// indexes returns the indexes the planner may use for the level's table.
+func (l *level) indexes() []*Index {
+	switch {
+	case l.noIndex:
+		return nil
+	case l.hint != "":
+		for _, ix := range l.t.indexes {
+			if strings.EqualFold(ix.Name, l.hint) {
+				return []*Index{ix}
+			}
+		}
+	}
+	return l.t.indexes
+}
+
+// joinDesc describes the kind of join for EXPLAIN.
+func (l *level) joinDesc() string {
+	switch {
+	case l.left && l.right:
+		return " (FULL JOIN)"
+	case l.left:
+		return " (LEFT JOIN)"
+	case l.right:
+		return " (RIGHT JOIN)"
+	}
+	return ""
+}
+
 // conjuncts splits an AND tree into its parts.
 func conjuncts(e sql.Expr) []sql.Expr {
 	if e == nil {
@@ -100,7 +138,22 @@ func conjuncts(e sql.Expr) []sql.Expr {
 		return append(conjuncts(b.L), conjuncts(b.R)...)
 	}
 	if bt, ok := e.(*sql.Between); ok && !bt.Not {
-		return []sql.Expr{&sql.Binary{Op: ">=", L: bt.X, R: bt.Lo}, &sql.Binary{Op: "<=", L: bt.X, R: bt.Hi}}
+		return append(conjuncts(&sql.Binary{Op: ">=", L: bt.X, R: bt.Lo}), conjuncts(&sql.Binary{Op: "<=", L: bt.X, R: bt.Hi})...)
+	}
+	if b, ok := e.(*sql.Binary); ok && flipOp[b.Op] != "" {
+		l, isRow := b.L.(*sql.Row)
+		rr, isRow2 := b.R.(*sql.Row)
+		if isRow && isRow2 && len(l.Items) == len(rr.Items) && len(l.Items) > 0 {
+			if b.Op == "=" { // (a, b) = (c, d) is a = c AND b = d
+				var out []sql.Expr
+				for i := range l.Items {
+					out = append(out, conjuncts(&sql.Binary{Op: "=", L: l.Items[i], R: rr.Items[i]})...)
+				}
+				return out
+			}
+			// (a, b) > (c, d) implies a >= c, which an index can find.
+			return append([]sql.Expr{e}, conjuncts(&sql.Binary{Op: b.Op[:1] + "=", L: l.Items[0], R: rr.Items[0]})...)
+		}
 	}
 	return []sql.Expr{e}
 }
@@ -127,6 +180,51 @@ type candidate struct {
 	op    string
 	other sql.Expr
 	list  []sql.Expr
+	conv  conv   // conversion of the other side (see compare.go)
+	coll  string // collation of the comparison ("" for BINARY)
+}
+
+func indexCollation(coll string) string {
+	if coll == "BINARY" {
+		return ""
+	}
+	return coll
+}
+
+// keyPartOf returns the column (or index expression) of level l that e is,
+// apart from a COLLATE.
+func keyPartOf(e sql.Expr, sc *scope, l *level, li int) (int, bool) {
+	for {
+		c, ok := e.(*sql.Collate)
+		if !ok {
+			break
+		}
+		e = c.X
+	}
+	if col, ok := columnOf(e, sc, l, li); ok {
+		return col, true
+	}
+	return keyExprOf(e, sc, l, li)
+}
+
+// keepsValue reports whether the values of an index expression stay the
+// same when they are compared with a column of affinity a: they are of its
+// type already.
+func (l *level) keepsValue(col int, a value.Affinity) bool {
+	if col >= -1 {
+		return false
+	}
+	typ := l.t.keyExprs[-2-col].typ
+	return typ != typeExprAny && typ != value.Any && value.AffinityOf(typ) == a
+}
+
+// compile compiles the value searched for.
+func (cd *candidate) compile(c *compiler) (evalFn, error) {
+	f, err := c.compile(cd.other)
+	if err != nil {
+		return nil, err
+	}
+	return cd.conv.apply(cd.other, f), nil
 }
 
 // columnOf returns the table column referenced by e if it belongs to level l.
@@ -159,78 +257,62 @@ func chooseAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*
 			if !ok {
 				continue
 			}
-			// An index (or the rowid) can only serve a comparison made with
-			// the column's own collation.
-			coll := c.comparisonCollation(x.L, x.R)
-			if coll == "BINARY" {
-				coll = ""
-			}
-			colColl := func(col int) string {
-				if col < 0 {
-					return ""
-				}
-				return l.t.Columns[col].Collate
-			}
-			if col, ok := columnOf(x.L, sc, l, li); ok && refsBelow(x.R, sc, li) && coll == colColl(col) {
-				byCol[col] = append(byCol[col], candidate{col: col, op: x.Op, other: x.R})
-			} else if col, ok := columnOf(x.R, sc, l, li); ok && refsBelow(x.L, sc, li) && coll == colColl(col) {
-				byCol[col] = append(byCol[col], candidate{col: col, op: op, other: x.L})
-			} else if coll != "" {
-				// An expression index keys its values without collation.
-			} else if col, ok := keyExprOf(x.L, sc, l, li); ok && refsBelow(x.R, sc, li) {
-				byCol[col] = append(byCol[col], candidate{col: col, op: x.Op, other: x.R})
-			} else if col, ok := keyExprOf(x.R, sc, l, li); ok && refsBelow(x.L, sc, li) {
-				byCol[col] = append(byCol[col], candidate{col: col, op: op, other: x.L})
+			// An index can only serve a comparison made with its collation,
+			// and one that does not convert the column's side.
+			coll := indexCollation(c.comparisonCollation(x.L, x.R))
+			affL, affR := c.affinityOf(x.L), c.affinityOf(x.R)
+			convL, convR := affinityConv(affL, affR)
+			if col, ok := keyPartOf(x.L, sc, l, li); ok && refsBelow(x.R, sc, li) && (convL == nil || l.keepsValue(col, affR)) {
+				byCol[col] = append(byCol[col], candidate{col: col, op: x.Op, other: x.R, conv: convR, coll: coll})
+			} else if col, ok := keyPartOf(x.R, sc, l, li); ok && refsBelow(x.L, sc, li) && (convR == nil || l.keepsValue(col, affL)) {
+				byCol[col] = append(byCol[col], candidate{col: col, op: op, other: x.L, conv: convL, coll: coll})
 			}
 		case *sql.In:
-			if x.Not {
+			if x.Not || x.Sub != nil {
 				continue
 			}
-			col, ok := columnOf(x.X, sc, l, li)
-			if !ok {
-				col, ok = keyExprOf(x.X, sc, l, li)
-			}
-			if ok {
+			if col, ok := keyPartOf(x.X, sc, l, li); ok {
 				all := true
 				for _, a := range x.List {
 					all = all && refsBelow(a, sc, li)
 				}
 				if all {
-					byCol[col] = append(byCol[col], candidate{col: col, op: "IN", list: x.List})
+					_, conv := affinityConv(c.affinityOf(x.X), value.NoAffinity)
+					byCol[col] = append(byCol[col], candidate{col: col, op: "IN", list: x.List, conv: conv, coll: indexCollation(c.collationOf(x.X))})
 				}
 			}
 		}
 	}
-	find := func(col int, ops ...string) *candidate {
+	find := func(col int, coll string, ops ...string) *candidate {
 		for i, cd := range byCol[col] {
 			for _, op := range ops {
-				if cd.op == op {
+				if cd.op == op && cd.coll == coll {
 					return &byCol[col][i]
 				}
 			}
 		}
 		return nil
 	}
-	compileList := func(list []sql.Expr) ([]evalFn, error) {
-		var out []evalFn
-		for _, e := range list {
+	compileList := func(cd *candidate) ([]evalFn, error) {
+		out := []evalFn{}
+		for _, e := range cd.list {
 			f, err := c.compile(e)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, f)
+			out = append(out, cd.conv.apply(e, f))
 		}
 		return out, nil
 	}
 	name := l.t.Name
 
 	// Equality on the rowid always wins.
-	if cd := find(-1, "="); cd != nil {
-		fns, err := compileList([]sql.Expr{cd.other})
+	if cd := find(-1, "", "="); cd != nil {
+		f, err := cd.compile(c)
 		if err != nil {
 			return nil, err
 		}
-		return &access{kind: accRowidEq, eq: fns, colTyp: value.Integer,
+		return &access{kind: accRowidEq, eq: []evalFn{f}, colTyp: value.Integer,
 			desc: fmt.Sprintf("SEARCH %s USING ROWID (rowid=?)", name)}, nil
 	}
 
@@ -239,8 +321,8 @@ func chooseAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*
 	if tc := l.t.timeColumn(); tc >= 0 && len(byCol[tc]) > 0 {
 		a := &access{kind: accTimeRange, colTyp: value.Integer}
 		tcName := l.t.Columns[tc].Name
-		if cd := find(tc, "="); cd != nil {
-			f, err := c.compile(cd.other)
+		if cd := find(tc, "", "="); cd != nil {
+			f, err := cd.compile(c)
 			if err != nil {
 				return nil, err
 			}
@@ -248,7 +330,7 @@ func chooseAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*
 			a.desc = fmt.Sprintf("SEARCH %s USING TIME RANGE (%s=?)", name, tcName)
 			return a, nil
 		}
-		parts, err := setRange(a, byCol[tc], tcName, c)
+		parts, err := setRange(a, byCol[tc], "", tcName, c)
 		if err != nil {
 			return nil, err
 		}
@@ -267,22 +349,25 @@ func chooseAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*
 		score int
 	}
 	var best *plan
-	for _, ix := range l.t.indexes {
+	for _, ix := range l.indexes() {
+		if ix.stale {
+			continue // its entries were computed differently (see refreshIndexes)
+		}
 		if ix.Where != "" && !impliesIndexWhere(ix, conds, sc, l, li) {
 			continue // a partial index lacks the rows its WHERE excludes
 		}
 		p := &plan{ix: ix}
 		for i, col := range ix.cols {
-			if ix.types[i] == value.Any || find(col, "=") == nil {
+			if ix.types[i] == value.Any || find(col, ix.colls[i], "=") == nil {
 				break
 			}
 			p.eqN++
 		}
 		if p.eqN < len(ix.cols) && ix.types[p.eqN] != value.Any {
 			next := ix.cols[p.eqN]
-			p.in = find(next, "IN")
+			p.in = find(next, ix.colls[p.eqN], "IN")
 			// Values of an expression of unknown type are not keyed in order.
-			p.rng = p.in == nil && ix.types[p.eqN] != typeExprAny && find(next, "<", "<=", ">", ">=") != nil
+			p.rng = p.in == nil && ix.types[p.eqN] != typeExprAny && find(next, ix.colls[p.eqN], "<", "<=", ">", ">=") != nil
 		}
 		switch {
 		case p.eqN == len(ix.cols) && ix.Unique:
@@ -308,11 +393,11 @@ func chooseAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*
 			best = p
 		}
 	}
-	rowidIn, rowidRange := find(-1, "IN"), find(-1, "<", "<=", ">", ">=") != nil
+	rowidIn, rowidRange := find(-1, "", "IN"), find(-1, "", "<", "<=", ">", ">=") != nil
 	switch {
 	case best != nil && best.score >= 100:
 	case rowidIn != nil:
-		fns, err := compileList(rowidIn.list)
+		fns, err := compileList(rowidIn)
 		if err != nil {
 			return nil, err
 		}
@@ -321,7 +406,7 @@ func chooseAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*
 	case best != nil && best.score >= 70:
 	case rowidRange:
 		a := &access{kind: accRowidRange, colTyp: value.Integer}
-		parts, err := setRange(a, byCol[-1], "rowid", c)
+		parts, err := setRange(a, byCol[-1], "", "rowid", c)
 		if err != nil {
 			return nil, err
 		}
@@ -341,7 +426,7 @@ func chooseAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*
 	a := &access{kind: accIndex, ix: ix}
 	var parts []string
 	for i, col := range ix.cols[:best.eqN] {
-		f, err := c.compile(find(col, "=").other)
+		f, err := find(col, ix.colls[i], "=").compile(c)
 		if err != nil {
 			return nil, err
 		}
@@ -356,14 +441,14 @@ func chooseAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*
 		a.coll = ix.colls[best.eqN]
 		colName := ix.Columns[best.eqN]
 		if best.in != nil {
-			fns, err := compileList(best.in.list)
+			fns, err := compileList(best.in)
 			if err != nil {
 				return nil, err
 			}
 			a.in = fns
 			parts = append(parts, fmt.Sprintf("%s IN (%d values)", colName, len(fns)))
 		} else if best.rng {
-			rp, err := setRange(a, byCol[next], colName, c)
+			rp, err := setRange(a, byCol[next], a.coll, colName, c)
 			if err != nil {
 				return nil, err
 			}
@@ -399,31 +484,35 @@ func prefixRows(ix *Index, n int) float64 {
 	return math.Inf(1)
 }
 
-// setRange fills a's bounds from the range candidates of one column.
-func setRange(a *access, cands []candidate, colName string, c *compiler) ([]string, error) {
-	var lo, hi sql.Expr
-	for _, cd := range cands {
+// setRange fills a's bounds from the range candidates of one column that
+// compare with collation coll.
+func setRange(a *access, cands []candidate, coll, colName string, c *compiler) ([]string, error) {
+	var lo, hi *candidate
+	for i, cd := range cands {
+		if cd.coll != coll {
+			continue
+		}
 		switch cd.op {
 		case ">", ">=":
 			if lo == nil {
-				lo, a.loInc = cd.other, cd.op == ">="
+				lo, a.loInc = &cands[i], cd.op == ">="
 			}
 		case "<", "<=":
 			if hi == nil {
-				hi, a.hiInc = cd.other, cd.op == "<="
+				hi, a.hiInc = &cands[i], cd.op == "<="
 			}
 		}
 	}
 	var parts []string
 	var err error
 	if lo != nil {
-		if a.lo, err = c.compile(lo); err != nil {
+		if a.lo, err = lo.compile(c); err != nil {
 			return nil, err
 		}
 		parts = append(parts, colName+map[bool]string{true: ">=", false: ">"}[a.loInc]+"?")
 	}
 	if hi != nil {
-		if a.hi, err = c.compile(hi); err != nil {
+		if a.hi, err = hi.compile(c); err != nil {
 			return nil, err
 		}
 		parts = append(parts, colName+map[bool]string{true: "<=", false: "<"}[a.hiInc]+"?")
@@ -490,18 +579,20 @@ func hashAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*ac
 		} else {
 			continue
 		}
-		if col >= 0 && l.t.Columns[col].Collate != "" || c.comparisonCollation(b.L, b.R) != "" {
-			continue // hash keys use binary equality
-		}
 		f, err := c.compile(other)
 		if err != nil {
 			return nil, err
 		}
+		mine, theirs := c.comparison(b.L, b.R)
+		if other == b.L {
+			mine, theirs = theirs, mine
+		}
+		f = theirs.apply(other, f)
 		name := "rowid"
 		if col >= 0 {
 			name = l.t.Columns[col].Name
 		}
-		return &access{kind: accHash, hashCol: col, eq: []evalFn{f},
+		return &access{kind: accHash, hashCol: col, hashConv: mine, eq: []evalFn{f},
 			desc: fmt.Sprintf("SCAN %s USING HASH (%s=?)", l.t.Name, name)}, nil
 	}
 	return nil, nil
@@ -525,7 +616,7 @@ func refsBelow(e sql.Expr, sc *scope, li int) bool {
 				ok = false
 			}
 		case *sql.Func:
-			if isAggregateCall(x) {
+			if isAggregateCall(x) || volatileCall(x) {
 				ok = false
 			}
 		case *sql.Subquery, *sql.Exists:
@@ -785,7 +876,7 @@ func (x *execCtx) scanHash(l *level, e *env, visit func(rowid int64, row []any) 
 			if acc.hashCol >= 0 {
 				k = row[acc.hashCol]
 			}
-			if k != nil {
+			if k = acc.hashConv.of(k); k != nil {
 				key := string(numKey(k))
 				acc.hash[key] = append(acc.hash[key], hashRow{rowid, row})
 			}
@@ -1079,277 +1170,6 @@ func (x *execCtx) scanIndexReverse(acc *access, e *env, tree store.IndexStore, p
 	return err
 }
 
-// buildLevels resolves the FROM clause into a scope and per-table levels,
-// pushes WHERE conjuncts down to the earliest level where they can be
-// evaluated and chooses an access path per level. Remaining conditions are
-// returned as the final filter.
-func (x *execCtx) buildLevels(from []sql.TableRef, lefts []bool, ons []sql.Expr, where sql.Expr) (*scope, []*level, []evalFn, error) {
-	sc := &scope{outer: x.outer}
-	var levels []*level
-	seen := map[string]bool{}
-	for i, ref := range from {
-		var t *Table
-		var virtual [][]any
-		var rec *cteDef // the recursive WITH table this level reads
-		var fn *tableFunc
-		var pushed []derivedFilter
-		refAlias := ref.Alias
-		if refAlias == "" {
-			refAlias = ref.Name
-		}
-		if ref.Func {
-			var err error
-			if fn, err = lookupTableFunc(ref.Name, len(ref.Args)); err != nil {
-				return nil, nil, nil, err
-			}
-			t, virtual = fn.table(ref.Name), [][]any{}
-		} else if def := x.cte(ref.Name); def != nil && ref.Sub == nil && !ref.Base {
-			var err error
-			if !def.done && !def.running {
-				filters := x.derivedFilters(from, i, ons, where, refAlias)
-				if t, virtual, pushed, err = x.filteredCTE(def, ref.Name, filters); err != nil {
-					return nil, nil, nil, err
-				}
-			}
-			if pushed == nil {
-				if t, virtual, err = x.cteTable(def, ref.Name); err != nil {
-					return nil, nil, nil, err
-				}
-			}
-			if def.running {
-				rec = def
-			}
-		} else if ref.Sub != nil {
-			// Derived table: run the subquery once and scan its rows.
-			res, p, err := x.execPushed(ref.Sub, nil, x.derivedFilters(from, i, ons, where, ref.Alias))
-			pushed = p
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			t = &Table{Name: ref.Alias, RowidCol: -1}
-			for _, c := range res.Columns {
-				t.Columns = append(t.Columns, Column{Name: c, Type: value.Any})
-			}
-			virtual = res.Rows
-			if virtual == nil {
-				virtual = [][]any{}
-			}
-		} else if v := x.cat.view(ref.Name); v != nil && x.cat.table(ref.Name) == nil {
-			alias := ref.Alias
-			if alias == "" {
-				alias = v.Name
-			}
-			var err error
-			if t, virtual, pushed, err = x.viewTable(v, alias, x.derivedFilters(from, i, ons, where, alias)...); err != nil {
-				return nil, nil, nil, err
-			}
-		} else {
-			var err error
-			if t, err = x.table(ref.Name); err != nil {
-				return nil, nil, nil, err
-			}
-		}
-		alias := ref.Alias
-		if alias == "" {
-			alias = t.Name
-		}
-		if seen[strings.ToLower(alias)] {
-			return nil, nil, nil, fmt.Errorf("bangdb: ambiguous table name %s (use an alias)", alias)
-		}
-		seen[strings.ToLower(alias)] = true
-		l := &level{t: t, alias: alias, offset: len(sc.cols), left: lefts[i], virtual: virtual, fn: fn, pushed: pushedDesc(pushed)}
-		if rec != nil {
-			rec.levels = append(rec.levels, l)
-		}
-		for _, c := range t.Columns {
-			sc.cols = append(sc.cols, scopeCol{table: strings.ToLower(alias), name: strings.ToLower(c.Name), level: i, coll: c.Collate})
-		}
-		sc.cols = append(sc.cols, scopeCol{table: strings.ToLower(alias), name: "rowid", level: i, hidden: true})
-		levels = append(levels, l)
-	}
-	c := &compiler{x: x, sc: sc}
-	for i, l := range levels {
-		if l.fn == nil {
-			continue
-		}
-		// The arguments are evaluated for each row of the tables before.
-		for _, a := range from[i].Args {
-			if containsSubquery(a) || hasAggregate(a) {
-				return nil, nil, nil, fmt.Errorf("bangdb: subqueries and aggregate functions are not allowed in the arguments of %s()", l.fn.name)
-			}
-			lvl, err := maxLevel(a, sc)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			if lvl >= i {
-				return nil, nil, nil, fmt.Errorf("bangdb: the arguments of %s() may only use tables to its left", l.fn.name)
-			}
-			f, err := c.compile(a)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			l.fnArgs = append(l.fnArgs, f)
-		}
-	}
-	if order := x.reorderJoin(sc, levels, lefts, ons, where, c); order != nil {
-		// Inner joins only: ON conditions are WHERE conditions, placed by
-		// the tables they use.
-		pos := make([]int, len(order))
-		reordered := make([]*level, len(order))
-		for k, li := range order {
-			pos[li] = k
-			reordered[k] = levels[li]
-		}
-		for i := range sc.cols {
-			sc.cols[i].level = pos[sc.cols[i].level]
-		}
-		levels = reordered
-		for i, on := range ons {
-			if on != nil {
-				if where == nil {
-					where = on
-				} else {
-					where = &sql.Binary{Op: "AND", L: where, R: on}
-				}
-				ons[i] = nil
-			}
-		}
-	}
-	accessConds := make([][]sql.Expr, len(levels))
-	var final []evalFn
-	// ON conditions belong to their join level.
-	for i, on := range ons {
-		for _, cj := range conjuncts(on) {
-			if _, err := maxLevel(cj, sc); err != nil {
-				return nil, nil, nil, err
-			}
-			f, err := c.compile(cj)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			levels[i].filters = append(levels[i].filters, f)
-			if !containsSubquery(cj) {
-				accessConds[i] = append(accessConds[i], cj)
-			}
-		}
-	}
-	for _, cj := range conjuncts(where) {
-		if hasAggregate(cj) {
-			return nil, nil, nil, fmt.Errorf("bangdb: misuse of aggregate function in WHERE")
-		}
-		lvl, err := maxLevel(cj, sc)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		f, err := c.compile(cj)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		lvl = max(lvl, 0)
-		// A WHERE condition on an outer-joined table must see the
-		// NULL-extended row, so it is evaluated after the join. Without
-		// any table (SELECT ... WHERE ...) everything is a final filter.
-		// Conditions with subqueries may reference any table; they run last.
-		if len(levels) == 0 || levels[lvl].left || containsSubquery(cj) {
-			final = append(final, f)
-			continue
-		}
-		levels[lvl].filters = append(levels[lvl].filters, f)
-		accessConds[lvl] = append(accessConds[lvl], cj)
-	}
-	for i, l := range levels {
-		if l.fn != nil {
-			l.acc = &access{kind: accFull, desc: "SCAN FUNCTION " + l.fn.name}
-			continue
-		}
-		if l.virtual != nil {
-			l.acc = &access{kind: accFull, desc: "SCAN SUBQUERY " + l.alias + l.pushed}
-			if a, err := hashAccess(sc, l, i, accessConds[i], c); err != nil {
-				return nil, nil, nil, err
-			} else if a != nil {
-				a.desc = fmt.Sprintf("SCAN SUBQUERY %s USING HASH%s", l.alias, strings.TrimPrefix(a.desc, "SCAN "+l.t.Name+" USING HASH")) + l.pushed
-				l.acc = a
-			}
-			continue
-		}
-		acc, err := chooseAccess(sc, l, i, accessConds[i], c)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		l.acc = acc
-	}
-	return sc, levels, final, nil
-}
-
-// runJoin enumerates all combined rows of levels (nested loop join) and calls
-// emit for each one passing all filters. emit returns false to stop.
-func (x *execCtx) runJoin(levels []*level, final []evalFn, e *env, emit func() (bool, error)) error {
-	j := joiner{x: x, levels: levels, final: final, e: e, emit: emit}
-	return j.run(0)
-}
-
-type joiner struct {
-	x       *execCtx
-	levels  []*level
-	final   []evalFn
-	e       *env
-	emit    func() (bool, error)
-	stopped bool
-}
-
-func (j *joiner) run(li int) error {
-	e := j.e
-	if li == len(j.levels) {
-		ok, err := passes(j.final, e)
-		if err != nil || !ok {
-			return err
-		}
-		cont, err := j.emit()
-		if !cont {
-			j.stopped = true
-		}
-		return err
-	}
-	l := j.levels[li]
-	matched := false
-	st := l.stats
-	if st != nil {
-		st.loops++
-	}
-	err := j.x.scanLevel(l, e, func(rowid int64, row []any) (bool, error) {
-		copy(e.row[l.offset:], row)
-		e.row[l.rowidSlot()] = rowid
-		if st != nil {
-			st.scanned++
-		}
-		ok, err := passes(l.filters, e)
-		if err != nil || !ok {
-			return err == nil, err
-		}
-		if st != nil {
-			st.rows++
-		}
-		matched = true
-		if err := j.run(li + 1); err != nil {
-			return false, err
-		}
-		return !j.stopped, nil
-	})
-	if err != nil || j.stopped {
-		return err
-	}
-	if !matched && l.left {
-		if st != nil {
-			st.rows++
-		}
-		for i := l.offset; i <= l.rowidSlot(); i++ {
-			e.row[i] = nil
-		}
-		return j.run(li + 1)
-	}
-	return nil
-}
-
 func passes(filters []evalFn, e *env) (bool, error) {
 	for _, f := range filters {
 		v, err := f(e)
@@ -1441,28 +1261,59 @@ func (o *keyOrder) flush() (bool, error) {
 
 // impliesIndexWhere reports whether conds (ANDed) imply the WHERE of a
 // partial index: each of its terms must appear among them, written the same
-// way (column references may carry this table's name or alias).
+// way (column references may carry this table's name or alias). A term
+// "c IS NOT NULL" also follows from a comparison of c.
 func impliesIndexWhere(ix *Index, conds []sql.Expr, sc *scope, l *level, li int) bool {
 	where, err := sql.ParseExpr(ix.Where)
 	if err != nil {
 		return false
 	}
-	have := map[string]bool{}
+	have, notNull := map[string]bool{}, map[int]bool{}
 	for _, e := range conds {
 		if s, ok := unqualified(e, sc, l, li); ok {
 			have[s] = true
 		}
+		var sides []sql.Expr
+		switch x := e.(type) {
+		case *sql.Binary:
+			if flipOp[x.Op] != "" || x.Op == "!=" {
+				sides = []sql.Expr{x.L, x.R}
+			}
+		case *sql.In:
+			sides = []sql.Expr{x.X}
+		case *sql.Like:
+			sides = []sql.Expr{x.X}
+		}
+		for _, side := range sides {
+			if col, ok := columnOf(side, sc, l, li); ok {
+				notNull[col] = true
+			}
+		}
 	}
 	for _, term := range conjuncts(where) {
-		if !have[sql.FormatExpr(term)] {
+		if n, ok := term.(*sql.IsNull); ok && n.Not {
+			if r, ok := n.X.(*sql.ColumnRef); ok && notNull[l.t.ColIndex(r.Name)] {
+				continue
+			}
+		}
+		text := sql.FormatExprCols(term, func(r *sql.ColumnRef) string { return l.t.columnText(r.Name) })
+		if !have[text] {
 			return false
 		}
 	}
 	return true
 }
 
-// unqualified formats e with the table names of its column references
-// removed, if they all name columns of level l (and nothing else).
+// columnText is how conditions on t are written when they are compared.
+func (t *Table) columnText(name string) string {
+	if i := t.ColIndex(name); i >= 0 {
+		name = t.Columns[i].Name
+	}
+	return sql.QuoteIdent(name)
+}
+
+// unqualified formats e with the plain names of its columns, if they are
+// all columns of level l (and there is nothing else that varies).
 func unqualified(e sql.Expr, sc *scope, l *level, li int) (string, bool) {
 	ok := true
 	walk(e, func(n sql.Expr) {
@@ -1473,24 +1324,12 @@ func unqualified(e sql.Expr, sc *scope, l *level, li int) (string, bool) {
 			}
 		case *sql.Subquery, *sql.Exists, *sql.Param:
 			ok = false
+		case *sql.In:
+			ok = ok && r.Sub == nil
 		}
 	})
 	if !ok {
 		return "", false
 	}
-	var refs []*sql.ColumnRef
-	walk(e, func(n sql.Expr) {
-		if r, ok := n.(*sql.ColumnRef); ok {
-			refs = append(refs, r)
-		}
-	})
-	saved := make([]string, len(refs))
-	for i, r := range refs {
-		saved[i], r.Table = r.Table, ""
-	}
-	s := sql.FormatExpr(e)
-	for i, r := range refs {
-		r.Table = saved[i]
-	}
-	return s, true
+	return sql.FormatExprCols(e, func(r *sql.ColumnRef) string { return l.t.columnText(r.Name) }), true
 }

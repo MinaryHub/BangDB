@@ -304,12 +304,12 @@ func rangeShare(acc *access, size float64) float64 {
 // nil. Joins with LEFT JOIN keep their order, as do queries whose ORDER BY
 // with LIMIT may be served by scanning the first table in order
 // (keepJoinOrder).
-func (x *execCtx) reorderJoin(sc *scope, levels []*level, lefts []bool, ons []sql.Expr, where sql.Expr, c *compiler) []int {
+func (x *execCtx) reorderJoin(sc *scope, levels []*level, items []fromItem, where sql.Expr, c *compiler) []int {
 	if len(levels) < 2 || x.keepJoinOrder {
 		return nil
 	}
-	for _, left := range lefts {
-		if left {
+	for _, item := range items {
+		if item.left || item.right {
 			return nil
 		}
 	}
@@ -319,9 +319,13 @@ func (x *execCtx) reorderJoin(sc *scope, levels []*level, lefts []bool, ons []sq
 		}
 	}
 	var conds []sql.Expr
-	for _, e := range append(append([]sql.Expr(nil), ons...), where) {
+	all := []sql.Expr{where}
+	for _, item := range items {
+		all = append(all, item.on)
+	}
+	for _, e := range all {
 		for _, cj := range conjuncts(e) {
-			if containsSubquery(cj) || hasAggregate(cj) {
+			if containsSubquery(cj) || x.hasAggregate(cj) {
 				continue
 			}
 			if _, err := maxLevel(cj, sc); err != nil {

@@ -71,7 +71,7 @@ func (t *Table) compileStored(e sql.Expr) (evalFn, error) {
 	}
 	sc := &scope{}
 	for _, c := range t.Columns {
-		sc.cols = append(sc.cols, scopeCol{table: strings.ToLower(t.Name), name: strings.ToLower(c.Name), coll: c.Collate})
+		sc.cols = append(sc.cols, scopeCol{table: strings.ToLower(t.Name), name: strings.ToLower(c.Name), coll: c.Collate, typ: c.Type})
 	}
 	return (&compiler{sc: sc}).compile(e)
 }
@@ -79,9 +79,17 @@ func (t *Table) compileStored(e sql.Expr) (evalFn, error) {
 // nondeterministic lists the functions whose result does not depend on
 // their arguments alone.
 var nondeterministic = map[string]bool{"CURRENT_TIMESTAMP": true, "CURRENT_DATE": true, "CURRENT_TIME": true, "NOW": true,
-	"RANDOM": true, "RAISE": true, "LAST_INSERT_ROWID": true, "CHANGES": true}
+	"RANDOM": true, "RANDOMBLOB": true, "GEN_RANDOM_UUID": true, "UUID": true, "RAISE": true,
+	"LAST_INSERT_ROWID": true, "CHANGES": true, "TOTAL_CHANGES": true}
 
-var dateFuncs = map[string]bool{"DATE": true, "TIME": true, "DATETIME": true, "JULIANDAY": true, "UNIXEPOCH": true, "STRFTIME": true}
+// volatileFuncs give another value on every call, so conditions with them
+// are checked for each row instead of being looked up once.
+// Nothing is known about the application's functions, so they count as such.
+var volatileFuncs = map[string]bool{"RANDOM": true, "RANDOMBLOB": true, "GEN_RANDOM_UUID": true, "UUID": true}
+
+func volatileCall(f *sql.Func) bool { return volatileFuncs[f.Name] || !isBuiltinFunc(f.Name) }
+
+var dateFuncs = map[string]bool{"DATE": true, "TIME": true, "DATETIME": true, "JULIANDAY": true, "UNIXEPOCH": true, "STRFTIME": true, "TIMEDIFF": true}
 
 // validateStored checks that e may be stored with a table: no subqueries,
 // aggregates, window functions or parameters, and nothing that depends on
@@ -201,15 +209,15 @@ func exprType(e sql.Expr, t *Table) value.Type {
 		case []byte:
 			return value.Blob
 		}
-	case *sql.IsNull, *sql.In, *sql.Between, *sql.Like:
+	case *sql.IsNull, *sql.IsTrue, *sql.In, *sql.Between, *sql.Like:
 		return value.Integer
 	case *sql.Unary:
-		if x.Op == "NOT" {
+		if x.Op == "NOT" || x.Op == "~" {
 			return value.Integer
 		}
 	case *sql.Binary:
 		switch x.Op {
-		case "=", "!=", "<", "<=", ">", ">=", "AND", "OR":
+		case "=", "!=", "<", "<=", ">", ">=", "AND", "OR", "IS", "IS NOT", "&", "|", "<<", ">>":
 			return value.Integer
 		case "||":
 			return value.Text
@@ -223,9 +231,11 @@ func exprType(e sql.Expr, t *Table) value.Type {
 				}
 			}
 		case "LOWER", "UPPER", "TRIM", "LTRIM", "RTRIM", "REPLACE", "SUBSTR", "SUBSTRING", "TYPEOF",
-			"DATE", "TIME", "DATETIME", "STRFTIME", "HEX":
+			"DATE", "TIME", "DATETIME", "STRFTIME", "HEX", "LEFT", "RIGHT", "LPAD", "RPAD", "REVERSE", "REPEAT",
+			"CONCAT", "CONCAT_WS", "PRINTF", "FORMAT", "QUOTE", "CHAR", "SPLIT_PART", "REGEXP_REPLACE", "REGEXP_SUBSTR",
+			"MD5", "SHA1", "SHA256":
 			return value.Text
-		case "LENGTH", "INSTR", "UNIXEPOCH", "UNICODE":
+		case "LENGTH", "INSTR", "UNICODE", "OCTET_LENGTH", "SIGN", "STARTS_WITH", "LIKE", "GLOB", "REGEXP", "REGEXP_LIKE":
 			return value.Integer
 		case "JULIANDAY":
 			return value.Real
@@ -314,14 +324,40 @@ func (ix *Index) keyPartList() string {
 		} else {
 			parts[i] = sql.QuoteIdent(c)
 		}
+		if i < len(ix.Colls) && ix.Colls[i] != "" {
+			parts[i] += " COLLATE " + ix.Colls[i]
+		}
 	}
 	return strings.Join(parts, ", ")
 }
 
 // ---- generated columns ----
 
+// setGenerated completes generated column i of a new definition, whose
+// expression is e (nil: the column is an ordinary one).
+func (t *Table) setGenerated(i int, e sql.Expr) error {
+	if e == nil {
+		return nil
+	}
+	err := t.checkGenerated(i, e)
+	if err == nil {
+		t.Columns[i].Generated, err = t.storedText(e)
+	}
+	if err == nil {
+		_, err = t.compileStored(e)
+	}
+	if err != nil {
+		return fmt.Errorf("bangdb: generated column %s.%s: %w", t.Name, t.Columns[i].Name, trimBangdb(err))
+	}
+	return nil
+}
+
 // compileGenerated compiles the expressions of t's generated columns.
 func (t *Table) compileGenerated() {
+	fail := func(i int, err error) {
+		err = fmt.Errorf("bangdb: generated column %s.%s: %w", t.Name, t.Columns[i].Name, trimBangdb(err))
+		t.Columns[i].genFn = func(*env) (any, error) { return nil, err }
+	}
 	t.hasGen = false
 	for i := range t.Columns {
 		c := &t.Columns[i]
@@ -338,14 +374,62 @@ func (t *Table) compileGenerated() {
 			c.genFn, err = t.compileStored(e)
 		}
 		if err != nil {
-			err := fmt.Errorf("bangdb: generated column %s.%s: %w", t.Name, c.Name, err)
-			c.genFn = func(*env) (any, error) { return nil, err }
+			fail(i, err)
+		}
+	}
+	if !t.hasGen {
+		return
+	}
+	order, err := t.generatedOrder()
+	t.genOrder = order
+	if err != nil {
+		for i, c := range t.Columns {
+			if c.Generated != "" {
+				t.genOrder = append(t.genOrder, i)
+				fail(i, err)
+			}
 		}
 	}
 }
 
+// generatedOrder returns the generated columns so that each comes after the
+// ones its expression refers to.
+func (t *Table) generatedOrder() ([]int, error) {
+	var out []int
+	state := make([]byte, len(t.Columns)) // 1: being visited, 2: done
+	var visit func(i int) error
+	visit = func(i int) error {
+		if t.Columns[i].Generated == "" || state[i] == 2 {
+			return nil
+		}
+		if state[i] == 1 {
+			return fmt.Errorf("bangdb: generated columns of %s refer to each other in a loop: %s", t.Name, t.Columns[i].Name)
+		}
+		state[i] = 1
+		var err error
+		if e, perr := sql.ParseExpr(t.Columns[i].Generated); perr == nil {
+			walk(e, func(n sql.Expr) {
+				if r, ok := n.(*sql.ColumnRef); ok && err == nil {
+					if j := t.ColIndex(r.Name); j >= 0 {
+						err = visit(j)
+					}
+				}
+			})
+		}
+		state[i] = 2
+		out = append(out, i)
+		return err
+	}
+	for i := range t.Columns {
+		if err := visit(i); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // checkGenerated checks the columns used by the expression of generated
-// column i: they must be ordinary columns of the table.
+// column i: they must be other columns of the table.
 func (t *Table) checkGenerated(i int, e sql.Expr) error {
 	var err error
 	walk(e, func(n sql.Expr) {
@@ -358,8 +442,6 @@ func (t *Table) checkGenerated(i int, e sql.Expr) error {
 			err = fmt.Errorf("no such column: %s", sql.FormatExpr(r))
 		case j == i:
 			err = errors.New("the expression refers to the column itself")
-		case t.Columns[j].Generated != "":
-			err = fmt.Errorf("the expression refers to generated column %s", t.Columns[j].Name)
 		}
 	})
 	return err
@@ -368,14 +450,16 @@ func (t *Table) checkGenerated(i int, e sql.Expr) error {
 // generate computes the generated columns of row (len(t.Columns) values).
 func (t *Table) generate(row []any) error {
 	e := &env{row: row}
-	for i := range t.Columns {
-		if f := t.Columns[i].genFn; f != nil {
-			v, err := f(e)
-			if err != nil {
-				return err
-			}
-			row[i] = v
+	for _, i := range t.genOrder {
+		c := &t.Columns[i]
+		v, err := c.genFn(e)
+		if err != nil {
+			return err
 		}
+		if v, err = value.Coerce(v, c.Type); err != nil {
+			return fmt.Errorf("bangdb: column %s.%s: %w", t.Name, c.Name, err)
+		}
+		row[i] = v
 	}
 	return nil
 }

@@ -29,8 +29,10 @@ type ForeignKey struct {
 	Columns    []string // empty for the column form
 	RefTable   string
 	RefColumns []string // empty: the referenced table's primary key
-	OnDelete   string   // NO ACTION (default), RESTRICT, CASCADE, SET NULL
+	OnDelete   string   // NO ACTION (default), RESTRICT, CASCADE, SET NULL, SET DEFAULT
 	OnUpdate   string
+	// Deferred is DEFERRABLE INITIALLY DEFERRED: checked at COMMIT.
+	Deferred bool
 }
 
 type CreateTable struct {
@@ -44,22 +46,27 @@ type CreateTable struct {
 	Using       string // storage kind (CREATE TABLE ... USING kind); "" = default
 	// UsingOptions are the kind's options: USING kind WITH (name = value).
 	UsingOptions map[string]string
+	// As is the query of CREATE TABLE ... AS SELECT: it gives the columns
+	// and the rows (Columns and the constraints are then empty).
+	As *Select
 }
 
 type CreateView struct {
 	Name        string
 	IfNotExists bool
+	OrReplace   bool
 	Columns     []string // optional column names
 	Select      *Select
 	SQL         string // the SELECT's original text
 }
 
-// CreateTrigger is CREATE TRIGGER name {BEFORE|AFTER} {INSERT|DELETE|
-// UPDATE [OF cols]} ON table [FOR EACH ROW] [WHEN expr] BEGIN stmts END.
+// CreateTrigger is CREATE TRIGGER name {BEFORE|AFTER|INSTEAD OF}
+// {INSERT|DELETE|UPDATE [OF cols]} ON table [FOR EACH ROW] [WHEN expr]
+// BEGIN stmts END.
 type CreateTrigger struct {
 	Name        string
 	IfNotExists bool
-	Timing      string   // BEFORE or AFTER
+	Timing      string   // BEFORE, AFTER or INSTEAD OF (views)
 	Event       string   // INSERT, UPDATE or DELETE
 	Columns     []string // UPDATE OF columns
 	Table       string
@@ -119,6 +126,14 @@ type AlterTableDropColumn struct {
 	Column string
 }
 
+// AlterTableAlterColumn is ALTER TABLE t ALTER [COLUMN] c action.
+type AlterTableAlterColumn struct {
+	Table  string
+	Column string
+	Action string // SET NOT NULL, DROP NOT NULL, SET DEFAULT, DROP DEFAULT
+	Value  Expr   // SET DEFAULT
+}
+
 type CreateIndex struct {
 	Name    string
 	Table   string
@@ -151,23 +166,31 @@ type CTE struct {
 }
 
 type Insert struct {
-	With       *With
-	Table      string
-	Columns    []string
-	Rows       [][]Expr // VALUES rows, or
-	Select     *Select  // INSERT ... SELECT
-	Or         string   // "", "IGNORE" or "REPLACE" (INSERT OR ...)
-	OnConflict *OnConflict
-	Returning  []SelectItem
+	With    *With
+	Table   string
+	Alias   string // INSERT INTO t AS alias (used by ON CONFLICT DO UPDATE)
+	Columns []string
+	Rows    [][]Expr // VALUES rows, or
+	Select  *Select  // INSERT ... SELECT, or
+	// DefaultValues is INSERT INTO t DEFAULT VALUES: one row of defaults.
+	DefaultValues bool
+	Or            string // "", "IGNORE" or "REPLACE" (INSERT OR ...)
+	OnConflict    *OnConflict
+	Returning     []SelectItem
 }
 
 // OnConflict is the UPSERT clause:
-// ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ... [WHERE ...].
+// ON CONFLICT [(cols) [WHERE cond]] DO NOTHING | DO UPDATE SET ... [WHERE ...].
 type OnConflict struct {
-	Target    []string // empty: any uniqueness conflict
-	DoNothing bool
-	Sets      []Assignment
-	Where     Expr
+	Target []string // empty: any uniqueness conflict
+	// TargetExprs is nil, or has an entry per target part as in
+	// CreateIndex.Exprs: the expression of a part that is not a column.
+	TargetExprs []Expr
+	TargetWhere Expr // condition of the partial unique index that is meant
+	DoNothing   bool
+	Sets        []Assignment
+	Where       Expr
+	Next        *OnConflict // a further ON CONFLICT clause, tried in order
 }
 
 type TableRef struct {
@@ -181,12 +204,25 @@ type TableRef struct {
 	// are computed from Args, which may use the tables to its left.
 	Func bool
 	Args []Expr
+	// Columns renames the columns: ... AS alias (c1, c2).
+	Columns []string
+	// Nest marks a parenthesised join, FROM a LEFT JOIN (b JOIN c ON ...)
+	// ON ...: Sub is SELECT * FROM b JOIN c ..., whose columns keep their
+	// own table names.
+	Nest bool
+	// Index is the index of INDEXED BY; NotIndexed is NOT INDEXED.
+	Index      string
+	NotIndexed bool
 }
 
+// Join is one step of a FROM clause. Left and Right together are FULL.
 type Join struct {
-	Left  bool // LEFT [OUTER] JOIN
-	Table TableRef
-	On    Expr // nil for CROSS JOIN / comma join
+	Left    bool // LEFT or FULL [OUTER] JOIN: keep unmatched rows of the left side
+	Right   bool // RIGHT or FULL [OUTER] JOIN: keep unmatched rows of Table
+	Table   TableRef
+	On      Expr     // nil for CROSS JOIN / comma join
+	Using   []string // JOIN ... USING (c1, c2)
+	Natural bool     // NATURAL JOIN: USING every common column
 }
 
 type SelectItem struct {
@@ -199,6 +235,9 @@ type SelectItem struct {
 type OrderItem struct {
 	Expr Expr
 	Desc bool
+	// NullsFlip puts NULLs at the other end than usual. They count as the
+	// smallest value, so it is set by ASC NULLS LAST and DESC NULLS FIRST.
+	NullsFlip bool
 }
 
 type Select struct {
@@ -231,20 +270,40 @@ type Assignment struct {
 
 type Update struct {
 	With      *With
+	Or        string // "", "IGNORE" or "REPLACE" (UPDATE OR ...)
 	Table     string
+	Alias     string
 	Sets      []Assignment
+	From      *TableRef // UPDATE ... FROM
+	Joins     []Join    // further tables of FROM
 	Where     Expr
 	Returning []SelectItem
+	OrderBy   []OrderItem // UPDATE ... ORDER BY ... LIMIT
+	Limit     Expr
+	Offset    Expr
 }
 
 type Delete struct {
 	With      *With
 	Table     string
+	Alias     string
 	Where     Expr
 	Returning []SelectItem
+	OrderBy   []OrderItem // DELETE ... ORDER BY ... LIMIT
+	Limit     Expr
+	Offset    Expr
 }
 
 type Begin struct{}
+
+// Savepoint is SAVEPOINT name.
+type Savepoint struct{ Name string }
+
+// Release is RELEASE [SAVEPOINT] name.
+type Release struct{ Name string }
+
+// Reindex is REINDEX [table | index]: rebuilds indexes from the rows.
+type Reindex struct{ Name string }
 
 // Vacuum rebuilds the database file compactly.
 type Vacuum struct{}
@@ -263,7 +322,9 @@ type Pragma struct {
 // or one).
 type Analyze struct{ Table string }
 type Commit struct{}
-type Rollback struct{}
+
+// Rollback is ROLLBACK, or ROLLBACK TO [SAVEPOINT] To.
+type Rollback struct{ To string }
 
 // Explain wraps a statement whose query plan should be shown.
 type Explain struct {
@@ -296,6 +357,10 @@ func (*CreateTrigger) stmt()          {}
 func (*DropTrigger) stmt()            {}
 func (*CreateClosure) stmt()          {}
 func (*DropClosure) stmt()            {}
+func (*AlterTableAlterColumn) stmt()  {}
+func (*Savepoint) stmt()              {}
+func (*Release) stmt()                {}
+func (*Reindex) stmt()                {}
 
 // ---- Expressions ----
 
@@ -314,13 +379,25 @@ type ColumnRef struct {
 }
 
 type Unary struct {
-	Op string // "-", "+", "NOT"
+	Op string // "-", "~", "NOT"
 	X  Expr
 }
 
 type Binary struct {
-	Op   string // + - * / % || = != < <= > >= AND OR
+	// Op is one of + - * / % || -> ->> & | << >> = != < <= > >= AND OR, or
+	// IS and IS NOT, the comparisons that treat NULL as a value.
+	Op   string
 	L, R Expr
+}
+
+// Row is a row value (a, b, ...), usable in comparisons, IN and UPDATE SET.
+type Row struct{ Items []Expr }
+
+// IsTrue is x IS [NOT] TRUE and x IS [NOT] FALSE.
+type IsTrue struct {
+	X    Expr
+	Want bool // TRUE or FALSE
+	Not  bool
 }
 
 type IsNull struct {
@@ -342,7 +419,12 @@ type Collate struct {
 }
 
 // Subquery is a scalar subquery: (SELECT ...).
-type Subquery struct{ Select *Select }
+type Subquery struct {
+	Select *Select
+	// Cols > 0 makes it column Col of a subquery that returns Cols columns:
+	// a part of a row value, as in (a, b) = (SELECT x, y ...).
+	Cols, Col int
+}
 
 // Exists is [NOT] EXISTS (SELECT ...).
 type Exists struct {
@@ -355,8 +437,11 @@ type Between struct {
 	Not       bool
 }
 
+// Like is x [NOT] LIKE|GLOB|REGEXP pattern [ESCAPE c].
 type Like struct {
+	Op         string // LIKE, GLOB or REGEXP
 	X, Pattern Expr
+	Escape     Expr // nil without ESCAPE
 	Not        bool
 }
 
@@ -365,20 +450,27 @@ type Func struct {
 	Args     []Expr
 	Star     bool // COUNT(*)
 	Distinct bool
-	Over     *Window // window function call: f(...) OVER (...)
+	OrderBy  []OrderItem // aggregate(... ORDER BY ...)
+	Filter   Expr        // aggregate(...) FILTER (WHERE ...)
+	Over     *Window     // window function call: f(...) OVER (...)
 }
 
-// Window is the OVER clause of a window function.
+// Window is the OVER clause of a window function. Named windows (the WINDOW
+// clause) are resolved by the parser.
 type Window struct {
 	PartitionBy []Expr
 	OrderBy     []OrderItem
 	Frame       *Frame // nil: the default frame
+
+	name, base string // OVER name, OVER (base ...), until resolved
 }
 
-// Frame is ROWS|RANGE BETWEEN Start AND End.
+// Frame is ROWS|RANGE|GROUPS BETWEEN Start AND End [EXCLUDE ...].
 type Frame struct {
-	Rows       bool
+	Rows       bool // ROWS
+	Groups     bool // GROUPS; neither: RANGE
 	Start, End FrameBound
+	Exclude    string // "", "CURRENT ROW", "GROUP" or "TIES"
 }
 
 // Frame bound kinds.
@@ -418,3 +510,5 @@ func (*Case) expr()      {}
 func (*Subquery) expr()  {}
 func (*Collate) expr()   {}
 func (*Exists) expr()    {}
+func (*Row) expr()       {}
+func (*IsTrue) expr()    {}
