@@ -533,7 +533,7 @@ INSERT INTO emp (dept_id, email, salary) VALUES (1, 'kim@example.com', 100)
 
 - `TEMP` 테이블(대신 `USING memory`), `ATTACH`, `GROUP BY ROLLUP/CUBE`, `ANY`/`ALL (서브쿼리)`, `LATERAL`, `INTERVAL`, `information_schema`(대신 `sqlite_schema`·`pragma_*`), `jsonb`, 제약에 붙이는 `ON CONFLICT`, `INSERT OR FAIL/ROLLBACK`
 - 서로를 참조하는 재귀 CTE(상호 재귀)
-- 파일 포맷 버전 1, 2(개발 중 버전)로 만든 파일은 열 수 없음. 현재 포맷은 3
+- 파일 포맷 버전 1, 2(개발 중 버전)로 만든 파일은 열 수 없음(현재 포맷은 3, 암호화 파일은 4)
 
 **SQLite와 다른 점**
 
