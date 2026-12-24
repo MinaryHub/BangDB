@@ -64,9 +64,8 @@ func TestTriggers(t *testing.T) {
 		"CREATE TRIGGER x INSTEAD OF INSERT ON acct BEGIN SELECT 1; END":      "it is not a view",
 		"CREATE TRIGGER x AFTER INSERT ON acct BEGIN CREATE TABLE y (a); END": "trigger body",
 		"CREATE TRIGGER x AFTER UPDATE OF nope ON acct BEGIN SELECT 1; END":   "no such column",
-		"DROP TRIGGER nope":                   "no such trigger",
-		"ALTER TABLE acct RENAME TO accounts": "has triggers",
-		"SELECT RAISE(ABORT)":                 "needs a message",
+		"DROP TRIGGER nope":   "no such trigger",
+		"SELECT RAISE(ABORT)": "needs a message",
 	} {
 		if _, err := db.Exec(q); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", q, err, want)

@@ -210,3 +210,41 @@ error
 > SELECT count(*) FROM pragma_index_list('pt')
 2
 > SELECT "from", "table", "to", on_delete FROM pragma_foreign_key_list('nosuch')
+
+# Renames reach views, triggers and foreign keys.
+> CREATE TABLE r1 (id INTEGER PRIMARY KEY, a INT, "b c" TEXT)
+> CREATE TABLE r2 (rid INT REFERENCES r1 (id), z INT)
+> CREATE TABLE rl (msg TEXT)
+> CREATE VIEW rv (p, q) AS SELECT r1.a, r1."b c" /* a comment on r1 */ FROM r1 WHERE a > 0 AND 'r1.a' <> ''
+> CREATE VIEW rw AS SELECT q, p + 1 AS p1 FROM rv
+> CREATE TRIGGER rt AFTER UPDATE OF a ON r1 WHEN NEW.a <> OLD.a BEGIN INSERT INTO rl SELECT 'a ' || OLD.a || '>' || NEW.a FROM r1 AS r WHERE r.id = NEW.id; END
+> INSERT INTO r1 VALUES (1, 10, 'x'), (2, -1, 'y')
+> INSERT INTO r2 VALUES (1, 1)
+> ALTER TABLE r1 RENAME COLUMN a TO "new a"
+> ALTER TABLE r1 RENAME COLUMN "b c" TO bc
+> ALTER TABLE r1 RENAME TO "r one"
+> UPDATE "r one" SET "new a" = 5
+> SELECT * FROM rv ORDER BY p
+5 | 'x'
+5 | 'y'
+> SELECT * FROM rw ORDER BY q
+'x' | 6
+'y' | 6
+> SELECT * FROM rl ORDER BY msg
+'a -1>5'
+'a 10>5'
+> INSERT INTO r2 VALUES (3, 3)
+error
+> DELETE FROM "r one" WHERE id = 1
+error
+> ALTER TABLE "r one" DROP COLUMN "new a"
+error
+> ALTER TABLE "r one" DROP COLUMN bc
+error
+> DROP TRIGGER rt
+> DROP VIEW rw
+> DROP VIEW rv
+> ALTER TABLE "r one" DROP COLUMN "new a"
+> SELECT * FROM "r one" ORDER BY id
+1 | 'x'
+2 | 'y'

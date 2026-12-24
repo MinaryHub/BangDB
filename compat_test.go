@@ -131,7 +131,7 @@ func TestIndexesWithOlderRules(t *testing.T) {
 	results("SCAN t", "SCAN t")
 	expect(t, db, `SELECT * FROM v`, "1|1.0;2|2.5;4|40.0")
 	expect(t, db, `SELECT id, g FROM t`, "1|1!;2|2.5!;3|NULL;4|40!") // stored values stay
-	exec(t, db, `CREATE TABLE other (x)`) // the first write
+	exec(t, db, `CREATE TABLE other (x)`)                            // the first write
 	results("SEARCH t USING INDEX t_text ((r || '')=?)", "SEARCH t USING INDEX t_sub (SUBSTR(s, 0, 3)=? AND i=?)")
 	exec(t, db, `UPDATE t SET s = 'q' WHERE id = 2; UPDATE t SET i = 101 WHERE id = 4`)
 	expect(t, db, `SELECT * FROM lg`, "4>101")

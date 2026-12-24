@@ -265,9 +265,7 @@ func (x *execCtx) renameTable(st *sql.AlterTableRename) error {
 	if err := reservedName(st.NewName); err != nil {
 		return err
 	}
-	if x.hasTriggers(t) {
-		return fmt.Errorf("bangdb: table %s has triggers; drop them before renaming it", t.Name)
-	}
+	views := x.workingViews()
 	x.mutableCatalog()
 	t = x.cat.table(st.Table)
 	old := t.Name
@@ -321,7 +319,10 @@ func (x *execCtx) renameTable(st *sql.AlterTableRename) error {
 		}
 	}
 	x.cat.link()
-	return x.saveTable(t)
+	if err := x.saveTable(t); err != nil {
+		return err
+	}
+	return x.renameInSchema(rename{table: old, old: old, new: t.Name}, views)
 }
 
 func (x *execCtx) renameColumn(st *sql.AlterTableRenameColumn) error {
@@ -336,6 +337,7 @@ func (x *execCtx) renameColumn(st *sql.AlterTableRenameColumn) error {
 	if j := t.ColIndex(st.New); j >= 0 && j != i {
 		return fmt.Errorf("bangdb: duplicate column name: %s", st.New)
 	}
+	views := x.workingViews()
 	x.mutableCatalog()
 	t = x.cat.table(st.Table)
 	old := t.Columns[i].Name
@@ -384,7 +386,10 @@ func (x *execCtx) renameColumn(st *sql.AlterTableRenameColumn) error {
 		}
 	}
 	x.cat.link()
-	return x.saveTable(t)
+	if err := x.saveTable(t); err != nil {
+		return err
+	}
+	return x.renameInSchema(rename{table: t.Name, column: true, old: old, new: st.New}, views)
 }
 
 func (x *execCtx) dropColumn(st *sql.AlterTableDropColumn) error {
@@ -422,6 +427,14 @@ func (x *execCtx) dropColumn(st *sql.AlterTableDropColumn) error {
 			}
 		}
 	}
+	name := t.Columns[i].Name
+	for _, tr := range x.cat.triggers {
+		text, err := x.renameInText(rename{table: t.Name, column: true, old: name, new: "\x00"}, tr.SQL, tr.Table)
+		if err == nil && text != tr.SQL {
+			return fmt.Errorf("bangdb: cannot drop column %s: trigger %s uses it (drop the trigger first)", name, tr.Name)
+		}
+	}
+	views := x.workingViews()
 	err = x.rewriteRows(t, func(_ int64, row []any) ([]any, error) {
 		return append(row[:i:i], row[i+1:]...), nil
 	})
@@ -438,5 +451,8 @@ func (x *execCtx) dropColumn(st *sql.AlterTableDropColumn) error {
 		return err
 	}
 	x.cat.link()
+	if v, err := x.brokenView(views); err != nil {
+		return fmt.Errorf("bangdb: cannot drop column %s: view %s %w (drop the view first)", name, v, err)
+	}
 	return x.saveTable(t)
 }

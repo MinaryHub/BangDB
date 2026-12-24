@@ -1,5 +1,7 @@
 package sql
 
+import "strings"
+
 // Rewrite returns e with fn applied to every node, from the leaves up. Nodes
 // are copied where something below them changed; e itself is not modified.
 // Subqueries are not entered.
@@ -116,4 +118,38 @@ func Rewrite(e Expr, fn func(Expr) Expr) Expr {
 		}
 	}
 	return fn(e)
+}
+
+// Ident is an identifier in the text of a statement.
+type Ident struct {
+	Name       string
+	Start, End int  // src[Start:End], with its quotes
+	Call       bool // a parenthesis follows
+}
+
+// Idents returns the identifiers in src, keywords included.
+func Idents(src string) ([]Ident, error) {
+	toks, err := lex(src)
+	if err != nil {
+		return nil, err
+	}
+	var out []Ident
+	for i, t := range toks {
+		id := Ident{Name: t.text, Start: t.pos, End: t.pos + len(t.text)}
+		switch t.kind {
+		case tIdent:
+		case tQuotedIdent:
+			end := src[t.pos]
+			if end == '[' {
+				id.End += 2
+			} else {
+				id.End += 2 + strings.Count(t.text, string(end)) // doubled quotes
+			}
+		default:
+			continue
+		}
+		id.Call = i+1 < len(toks) && toks[i+1].kind == tOp && toks[i+1].text == "("
+		out = append(out, id)
+	}
+	return out, nil
 }
