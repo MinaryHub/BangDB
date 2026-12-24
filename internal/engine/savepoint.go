@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -15,7 +16,7 @@ type savepoint struct {
 	name        string
 	cat         *Catalog
 	rowids      map[string]int64
-	fkLater     int
+	fkLater     []fkCheck
 	deferAllFKs bool
 }
 
@@ -29,7 +30,7 @@ func copyRowids(m map[string]int64) map[string]int64 {
 
 func (tx *Tx) savepoint(name string) {
 	tx.v.Mark()
-	tx.saves = append(tx.saves, savepoint{name, tx.cat, copyRowids(tx.rowids), len(tx.fkLater), tx.deferAllFKs})
+	tx.saves = append(tx.saves, savepoint{name, tx.cat, copyRowids(tx.rowids), slices.Clip(tx.fkLater), tx.deferAllFKs})
 }
 
 func (tx *Tx) findSavepoint(name string) (int, error) {
@@ -48,7 +49,7 @@ func (tx *Tx) rollbackTo(name string) error {
 	}
 	tx.v.RestoreMark(i)
 	s := tx.saves[i]
-	tx.cat, tx.rowids, tx.fkLater, tx.deferAllFKs = s.cat, copyRowids(s.rowids), tx.fkLater[:s.fkLater], s.deferAllFKs
+	tx.cat, tx.rowids, tx.fkLater, tx.deferAllFKs = s.cat, copyRowids(s.rowids), s.fkLater, s.deferAllFKs
 	tx.saves = tx.saves[:i+1]
 	return nil
 }

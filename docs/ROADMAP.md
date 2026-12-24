@@ -2,6 +2,23 @@
 
 > 이 문서가 BangDB의 **기준 개발 계획**입니다. [시계열·인메모리 검토](REVIEW-timeseries-inmemory.md)의 단계 계획은 여기 통합되었습니다.
 
+## 10. SQL 완성도 2단계 (완료)
+
+"표준적인 SQL을 그대로 넣었을 때 되는가, 결과가 맞는가"를 SQLite를 기준으로 점검하고 채운 단계입니다. 결과가 조용히 틀리던 것을 먼저 고치고, 없던 문법을 채운 뒤, 같은 질의를 SQLite와 BangDB에 넣어 비교했습니다.
+
+| 항목 | 결과 |
+|---|---|
+| 식·비교 | SQLite의 타입 친화도와 collation 선택 규칙, 행 값, `IS DISTINCT FROM`, 비트 연산, `GLOB`/`REGEXP`, REAL의 문자열 표현, `CAST`(`internal/engine/expr.go`, `internal/value`) |
+| 조인 | `RIGHT`/`FULL`/`NATURAL`/`USING`/괄호 조인(`internal/engine/from.go`). `USING`으로 합쳐진 컬럼은 이름이 아니라 위치로 참조 |
+| 집계·윈도우 | `FILTER`, 집계 `ORDER BY`, 통계·비트·논리 집계, 이름 있는 윈도, `RANGE` 오프셋·`GROUPS`·`EXCLUDE` |
+| 문장 | `SAVEPOINT`, `VALUES`, CTAS, `UPDATE … FROM`, `ORDER BY … LIMIT`이 붙은 쓰기, 여러 `ON CONFLICT`, `REINDEX` |
+| 스키마 | 문장 끝 외래 키 검사, 지연 외래 키, `SET DEFAULT`, `INSTEAD OF`, `ALTER COLUMN`, 제약이 있는 `ADD COLUMN`, 인덱스 `COLLATE`, 이름 변경을 뷰·트리거에 반영(`internal/engine/rename.go`), `sqlite_schema`·`pragma_*` |
+| 확장 | Go 함수·집계 등록(`DB.CreateFunction`, `DB.CreateAggregate`) |
+| 이전 파일 | 키 계산 규칙이 바뀐 식 인덱스는 카탈로그의 `sem` 번호로 구별해, 조회에 쓰지 않고 첫 쓰기 때 다시 만듦(`internal/engine/reindex.go`). 0.7이 만든 파일을 픽스처로 추가 |
+| 검증 | SQLite가 기대값을 채운 SQL 파일(`testdata/sqldiff`, 고정 질의와 무작위 질의 약 1,100개), 무작위 질의 2만여 개의 일회성 비교, 퍼저 시드 추가, 메모리 저장 방식·경합 검사·크래시 토처·32비트로도 실행 |
+
+- **남긴 것:** 상호 재귀 CTE, `ROLLUP`/`CUBE`, `ANY`/`ALL (서브쿼리)`, `LATERAL`, 임시 테이블, 식 인덱스의 covering 사용, 계산만 하는 `VIRTUAL` 생성 컬럼, 테이블 값 함수가 있는 조인의 재배치, 바깥 컬럼만 쓰는 집계를 바깥 질의에서 계산하기. SQLite와 다른 점은 README의 "현재 제약 사항"에 정리.
+
 ## 9. 온톨로지·그래프 (완료)
 
 온톨로지(개념 계층 + 관계)를 SQL 위에서 다룰 수 있게 한 단계입니다. 검토 시점 측정(10만 개 계층, 30만 트리플)에서 재귀 CTE·트리플 조인 자체는 충분히 빨랐지만, 계층 폐포를 뷰로 정의하고 한 개념을 물으면 전체 폐포를 계산해 2.6 s가 걸렸습니다.
@@ -28,7 +45,7 @@
 | CLI 셸 | 표준 라이브러리만으로 raw 모드 줄 편집기(히스토리·자동 완성), 출력 형식, 원격 `.tables`/`.schema` |
 | 검증 | 기능별 테스트(`cte_test.go`, `exprindex_test.go`, `tablefunc_test.go`, `cmd/bangdb/shell_test.go`), 덤프·재오픈 왕복, 퍼저 시드 추가, 메모리 저장 방식으로도 실행 |
 
-- **남긴 것:** CTE·뷰의 조건 push-down(→ 9단계에서 상수 조건 구현), 상호 재귀, 식 인덱스의 covering 사용과 `ON CONFLICT (식)`, 계산만 하는 `VIRTUAL` 생성 컬럼, 테이블 값 함수가 있는 조인의 재배치, 이름 있는 윈도.
+- **남긴 것:** CTE·뷰의 조건 push-down(→ 9단계에서 상수 조건 구현), 상호 재귀, 식 인덱스의 covering 사용, 계산만 하는 `VIRTUAL` 생성 컬럼, 테이블 값 함수가 있는 조인의 재배치. (`ON CONFLICT (식)`과 이름 있는 윈도는 10단계에서 추가)
 
 ## 7. 실 프로젝트 적용을 위한 보완 (완료)
 
@@ -78,7 +95,7 @@
 | 플래너 (P1-5 ④⑤) | `ANALYZE` 통계 + 비용 기반 조인 순서(쓴 순서보다 2배 이상 쌀 때만), 통계로 인덱스 선택, **covering index**(5만 행 범위 집계 139 → 11 ms) |
 | 기타 이월 | `DB.Prepare`(파싱 1회·문장 전용 플랜), 시계열 블록 compaction, 메모리 테이블 `persist` 스냅샷 |
 
-- **남긴 것:** 단건 조회는 여전히 약 2 µs(실행 상태·행 디코드 할당과 GC가 주 비용). 시계열의 열 단위 집계·블록 요약·태그 인덱스. 자동 장애 조치(합의 기반 리더 선출). 이름 있는 윈도(`WINDOW w AS`). 통계는 평균값이라 치우친 분포는 잘못 추정할 수 있음. (트리거는 7단계, 식 인덱스·테이블 값 함수는 8단계에서 추가)
+- **남긴 것:** 단건 조회는 여전히 약 2 µs(실행 상태·행 디코드 할당과 GC가 주 비용). 시계열의 열 단위 집계·블록 요약·태그 인덱스. 자동 장애 조치(합의 기반 리더 선출). 통계는 평균값이라 치우친 분포는 잘못 추정할 수 있음. (트리거는 7단계, 식 인덱스·테이블 값 함수는 8단계, 이름 있는 윈도는 10단계에서 추가)
 
 ## 0-5. 5단계(시계열 테이블) 완료 기록
 
@@ -207,7 +224,7 @@
 - **P1-5 ④ ✅**: `ANALYZE`가 인덱스별 키 접두사당 평균 항목 수를 카탈로그에 저장하고, 내부 조인은 테이블 크기와 이 통계로 nested-loop 비용을 추정해 탐욕적으로 순서를 정함(쓴 순서보다 2배 이상 싸 보일 때만 변경, `LEFT JOIN`·`ORDER BY … LIMIT`은 유지). 같은 점수의 인덱스는 통계로 선택. **⑤ ✅** covering index: 질의가 그 테이블에서 참조하는 컬럼이 모두 인덱스 키(collation 없는 컬럼)와 rowid뿐이면 인덱스 항목에서 행을 만들어 테이블을 읽지 않음(`EXPLAIN`: `USING COVERING INDEX`, 5만 행 범위 집계 139 → 11 ms). 잘린 긴 키는 테이블에서 읽음.
 - 집합 연산(UNION 등)과 해시 조인의 빌드 측은 메모리에서 처리 (외부 정렬 미적용). `DISTINCT`·집합 연산의 중복 판정은 컬럼 collation이 아닌 이진 비교.
 - 뷰는 조회 때마다 실행해 임시 결과로 사용 (조건 push-down 없음), 읽기 전용.
-- FK: 부모 테이블이 먼저 있어야 생성 가능, 지연(DEFERRABLE) 제약·`SET DEFAULT` 미지원, `ALTER TABLE ADD COLUMN … REFERENCES/CHECK` 미지원. FK 컬럼에 인덱스가 없으면 부모 삭제 시 자식 테이블 전체 스캔.
+- FK: 부모 테이블이 먼저 있어야 생성 가능. 지연(DEFERRABLE) 제약·`SET DEFAULT`·`ALTER TABLE ADD COLUMN … REFERENCES/CHECK`는 10단계에서 추가. FK 컬럼에 인덱스가 없으면 부모 삭제 시 자식 테이블 전체 스캔.
 - `VACUUM`은 실행 중 쓰기를 막고, 열린 스트리밍 커서가 닫힐 때까지 교체를 기다림. 복제본은 전체 스냅샷으로 재동기화.
 - INSERT/UPDATE/DELETE는 플랜 캐시 대상 아님. 쓰기 시 페이지 인코딩은 여전히 변경마다 수행 (지연 인코딩은 4단계 인메모리 최적화와 함께 검토).
 

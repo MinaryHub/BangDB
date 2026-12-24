@@ -4,6 +4,35 @@
 
 ## 다음 릴리스 — SQL 완성도, 셸, 온톨로지
 
+### SQL 완성도 2단계: SQLite와 대조해 검증한 SQL
+
+새 기능
+
+- **조인**: `RIGHT`/`FULL [OUTER] JOIN`, `NATURAL`, `USING (…)`, 괄호 조인
+- **집계**: `FILTER (WHERE …)`, 인수 뒤 `ORDER BY`(`group_concat(x, ',' ORDER BY y)`), `string_agg`, `median`, `percentile*`, `stddev*`, `var*`, `bit_and/or/xor`, `bool_and/or`, `every`
+- **윈도우**: 이름 있는 윈도(`WINDOW w AS (…)`), 숫자 오프셋 `RANGE`, `GROUPS`, `EXCLUDE`
+- **함수** 약 60개: 수학, 문자열(`concat`, `lpad`, `split_part`, `format` …), 정규식, 해시, UUID, JSON(`json_pretty`, `json_array_insert`, `json_error_position`), `timediff`. 날짜 수식어는 SQLite 전체(`'+HH:MM'`, `'ceiling'`, `'subsec'`, `'auto'` 등)
+- **문장**: `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`, `VALUES`, `CREATE TABLE … AS SELECT`, `UPDATE … FROM`, `UPDATE (a, b) = (…)`, `UPDATE`/`DELETE … ORDER BY … LIMIT`, `UPDATE OR IGNORE/REPLACE`, `INSERT … DEFAULT VALUES`, 여러 `ON CONFLICT` 절과 식 대상(`ON CONFLICT (lower(email))`), `CREATE OR REPLACE VIEW`, `REINDEX`
+- **스키마**: 지연 외래 키(`DEFERRABLE INITIALLY DEFERRED`, `PRAGMA defer_foreign_keys`), `ON DELETE/UPDATE SET DEFAULT`, `INSTEAD OF` 트리거, 인덱스 컬럼별 `COLLATE`, 다른 생성 컬럼을 참조하는 생성 컬럼, `ALTER TABLE ADD COLUMN`에 `CHECK`/`REFERENCES`/생성 컬럼, `ALTER COLUMN … SET/DROP DEFAULT`, `SET/DROP NOT NULL`
+- 테이블·컬럼 이름을 바꾸면 **뷰와 트리거의 SQL도 함께 바뀜**. 확실하지 않으면 오류를 내고 아무것도 바꾸지 않음. 뷰나 트리거가 쓰는 컬럼의 `DROP COLUMN`도 거부
+- 시스템 테이블 `sqlite_schema`(`sqlite_master`), `sqlite_sequence`, `pragma_*` 테이블 값 함수
+- **Go 사용자 함수**: `DB.CreateFunction`, `DB.CreateAggregate`(윈도우 함수로도 동작)
+
+바뀐 동작 (업그레이드할 때 확인하세요)
+
+- 비교와 정렬이 SQLite의 타입 친화도·collation 규칙을 따름. 예: TEXT 컬럼과 숫자의 비교, `COLLATE`가 없을 때 쓰는 규칙의 우선순위
+- REAL을 문자열로 바꾸면 `1`이 아니라 `1.0`(`CAST(x AS TEXT)`, `||`, 문자열 함수). `Scan`과 셸의 표시는 그대로
+- 외래 키는 행마다가 아니라 **문장이 끝날 때** 검사. `CASCADE` 등으로 바뀐 행도 트리거를 실행
+- 이름이 `bangdb_`·`sqlite_`·`pragma_`로 시작하는 테이블·뷰를 새로 만들 수 없음
+- 이전 버전에서 만든 식 인덱스 중 규칙이 바뀐 것은 첫 쓰기 때 자동으로 다시 만들어짐. 그때까지 조회는 그 인덱스를 쓰지 않으므로 결과는 항상 맞음
+- 카탈로그 필드 추가(`Index.colls`, `Index.sem`, `ForeignKey.deferred`, `onDelete`/`onUpdate`의 `SET DEFAULT`): 이 기능을 쓴 파일은 이전 버전에서 열 수 없음
+
+검증
+
+- `testdata/sqldiff`: 기대값을 SQLite가 계산한 SQL 파일(`TestSQLDiff`, `scripts/sqldiff.py`). 무작위로 만든 질의 2만여 개를 SQLite와 비교하며 찾은 차이를 고침
+
+### 온톨로지, CTE, 셸
+
 - **폐포 테이블** `CREATE CLOSURE 이름 ON 원본 (자식열, 부모열)` / `DROP CLOSURE`: 계층(트리 또는 다중 부모 DAG)의 모든 (조상, 자손, 최단 거리)를 자동 유지하는 읽기 전용 테이블. 원본 변경은 문장 끝에 바뀐 노드와 그 아래만 재계산(바뀐 행만 고침), 순환을 만드는 간선은 문장 실패. 이름 변경 추적, 덤프(`CREATE CLOSURE`로 출력)·VACUUM·재오픈·복제 지원, `IntegrityCheck`가 독립 재계산과 비교, `PRAGMA schema`에 표시, `Tx.ForceClosureWrite`(복구용). 카탈로그 항목 `h` 추가: 이 기능을 쓴 파일은 이전 버전에서 열 수 없음
 - **그래프 탐색 함수** `graph_walk(간선, 출발열, 도착열, 시작 [, 최대깊이 [, 방향]])`(node, depth, parent)와 `graph_path(…, 시작, 목표 …)`(step, node): 너비 우선·순환 안전, 테이블(인덱스 조회) 또는 뷰(문장마다 한 번 계산)를 간선으로 사용. 테이블 값 함수가 DB를 읽을 수 있게 됨
 - **뷰·CTE·파생 테이블 조건 push-down**: 바깥의 `열 = 상수`·`열 IN (상수…)`를 본문 각 SELECT의 WHERE(그룹이면 HAVING)로, 재귀 CTE는 그대로 넘겨지는 열에 한해 시작 SELECT로. `EXPLAIN`에 `(pushed …)` 표시. 10만 개 계층의 폐포 뷰 조회 2.6 s → 17 ms

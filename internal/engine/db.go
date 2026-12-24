@@ -6,6 +6,7 @@ import (
 	dbsql "database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -593,13 +594,13 @@ func (tx *Tx) execStmt(ctx context.Context, s sql.Stmt, args []any) (Result, err
 	ctx, cancel := tx.db.stmtContext(ctx)
 	defer cancel()
 	sp := tx.v.Savepoint()
-	cat, rowids, later := tx.cat, copyRowids(tx.rowids), len(tx.fkLater)
+	cat, rowids, later := tx.cat, copyRowids(tx.rowids), slices.Clip(tx.fkLater)
 	x := tx.newExec(ctx, args)
 	res, err := x.exec(s)
 	if err != nil {
 		tx.v.Restore(sp)
 		tx.cat, tx.rowids = cat, rowids
-		tx.fkNow, tx.fkLater = nil, tx.fkLater[:later]
+		tx.fkNow, tx.fkLater = nil, later
 		return Result{}, err
 	}
 	tx.cat = x.cat

@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/knoxxr/bangdb/internal/sql"
@@ -300,6 +301,7 @@ func (x *execCtx) renameTable(st *sql.AlterTableRename) error {
 			return err
 		}
 	}
+	x.tx.fkLater = slices.Clone(x.tx.fkLater) // savepoints keep the old one
 	for i := range x.tx.fkLater {
 		if c := &x.tx.fkLater[i]; strings.EqualFold(c.child, old) {
 			c.child = t.Name

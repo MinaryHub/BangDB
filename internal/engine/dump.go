@@ -160,9 +160,10 @@ type ImportResult struct {
 //
 // It accepts what SQLite dumps contain: BEGIN/COMMIT and PRAGMA statements
 // are ignored, sqlite_sequence rows set AUTOINCREMENT high-water marks,
-// tables may be created before the tables they reference, WITHOUT ROWID
-// and STRICT are dropped, and triggers (not supported) are skipped and
-// listed in the result. Foreign keys are checked once, at the end.
+// tables may be created before the tables they reference, and WITHOUT ROWID
+// and STRICT are dropped. Triggers are created after the data is in; those
+// that use something BangDB lacks are skipped and listed in the result.
+// Foreign keys are checked once, at the end.
 func (db *DB) ImportSQL(ctx context.Context, r io.Reader) (ImportResult, error) {
 	var res ImportResult
 	tx, err := db.BeginContext(ctx)

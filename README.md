@@ -12,21 +12,24 @@ Go로 작성된 **경량 임베디드 관계형 데이터베이스**입니다. �
 - 순수 Go, 표준 라이브러리만 사용 (`go.mod`에 require 없음)
 - 단일 파일 + WAL(`<파일>-wal`) 기반 **원자적·내구성 있는 커밋과 크래시 복구**, 페이지 체크섬, 무결성 검사(`IntegrityCheck`)
 - `:memory:` 인메모리 모드
-- SQL: `CREATE/DROP TABLE`, `ALTER TABLE ADD/RENAME/DROP COLUMN`, `RENAME TO`, `CREATE [UNIQUE] INDEX`(복합·부분 `WHERE`·식 `(lower(email))`), `CREATE TRIGGER`, `CREATE VIEW`, `INSERT/SELECT/UPDATE/DELETE`, `JOIN`(INNER/LEFT/CROSS), `GROUP BY/HAVING`, `ORDER BY`, `LIMIT/OFFSET`, `DISTINCT`, `CASE`, `IN`, `BETWEEN`, `LIKE`, `COLLATE`, 집계/스칼라/날짜 함수, `EXPLAIN`, `VACUUM`
+- SQL (SQLite와 같은 규칙, 결과를 SQLite와 대조해 검증): `CREATE/DROP TABLE`, `CREATE TABLE … AS SELECT`, `ALTER TABLE`(컬럼 추가·이름 변경·삭제, 기본값·`NOT NULL` 변경, `RENAME TO`), `CREATE [UNIQUE] INDEX`(복합·부분 `WHERE`·식 `(lower(email))`·`COLLATE`), `CREATE TRIGGER`, `CREATE [OR REPLACE] VIEW`, `INSERT/SELECT/UPDATE/DELETE/VALUES`, `GROUP BY/HAVING`, `ORDER BY`, `LIMIT/OFFSET`, `DISTINCT`, `CASE`, `IN`, `BETWEEN`, `LIKE`/`GLOB`/`REGEXP`, 행 값 `(a, b) = (1, 2)`, `COLLATE`, `EXPLAIN`, `VACUUM`
+  - 조인: `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`, `ON`·`USING`·`NATURAL`, 괄호 조인
+  - `UPDATE … FROM`, `UPDATE`/`DELETE … ORDER BY … LIMIT`, `INSERT … DEFAULT VALUES`
   - 서브쿼리(스칼라·`EXISTS`·`IN (SELECT)`·`FROM (SELECT)`, 상관 포함), `UNION [ALL]`/`INTERSECT`/`EXCEPT`
   - CTE: `WITH name [(cols)] AS (…)`, 재귀 `WITH RECURSIVE`(트리·그래프 탐색, 수열 생성) — `SELECT`/`INSERT`/`UPDATE`/`DELETE` 앞, 서브쿼리·뷰 안
   - 테이블 값 함수: `json_each`, `json_tree`, `generate_series` — 왼쪽 테이블의 컬럼을 인수로 받음(`FROM posts p, json_each(p.tags) j`)
   - **온톨로지·그래프**: `CREATE CLOSURE`(계층의 조상·자손을 자동 유지하는 폐포 테이블, 다중 상속 지원), `graph_walk`/`graph_path`(관계를 따라 닿는 노드·최단 경로), 뷰·CTE에 조건 push-down — [docs/ONTOLOGY.md](docs/ONTOLOGY.md)
-  - UPSERT(`ON CONFLICT … DO NOTHING / DO UPDATE`), `INSERT OR IGNORE/REPLACE`, `INSERT … SELECT`, `RETURNING`
-  - 제약: 복합 `PRIMARY KEY`/`UNIQUE`, `NOT NULL`, `DEFAULT`, `CHECK`, `FOREIGN KEY`(`CASCADE`/`SET NULL`/`RESTRICT`)
+  - UPSERT(`ON CONFLICT … DO NOTHING / DO UPDATE`, 여러 절·식 대상 가능), `INSERT`/`UPDATE OR IGNORE/REPLACE`, `INSERT … SELECT`, `RETURNING`
+  - 제약: 복합 `PRIMARY KEY`/`UNIQUE`, `NOT NULL`, `DEFAULT`, `CHECK`, `FOREIGN KEY`(`CASCADE`/`SET NULL`/`SET DEFAULT`/`RESTRICT`, `DEFERRABLE INITIALLY DEFERRED`)
   - 생성 컬럼: `total DECIMAL(12,2) GENERATED ALWAYS AS (price * qty) STORED`
   - 파라미터: `?`, `?N`, `:name`, `@name`, `$name`
-  - 윈도우 함수(`OVER (PARTITION BY … ORDER BY … ROWS/RANGE …)`), JSON 함수와 `->`/`->>` 연산자
-  - 트리거: `CREATE TRIGGER … BEFORE|AFTER INSERT|UPDATE [OF cols]|DELETE ON t [WHEN cond] BEGIN … END`, `NEW`/`OLD`, `RAISE(ABORT, '메시지')`·`RAISE(IGNORE)`
+  - 집계의 `FILTER (WHERE …)`·`ORDER BY`, 윈도우 함수(`ROWS`/`RANGE`/`GROUPS` 프레임, `EXCLUDE`, 이름 있는 윈도 `WINDOW w AS (…)`), JSON 함수와 `->`/`->>` 연산자
+  - Go로 만든 함수·집계 등록: `db.CreateFunction`, `db.CreateAggregate`
+  - 트리거: `CREATE TRIGGER … BEFORE|AFTER|INSTEAD OF INSERT|UPDATE [OF cols]|DELETE ON t [WHEN cond] BEGIN … END`, `NEW`/`OLD`, `RAISE(ABORT, '메시지')`·`RAISE(IGNORE)`. `INSTEAD OF`로 뷰에 쓰기 가능
 - B+트리 기반 테이블/인덱스(삭제 시 병합, 긴 키 지원), 비용 기반 접근 경로 선택: rowid·인덱스 동등/범위/IN, OR → 인덱스 합집합, 인덱스 순서로 ORDER BY 생략, 해시 조인, covering index, `ANALYZE` 통계 기반 조인 순서
 - 디코드된 노드 캐시·플랜 캐시, 메모리 한도를 넘는 정렬·그룹핑은 임시 파일로 처리
 - 교체 가능한 저장 방식 인터페이스(`internal/store`, `CREATE TABLE … USING <kind>`) — 기본은 B+트리, **`USING memory`** 인메모리 테이블, **`USING timeseries`** 시계열 테이블
-- 트랜잭션: `BEGIN/COMMIT/ROLLBACK`, 문장 단위 원자성, **스냅샷 읽기** — 읽기와 쓰기가 서로를 기다리지 않음
+- 트랜잭션: `BEGIN/COMMIT/ROLLBACK`, `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`, 문장 단위 원자성, **스냅샷 읽기** — 읽기와 쓰기가 서로를 기다리지 않음
 - 스트리밍 결과 커서, `context` 기반 쿼리 취소·타임아웃, 그룹 커밋
 - **온라인 백업**(서비스 중단 없이 일관된 백업 파일 생성)과 **primary → replica 미러링**(읽기 스케일 아웃, 자동 재접속, 장애 조치 승격)
 - `database/sql` 드라이버(`bangdb`) 및 대화형 CLI 제공, **서버 모드**(TCP/TLS, 인증, `bangdb://` DSN)
@@ -119,7 +122,35 @@ applied, err := db.Migrate(ctx, []bangdb.Migration{
 })
 ```
 
-`PRAGMA user_version`에 마지막으로 적용한 버전이 기록되고, 각 단계는 자기 트랜잭션에서 실행되어 실패하면 그 단계만 취소됩니다. 그 밖의 `PRAGMA`: `table_info(t)`, `index_list(t)`, `index_info(i)`, `table_list`, `integrity_check`, `foreign_keys`, `journal_mode`, `page_count`, `page_size`.
+`PRAGMA user_version`에 마지막으로 적용한 버전이 기록되고, 각 단계는 자기 트랜잭션에서 실행되어 실패하면 그 단계만 취소됩니다. 그 밖의 `PRAGMA`: `table_info(t)`, `table_xinfo(t)`, `index_list(t)`, `index_info(i)`, `foreign_key_list(t)`, `foreign_key_check`, `defer_foreign_keys`, `table_list`, `schema`, `integrity_check`, `foreign_keys`, `journal_mode`, `page_count`, `page_size`, `function_list` 등(`PRAGMA pragma_list`가 전부 보여 줌). SQLite 전용 설정(`synchronous`, `cache_size` 등)은 받아들이고 무시합니다.
+
+질의로도 읽을 수 있습니다: `SELECT name, sql FROM sqlite_schema WHERE type = 'table'`(`sqlite_master`도 같음), `SELECT name FROM pragma_table_info('users')`.
+
+### 사용자 함수
+
+```go
+// 함수: 인수는 nil, int64, float64, string, []byte, Decimal. 인수 개수 -1은 제한 없음
+db.CreateFunction("slug", 1, func(args []any) (any, error) {
+	s, _ := args[0].(string)
+	return strings.ReplaceAll(strings.ToLower(s), " ", "-"), nil
+})
+db.Query(`SELECT slug(title) FROM posts`)
+
+// 집계: 그룹마다 새 값을 만듦. 윈도우 함수로도 동작
+db.CreateAggregate("product", 1, func() bangdb.Aggregate { return &product{1} })
+
+type product struct{ p float64 }
+
+func (a *product) Step(args []any) error {
+	if n, ok := args[0].(int64); ok {
+		a.p *= float64(n)
+	}
+	return nil
+}
+func (a *product) Result() (any, error) { return a.p, nil }
+```
+
+함수는 파일에 저장되지 않으므로 `Open`할 때마다 등록합니다. 내장 함수는 바꿀 수 없고, 등록한 함수는 `CHECK`·생성 컬럼·인덱스에 쓸 수 없습니다.
 
 ### Prepared statement
 
@@ -229,7 +260,7 @@ n, err := db.ImportCSV(ctx, "people", csvFile, &bangdb.CSVOptions{Create: true})
 n, err = db.ExportCSV(ctx, w, nil, "SELECT * FROM people WHERE age > ?", 30)
 ```
 
-- `ImportSQL`은 SQLite 덤프를 그대로 받습니다: `PRAGMA`/`BEGIN`/`COMMIT` 무시, `sqlite_sequence`로 AUTOINCREMENT 값 복원, 부모보다 먼저 만든 자식 테이블은 부모가 생길 때까지 대기, `WITHOUT ROWID`/`STRICT` 제거, 트리거는 건너뛰고 결과에 표시. 외래 키는 마지막에 한 번 검사하며, 실패하면 아무것도 반영하지 않습니다.
+- `ImportSQL`은 SQLite 덤프를 그대로 받습니다: `PRAGMA`/`BEGIN`/`COMMIT` 무시, `sqlite_sequence`로 AUTOINCREMENT 값 복원, 부모보다 먼저 만든 자식 테이블은 부모가 생길 때까지 대기, `WITHOUT ROWID`/`STRICT` 제거. 트리거는 데이터를 넣은 뒤 만들고, BangDB에 없는 기능을 쓰는 트리거는 건너뛰어 결과(`Skipped`)에 표시. 외래 키는 마지막에 한 번 검사하며, 실패하면 아무것도 반영하지 않습니다.
 - CLI: `.dump [FILE]`, `.read FILE`, `.import FILE TABLE`, `.export FILE QUERY`.
 
 ### 설정 파일·환경 변수 (CLI·서버 운영)
@@ -383,12 +414,14 @@ GROUP BY t, host ORDER BY t;
 
 ## 함수
 
-- 집계: `COUNT(*)`, `COUNT([DISTINCT] x)`, `SUM`, `AVG`, `MIN`, `MAX`, `TOTAL`, `GROUP_CONCAT`
-- 스칼라: `LOWER`, `UPPER`, `LENGTH`, `SUBSTR`, `TRIM/LTRIM/RTRIM`, `REPLACE`, `INSTR`, `ABS`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`, `MIN/MAX(a, b, ...)`, `TYPEOF`, `CAST(x AS type)`
-- 날짜: `date`, `time`, `datetime`, `strftime`, `julianday`, `unixepoch`, `time_bucket`(수식어 `'+1 day'`, `'start of month'`, `'weekday N'`, `'unixepoch'`, `'localtime'` 등), `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `NOW()`
-- 윈도우: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, 그리고 모든 집계 함수(`SUM(x) OVER (…)`). 프레임은 `ROWS BETWEEN n PRECEDING AND m FOLLOWING` 등(`RANGE`는 오프셋 없는 형태만). 그룹 질의 위에서도 동작(`RANK() OVER (ORDER BY SUM(x) DESC)`)
-- JSON (문서는 TEXT): `json`, `json_valid`, `json_type`, `json_extract`, `json_array_length`, `json_array`, `json_object`, `json_set/insert/replace/remove`, `json_patch`, `json_quote`, 집계 `json_group_array/json_group_object`, 연산자 `doc -> 'path'`(JSON) / `doc ->> 'path'`(SQL 값). 경로는 `$.a.b[0]`, `$[#-1]`, `$."키"`; `->`의 오른쪽은 `'$…'` 경로·키 이름·배열 번호. JSON 함수나 `->`의 결과를 다른 JSON 생성 함수에 넣으면 문자열이 아니라 JSON으로 들어감
-- 비교 규칙: `COLLATE NOCASE`(유니코드 대소문자 무시), `RTRIM`, `BINARY` — 컬럼에 지정하면 인덱스도 같은 규칙을 따름
+- 집계: `COUNT(*)`, `COUNT([DISTINCT] x)`, `SUM`, `AVG`, `MIN`, `MAX`, `TOTAL`, `GROUP_CONCAT`/`STRING_AGG`, `MEDIAN`, `PERCENTILE`, `PERCENTILE_CONT`, `PERCENTILE_DISC`, `STDDEV[_SAMP|_POP]`, `VARIANCE`/`VAR_SAMP`/`VAR_POP`, `BIT_AND/OR/XOR`, `BOOL_AND/OR`, `EVERY`. 모든 집계에 `FILTER (WHERE …)`와 인수 뒤 `ORDER BY`를 붙일 수 있음: `group_concat(name, ', ' ORDER BY name) FILTER (WHERE active)`
+- 문자열: `LOWER`, `UPPER`, `LENGTH`, `OCTET_LENGTH`, `SUBSTR`, `LEFT`, `RIGHT`, `TRIM/LTRIM/RTRIM`, `LPAD`, `RPAD`, `REPLACE`, `INSTR`, `CONCAT`, `CONCAT_WS`, `REPEAT`, `REVERSE`, `SPLIT_PART`, `STARTS_WITH`, `FORMAT`/`PRINTF`, `QUOTE`, `CHAR`, `UNICODE`, `HEX`, `UNHEX`, `REGEXP_LIKE/SUBSTR/REPLACE`(Go 정규식)
+- 숫자: `ABS`, `SIGN`, `ROUND`, `CEIL`, `FLOOR`, `TRUNC`, `MOD`, `POWER`, `SQRT`, `EXP`, `LN`, `LOG`, `LOG2`, `LOG10`, `PI`, `DEGREES`, `RADIANS`, 삼각·쌍곡선 함수, `RANDOM`
+- 그 밖: `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `MIN/MAX(a, b, ...)`(`LEAST`/`GREATEST`), `TYPEOF`, `CAST(x AS type)`, `UUID()`(`GEN_RANDOM_UUID`), `RANDOMBLOB`, `ZEROBLOB`, `MD5`, `SHA1`, `SHA256`, `CHANGES`, `TOTAL_CHANGES`, `LAST_INSERT_ROWID`
+- 날짜: `date`, `time`, `datetime`, `strftime`, `julianday`, `unixepoch`, `timediff`, `time_bucket`, `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `NOW()`. 수식어는 SQLite와 같음(`'+1 day'`, `'+01:30'`, `'start of month'`, `'weekday N'`, `'ceiling'`, `'floor'`, `'unixepoch'`, `'auto'`, `'subsec'`, `'localtime'`, `'utc'` 등)
+- 윈도우: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, 그리고 모든 집계 함수(`SUM(x) OVER (…)`). 프레임은 `ROWS`·`RANGE`(숫자 오프셋 포함)·`GROUPS`와 `EXCLUDE CURRENT ROW/GROUP/TIES`. 이름 있는 윈도: `SELECT sum(x) OVER w, avg(x) OVER w FROM t WINDOW w AS (ORDER BY id)`. 그룹 질의 위에서도 동작(`RANK() OVER (ORDER BY SUM(x) DESC)`)
+- JSON (문서는 TEXT): `json`, `json_valid`, `json_type`, `json_extract`, `json_array_length`, `json_array`, `json_object`, `json_set/insert/replace/remove`, `json_array_insert`, `json_patch`, `json_quote`, `json_pretty`, `json_error_position`, 집계 `json_group_array/json_group_object`, 연산자 `doc -> 'path'`(JSON) / `doc ->> 'path'`(SQL 값). 경로는 `$.a.b[0]`, `$[#-1]`, `$."키"`; `->`의 오른쪽은 `'$…'` 경로·키 이름·배열 번호. JSON 함수나 `->`의 결과를 다른 JSON 생성 함수에 넣으면 문자열이 아니라 JSON으로 들어감
+- 비교 규칙: `COLLATE NOCASE`(유니코드 대소문자 무시), `RTRIM`, `BINARY` — 컬럼에 지정하면 인덱스도 같은 규칙을 따름. 인덱스에만 따로 지정할 수도 있음: `CREATE INDEX i ON users (name COLLATE NOCASE)`는 `name = 'kim' COLLATE NOCASE`와 `ORDER BY name COLLATE NOCASE`에 쓰임
 
 ## CTE, 식 인덱스, 생성 컬럼, 테이블 값 함수
 
@@ -421,8 +454,8 @@ SELECT value FROM generate_series(1, 10, 2);
 ```
 
 - **CTE**: 본문은 바깥 질의의 행을 보지 않습니다(상관 불가). `WITH RECURSIVE`의 본문은 `초기 SELECT UNION [ALL] 재귀 SELECT` 형태이고, 재귀 SELECT는 자기 이름을 `FROM`에서 한 번만(서브쿼리 안은 불가) 참조합니다. `UNION`은 이미 나온 행을 버리므로 순환 그래프에서도 끝납니다. 본문의 `LIMIT`은 결과 행 수를 제한하고(끝없는 재귀를 멈춤), `ORDER BY`는 SQLite처럼 다음에 처리할 행의 순서를 정합니다(`ORDER BY depth DESC`면 깊이 우선). `RECURSIVE` 없이 자기 이름을 쓰면 같은 이름의 테이블을 가리킵니다. 끝나지 않는 재귀는 쿼리 타임아웃으로 중단하세요.
-- **식 인덱스**: 식에는 그 테이블의 컬럼과 결정적 함수만 쓸 수 있습니다(서브쿼리·집계·파라미터·`'now'` 불가). 결과 타입을 아는 식(`lower(x)`·`a || b`는 TEXT, `length(x)`는 INTEGER, `CAST(x AS t)`는 t)은 컬럼과 똑같이 동등·`IN`·범위 조건과 `ORDER BY`에 쓰이고, 그 밖의 식(`a + b`, `json_extract(…)`, `doc ->> 'k'`)은 **동등·`IN` 조건에만** 쓰입니다 — 범위 검색이 필요하면 `CAST(json_extract(doc, '$.age') AS INTEGER)`처럼 타입을 정하세요. 복합 인덱스에 컬럼과 섞어 쓸 수 있고(`(lower(name), age)`), `UNIQUE`와 부분 인덱스(`WHERE`)도 됩니다. 식을 계산할 수 없는 행(예: 문자열에 대한 산술)은 저장이 거부됩니다.
-- **생성 컬럼**: `[GENERATED ALWAYS] AS (식) [STORED | VIRTUAL]`. 두 종류 모두 행을 쓸 때 계산해 저장합니다(`VIRTUAL`도 저장됨). 식은 같은 행의 일반 컬럼만 참조합니다(다른 생성 컬럼 불가). 값을 직접 넣거나 바꿀 수 없고, 컬럼 목록 없는 `INSERT INTO t VALUES (…)`에는 일반 컬럼 값만 줍니다. `ALTER TABLE ADD COLUMN`으로는 추가할 수 없습니다.
+- **식 인덱스**: 식에는 그 테이블의 컬럼과 결정적 함수만 쓸 수 있습니다(서브쿼리·집계·파라미터·`'now'` 불가). 결과 타입을 아는 식(`lower(x)`·`a || b`는 TEXT, `length(x)`는 INTEGER, `CAST(x AS t)`는 t)은 컬럼과 똑같이 동등·`IN`·범위 조건과 `ORDER BY`에 쓰이고, 그 밖의 식(`a + b`, `json_extract(…)`, `doc ->> 'k'`)은 **동등·`IN` 조건에만** 쓰입니다 — 범위 검색이 필요하면 `CAST(json_extract(doc, '$.age') AS INTEGER)`처럼 타입을 정하세요. 복합 인덱스에 컬럼과 섞어 쓸 수 있고(`(lower(name), age)`), `UNIQUE`와 부분 인덱스(`WHERE`)도 됩니다. `UNIQUE` 식은 `ON CONFLICT (lower(email)) DO UPDATE …`의 대상이 됩니다. 식을 계산할 수 없는 행(예: 문자열에 대한 산술)은 저장이 거부됩니다.
+- **생성 컬럼**: `[GENERATED ALWAYS] AS (식) [STORED | VIRTUAL]`. 두 종류 모두 행을 쓸 때 계산해 저장합니다(`VIRTUAL`도 저장됨). 식은 같은 행의 컬럼을 참조하며, 다른 생성 컬럼도 순환만 없으면 됩니다. 값을 직접 넣거나 바꿀 수 없고, 컬럼 목록 없는 `INSERT INTO t VALUES (…)`에는 일반 컬럼 값만 줍니다. `ALTER TABLE ADD COLUMN`으로 추가하면 있는 행의 값도 계산합니다.
 - **`json_each(json [, path])`**는 배열·객체의 바로 아래 항목마다, **`json_tree`**는 그 아래 전체에 대해 한 행을 냅니다. 컬럼은 SQLite와 같습니다: `key`, `value`, `type`, `atom`, `id`, `parent`, `fullkey`, `path`. **`generate_series(start, stop [, step])`**의 컬럼은 `value`. 인수에는 왼쪽에 있는 테이블의 컬럼을 쓸 수 있고(서브쿼리는 불가), `LEFT JOIN json_each(…) j ON 1`로 항목이 없는 행도 남길 수 있습니다.
 
 ## 온톨로지·그래프
@@ -496,19 +529,31 @@ INSERT INTO emp (dept_id, email, salary) VALUES (1, 'kim@example.com', 100)
 
 > 보완 항목과 개발 계획은 [docs/ROADMAP.md](docs/ROADMAP.md)를 보세요.
 
-- 이름 있는 윈도(`WINDOW w AS`), `INSTEAD OF` 트리거 미지원. 외래 키 동작(CASCADE 등)으로 바뀐 행은 트리거를 실행하지 않음
-- CTE·뷰는 참조될 때 계산해 메모리에 둠. 바깥 질의의 `열 = 상수`/`열 IN (상수…)` 조건만 안으로 들어가고(재귀 CTE는 그대로 넘겨지는 열만), 다른 테이블 값에 따른 조건은 전체를 계산. 서로를 참조하는 재귀 CTE(상호 재귀)와 바깥 질의에 상관된 CTE는 미지원
-- 타입을 알 수 없는 식의 인덱스는 동등·`IN` 조건에만 쓰임. 식 인덱스는 covering index로 쓰이지 않고, `ON CONFLICT (식)` 대상으로 지정할 수 없음(대상 없는 `ON CONFLICT DO NOTHING`·`INSERT OR REPLACE`는 동작)
-- 생성 컬럼은 항상 저장되며(`VIRTUAL` 포함) 다른 생성 컬럼을 참조할 수 없음
+**없는 기능** (쓰면 오류가 납니다)
+
+- `TEMP` 테이블(대신 `USING memory`), `ATTACH`, `GROUP BY ROLLUP/CUBE`, `ANY`/`ALL (서브쿼리)`, `LATERAL`, `INTERVAL`, `information_schema`(대신 `sqlite_schema`·`pragma_*`), `jsonb`, 제약에 붙이는 `ON CONFLICT`, `INSERT OR FAIL/ROLLBACK`
+- 서로를 참조하는 재귀 CTE(상호 재귀)
+- 파일 포맷 버전 1, 2(개발 중 버전)로 만든 파일은 열 수 없음. 현재 포맷은 3
+
+**SQLite와 다른 점**
+
+- 컬럼 타입을 지킴(SQLite의 `STRICT`에 가까움): 손실 없이 바꿀 수 없는 값은 저장이 거부됨. 숫자가 아닌 문자열의 산술(`'a' + 1`)도 0으로 보지 않고 오류
+- 외래 키는 항상 적용되고 끌 수 없음. 부모 테이블이 먼저 있어야 하며, 참조되는 부모 테이블은 `DROP`할 수 없음. 즉시 검사는 문장이 끝날 때, 지연 제약은 `COMMIT` 때
+- `RAISE(FAIL)`·`RAISE(ROLLBACK)`은 `RAISE(ABORT)`와 같이 그 문장만 취소함
+- `%`는 실수도 나머지를 계산(`7.9 % 3`은 1.9, SQLite는 1.0). `strftime`의 모르는 형식은 `NULL`이 아니라 오류
+- 바깥 질의의 컬럼만 쓰는 집계(`(SELECT max(o.x) FROM t)`)는 서브쿼리에서 계산함(SQLite는 바깥 질의에서)
+- `ALTER TABLE … RENAME`은 뷰와 트리거의 이름도 바꿈. 무엇을 가리키는지 확실하지 않으면(다른 테이블에도 같은 컬럼이 있는 경우 등) 아무것도 바꾸지 않고 오류를 냄
+- 이름이 `bangdb_`, `sqlite_`, `pragma_`로 시작하는 테이블·뷰는 만들 수 없음
+
+**실행 방식의 한계**
+
+- CTE·뷰는 참조될 때 계산해 메모리에 둠. 바깥 질의의 `열 = 상수`/`열 IN (상수…)` 조건만 안으로 들어가고(재귀 CTE는 그대로 넘겨지는 열만), 다른 테이블 값에 따른 조건은 전체를 계산
+- 타입을 알 수 없는 식의 인덱스는 동등·`IN` 조건에만 쓰임. 식 인덱스는 covering index로 쓰이지 않음
+- 생성 컬럼은 항상 저장됨(`VIRTUAL` 포함)
 - 테이블 값 함수가 있는 조인은 쓴 순서대로 실행(재배치 없음)
-- 윈도우 함수가 있는 조회는 결과 행을 메모리에 모은 뒤 계산
-- 조인 순서는 비용 추정(테이블 크기, `ANALYZE` 통계)으로 정하되 `LEFT JOIN`과 `ORDER BY … LIMIT` 질의는 쓴 순서를 따름 → `EXPLAIN`으로 확인. 통계는 평균값이라 값 분포가 치우친 컬럼은 잘못 추정할 수 있음
-- 외래 키는 항상 적용되며 즉시 검사 (지연 제약·`SET DEFAULT` 없음). 부모 테이블을 먼저 만들어야 함
-- 뷰는 읽기 전용이며 조회할 때마다 실행됨
-- 집합 연산(`UNION` 등)과 해시 조인의 빌드 측은 메모리에서 처리
+- 윈도우 함수가 있는 조회는 결과 행을 메모리에 모은 뒤 계산. 집합 연산(`UNION` 등)과 해시 조인의 빌드 측도 메모리에서 처리
+- 조인 순서는 비용 추정(테이블 크기, `ANALYZE` 통계)으로 정하되 `LEFT`/`RIGHT`/`FULL JOIN`과 `ORDER BY … LIMIT` 질의는 쓴 순서를 따름 → `EXPLAIN`으로 확인. 통계는 평균값이라 값 분포가 치우친 컬럼은 잘못 추정할 수 있음
 - 열린 `Rows`·긴 조회는 그 시점 이후의 체크포인트(와 `VACUUM` 교체)를 막아 WAL이 커질 수 있음 → 다 읽은 `Rows`는 닫기
-- 하나의 쓰기 트랜잭션에서 변경한 페이지는 커밋 전까지 메모리에 유지됨
-- 파일 포맷 버전 3. 개발 중 버전(1, 2)으로 만든 파일은 열 수 없음
 
 ## 문서
 
@@ -539,5 +584,8 @@ go test ./...           # 단위/통합 테스트
 go test -race ./...     # 레이스 검사
 BANGDB_TEST_STORE=reversed go test .   # 저장 방식 인터페이스 우회 검사
 BANGDB_TEST_STORE=memory go test .     # 모든 테이블을 인메모리로 실행
+go test -run TestSQLDiff .             # testdata/sqldiff의 기대값(SQLite가 계산)과 비교
 go test -bench . -run XXX .
 ```
+
+`testdata/sqldiff/*.txt`는 SQL 문장과 그 결과를 적은 파일이고, 결과는 SQLite가 채웁니다. 질의를 추가한 뒤 `python3 scripts/sqldiff.py testdata/sqldiff/파일.txt`를 실행하면 기대값이 기록되고, 테스트가 BangDB의 결과를 그것과 비교합니다.
