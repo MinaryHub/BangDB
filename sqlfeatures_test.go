@@ -99,8 +99,8 @@ func TestIndexCollation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exec(t, db, `CREATE TABLE a (id INTEGER PRIMARY KEY, s TEXT, x INT);
-		INSERT INTO a VALUES (1, 'B', 1), (2, 'a', 2), (3, 'b', 3), (4, 'A', 4), (5, NULL, 5);
+	const rows = `INSERT OR REPLACE INTO a VALUES (1, 'B', 1), (2, 'a', 2), (3, 'b', 3), (4, 'A', 4), (5, NULL, 5)`
+	exec(t, db, `CREATE TABLE a (id INTEGER PRIMARY KEY, s TEXT, x INT); `+rows+`;
 		CREATE INDEX a_s ON a (s COLLATE NOCASE, x)`)
 	check := func() {
 		t.Helper()
@@ -119,6 +119,9 @@ func TestIndexCollation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if volatileStore() {
+		exec(t, db, rows)
+	}
 	check()
 	checkIntegrity(t, db)
 }
