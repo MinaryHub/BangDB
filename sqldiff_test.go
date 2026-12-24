@@ -15,7 +15,7 @@ import (
 	"github.com/knoxxr/bangdb/internal/engine"
 )
 
-// TestSQLDiff compares the results of testdata/sqldiff/*.test with those of
+// TestSQLDiff compares the results of testdata/sqldiff/*.txt with those of
 // SQLite, which scripts/sqldiff.py has written into the files (the format is
 // described there). BANGDB_SQLDIFF names another directory to run.
 func TestSQLDiff(t *testing.T) {
@@ -23,12 +23,12 @@ func TestSQLDiff(t *testing.T) {
 	if d := os.Getenv("BANGDB_SQLDIFF"); d != "" {
 		dir = d
 	}
-	files, err := filepath.Glob(filepath.Join(dir, "*.test"))
+	files, err := filepath.Glob(filepath.Join(dir, "*.txt"))
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no test files in %s (%v)", dir, err)
 	}
 	for _, file := range files {
-		t.Run(strings.TrimSuffix(filepath.Base(file), ".test"), func(t *testing.T) {
+		t.Run(strings.TrimSuffix(filepath.Base(file), ".txt"), func(t *testing.T) {
 			t.Parallel()
 			runSQLDiff(t, file)
 		})

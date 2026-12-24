@@ -1,0 +1,181 @@
+# Aggregates, GROUP BY and window functions.
+> CREATE TABLE s (id INTEGER PRIMARY KEY, g TEXT, h INT, v INT, r REAL)
+> INSERT INTO s VALUES (1,'a',1,10,1.5),(2,'a',2,20,2.5),(3,'b',1,NULL,NULL),(4,'b',2,5,0.5),(5,'b',2,5,4),(6,NULL,1,7,-1),(7,'c',3,30,2),(8,'c',3,-4,2.25)
+> SELECT count(*), count(v), count(DISTINCT v), sum(v), total(v), avg(v), min(v), max(v), sum(r) FROM s
+8 | 7 | 6 | 73 | 73.0 | 10.4285714286 | -4 | 30 | 11.75
+> SELECT count(*), sum(v), total(v), avg(v), min(v), group_concat(v) FROM s WHERE 0
+0 | NULL | 0.0 | NULL | NULL | NULL
+> SELECT g, count(*), sum(v), group_concat(v) FROM s GROUP BY g ORDER BY g
+NULL | 1 | 7 | '7'
+'a' | 2 | 30 | '10,20'
+'b' | 3 | 10 | '5,5'
+'c' | 2 | 26 | '30,-4'
+> SELECT count(*) FILTER (WHERE v > 5), sum(v) FILTER (WHERE g = 'a'), count(*) FILTER (WHERE 0), sum(DISTINCT v) FILTER (WHERE v < 10) FROM s
+4 | 30 | 0 | 8
+> SELECT group_concat(g, '-' ORDER BY v DESC, id), string_agg(v, ','  ORDER BY id), group_concat(DISTINCT g) FROM s
+'c-a-a-b-b-c-b' | '10,20,5,5,7,30,-4' | 'a,b,c'
+> SELECT group_concat(v ORDER BY r) FILTER (WHERE v > 0) FROM s
+'7,5,10,30,20,5'
+> SELECT g, h, sum(v) FROM s GROUP BY g, h ORDER BY 1 DESC, 2
+'c' | 3 | 26
+'b' | 1 | NULL
+'b' | 2 | 10
+'a' | 1 | 10
+'a' | 2 | 20
+NULL | 1 | 7
+> SELECT g AS k, count(*) FROM s GROUP BY k HAVING count(*) > 1 ORDER BY k
+'a' | 2
+'b' | 3
+'c' | 2
+> SELECT g, max(v), id FROM s GROUP BY g ORDER BY g
+NULL | 7 | 6
+'a' | 20 | 2
+'b' | 5 | 4
+'c' | 30 | 7
+> SELECT g, min(r), id, v FROM s GROUP BY g ORDER BY g
+NULL | -1.0 | 6 | 7
+'a' | 1.5 | 1 | 10
+'b' | 0.5 | 4 | 5
+'c' | 2.0 | 7 | 30
+> SELECT sum(v) * 2 + count(*), max(v) - min(v) FROM s
+154 | 34
+> SELECT h % 2, avg(r) FROM s GROUP BY h % 2 ORDER BY 1
+0 | 2.33333333333
+1 | 1.1875
+> SELECT upper(g) || h AS x, count(*) FROM s GROUP BY x ORDER BY x
+NULL | 1
+'A1' | 1
+'A2' | 1
+'B1' | 1
+'B2' | 2
+'C3' | 2
+> SELECT count(*) FROM s HAVING count(*) > 100
+> SELECT g FROM s GROUP BY g HAVING sum(v) > 9 ORDER BY sum(v)
+'b'
+'c'
+'a'
+> SELECT DISTINCT h FROM s ORDER BY h DESC
+3
+2
+1
+> SELECT sum(sum(v)) FROM s
+error
+> SELECT g FROM s WHERE count(*) > 1
+error
+> SELECT sum(x) FROM (SELECT 9223372036854775807 AS x UNION ALL SELECT 1)
+error
+> SELECT max(g, 'b'), max(g) FROM s
+'c' | 'c'
+> SELECT id, sum(v) OVER (ORDER BY id), sum(v) OVER (PARTITION BY g ORDER BY id), count(*) OVER () FROM s ORDER BY id
+1 | 10 | 10 | 8
+2 | 30 | 30 | 8
+3 | 30 | NULL | 8
+4 | 35 | 5 | 8
+5 | 40 | 10 | 8
+6 | 47 | 7 | 8
+7 | 77 | 30 | 8
+8 | 73 | 26 | 8
+> SELECT id, row_number() OVER w, rank() OVER w, dense_rank() OVER w, percent_rank() OVER w, cume_dist() OVER w, ntile(3) OVER w FROM s WINDOW w AS (ORDER BY h) ORDER BY id
+1 | 1 | 1 | 1 | 0.0 | 0.375 | 1
+2 | 4 | 4 | 2 | 0.428571428571 | 0.75 | 2
+3 | 2 | 1 | 1 | 0.0 | 0.375 | 1
+4 | 5 | 4 | 2 | 0.428571428571 | 0.75 | 2
+5 | 6 | 4 | 2 | 0.428571428571 | 0.75 | 2
+6 | 3 | 1 | 1 | 0.0 | 0.375 | 1
+7 | 7 | 7 | 3 | 0.857142857143 | 1.0 | 3
+8 | 8 | 7 | 3 | 0.857142857143 | 1.0 | 3
+> SELECT id, lag(v) OVER w, lead(v, 2, -1) OVER w, first_value(v) OVER w, last_value(v) OVER w, nth_value(v, 2) OVER w FROM s WINDOW w AS (PARTITION BY g ORDER BY id) ORDER BY id
+1 | NULL | -1 | 10 | 10 | NULL
+2 | 10 | -1 | 10 | 20 | 20
+3 | NULL | 5 | NULL | NULL | NULL
+4 | NULL | -1 | NULL | 5 | 5
+5 | 5 | -1 | NULL | 5 | 5
+6 | NULL | -1 | 7 | 7 | NULL
+7 | NULL | -1 | 30 | 30 | NULL
+8 | 30 | -1 | 30 | -4 | -4
+> SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), avg(v) OVER (ORDER BY id ROWS 2 PRECEDING) FROM s ORDER BY id
+1 | 30 | 10.0
+2 | 30 | 15.0
+3 | 25 | 15.0
+4 | 10 | 12.5
+5 | 17 | 5.0
+6 | 42 | 5.66666666667
+7 | 33 | 14.0
+8 | 26 | 11.0
+> SELECT id, sum(v) OVER (ORDER BY h RANGE BETWEEN 1 PRECEDING AND CURRENT ROW), sum(v) OVER (ORDER BY h DESC RANGE BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM s ORDER BY id
+1 | 17 | 73
+2 | 47 | 73
+3 | 17 | 73
+4 | 47 | 73
+5 | 47 | 73
+6 | 17 | 73
+7 | 56 | 56
+8 | 56 | 56
+> SELECT id, count(*) OVER (ORDER BY h GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING), count(*) OVER (ORDER BY h GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM s ORDER BY id
+1 | 6 | 5
+2 | 8 | 2
+3 | 6 | 5
+4 | 8 | 2
+5 | 8 | 2
+6 | 6 | 5
+7 | 5 | 0
+8 | 5 | 0
+> SELECT id, sum(v) OVER (ORDER BY h EXCLUDE CURRENT ROW), sum(v) OVER (ORDER BY h EXCLUDE GROUP), sum(v) OVER (ORDER BY h EXCLUDE TIES), sum(v) OVER (ORDER BY h EXCLUDE NO OTHERS) FROM s ORDER BY id
+error
+> SELECT id, count(*) FILTER (WHERE v > 5) OVER (ORDER BY id), group_concat(v, '.') OVER (ORDER BY id DESC) FROM s ORDER BY id
+1 | 1 | '-4.30.7.5.5.20.10'
+2 | 2 | '-4.30.7.5.5.20'
+3 | 2 | '-4.30.7.5.5'
+4 | 2 | '-4.30.7.5.5'
+5 | 2 | '-4.30.7.5'
+6 | 3 | '-4.30.7'
+7 | 4 | '-4.30'
+8 | 4 | '-4'
+> SELECT id, sum(v) OVER (w ROWS 1 PRECEDING), sum(v) OVER (w2 ORDER BY id DESC) FROM s WINDOW w AS (ORDER BY id), w2 AS (PARTITION BY g) ORDER BY id
+1 | 10 | 30
+2 | 30 | 20
+3 | 20 | 10
+4 | 5 | 10
+5 | 10 | 5
+6 | 12 | 7
+7 | 37 | 26
+8 | 26 | -4
+> SELECT g, sum(v), rank() OVER (ORDER BY sum(v) DESC), sum(sum(v)) OVER (ORDER BY g) FROM s GROUP BY g ORDER BY g
+NULL | 7 | 4 | 7
+'a' | 30 | 1 | 37
+'b' | 10 | 3 | 47
+'c' | 26 | 2 | 73
+> SELECT id FROM s ORDER BY row_number() OVER (ORDER BY v DESC, id)
+7
+2
+1
+6
+4
+5
+8
+3
+> SELECT * FROM (SELECT id, row_number() OVER (PARTITION BY g ORDER BY v DESC, id) AS n FROM s) WHERE n = 1 ORDER BY id
+2 | 1
+4 | 1
+6 | 1
+7 | 1
+> SELECT id FROM s WHERE row_number() OVER () = 1
+error
+> SELECT id, v - lag(v, 1, 0) OVER (ORDER BY id) AS d FROM s ORDER BY d, id
+3 | NULL
+4 | NULL
+8 | -34
+5 | 0
+6 | 2
+1 | 10
+2 | 10
+7 | 23
+> SELECT id, first_value(id) OVER (ORDER BY v NULLS LAST, id), min(v) OVER (ORDER BY id DESC ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM s ORDER BY id
+1 | 8 | 10
+2 | 8 | 10
+3 | 8 | 10
+4 | 8 | 5
+5 | 8 | 5
+6 | 8 | 5
+7 | 8 | 5
+8 | 8 | -4

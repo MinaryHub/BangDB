@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Fill in the expected results of testdata/sqldiff/*.test with SQLite.
+"""Fill in the expected results of testdata/sqldiff/*.txt with SQLite.
 
-    python3 scripts/sqldiff.py testdata/sqldiff/*.test
+    python3 scripts/sqldiff.py testdata/sqldiff/*.txt
 
 TestSQLDiff runs the same statements with BangDB and compares the results, so
 the files hold SQL whose meaning the two databases share. Each file starts
