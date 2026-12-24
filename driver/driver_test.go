@@ -161,3 +161,39 @@ func TestDecimalThroughDatabaseSQL(t *testing.T) {
 		t.Fatalf("sum: %q %v", s, f)
 	}
 }
+
+// A COMMIT that fails because of a deferred foreign key ends the transaction,
+// as database/sql expects: the connection goes back to the pool.
+func TestFailedCommitRollsBack(t *testing.T) {
+	db, err := sql.Open("bangdb", filepath.Join(t.TempDir(), "d.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE p (id INTEGER PRIMARY KEY);
+		CREATE TABLE c (pid INT REFERENCES p DEFERRABLE INITIALLY DEFERRED)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, parent := range []bool{false, true} {
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`INSERT INTO c VALUES (1)`); err != nil {
+			t.Fatal(err)
+		}
+		if parent {
+			if _, err := tx.Exec(`INSERT INTO p VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Commit(); (err == nil) != parent {
+			t.Fatalf("commit with parent %v: %v", parent, err)
+		}
+		var n int
+		if err := db.QueryRow(`SELECT count(*) FROM c`).Scan(&n); err != nil || (n == 1) != parent {
+			t.Fatalf("%d rows with parent %v (%v)", n, parent, err)
+		}
+	}
+}
