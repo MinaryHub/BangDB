@@ -1,0 +1,212 @@
+# Which ids new rows get, which rows a statement changes and in which order,
+# and what is checked when: rules that follow SQLite.
+
+> CREATE TABLE a (id INTEGER PRIMARY KEY, k INT UNIQUE, v TEXT)
+> INSERT INTO a (k, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')
+# OR REPLACE chooses the id before it removes the old row
+> INSERT OR REPLACE INTO a (k, v) VALUES (3, 'C') RETURNING id
+4
+> INSERT OR REPLACE INTO a (id, k, v) VALUES (NULL, 1, 'A') RETURNING id
+5
+> SELECT * FROM a ORDER BY id
+2 | 2 | 'b'
+4 | 3 | 'C'
+5 | 1 | 'A'
+# the largest id is used again, also in one transaction
+> BEGIN
+> INSERT INTO a (k) VALUES (10), (11)
+> DELETE FROM a WHERE k = 11
+> INSERT INTO a (k) VALUES (12) RETURNING id
+7
+> UPDATE a SET id = 100 WHERE k = 12
+> INSERT INTO a (k) VALUES (13) RETURNING id
+101
+> UPDATE a SET id = 50 WHERE id >= 100 AND k = 13
+> DELETE FROM a WHERE id = 100
+> INSERT INTO a (k) VALUES (14) RETURNING id
+51
+> ROLLBACK
+> INSERT INTO a (k) VALUES (15) RETURNING id
+6
+> DELETE FROM a
+> INSERT INTO a VALUES (-5, 1, 'negative')
+> INSERT INTO a (k) VALUES (2) RETURNING id
+-4
+
+# AUTOINCREMENT: ids are not used again, and ignored rows use them up
+> CREATE TABLE b (id INTEGER PRIMARY KEY AUTOINCREMENT, k INT UNIQUE CHECK (k < 100), v TEXT NOT NULL DEFAULT 'x')
+> INSERT INTO b (k) VALUES (1), (2)
+> INSERT OR IGNORE INTO b (k) VALUES (1), (200), (3) RETURNING id
+5
+> INSERT INTO b (k) VALUES (3), (4) ON CONFLICT DO NOTHING RETURNING id
+7
+> DELETE FROM b WHERE id > 2
+> INSERT INTO b (k) VALUES (5) RETURNING id
+8
+> SELECT * FROM sqlite_sequence
+'b' | 8
+> SELECT * FROM b ORDER BY id
+1 | 1 | 'x'
+2 | 2 | 'x'
+8 | 5 | 'x'
+
+# keys on the same columns, and names that look the same
+> CREATE TABLE k1 (a INT UNIQUE, b INT, PRIMARY KEY (a, b))
+> INSERT INTO k1 VALUES (1, 1)
+> INSERT INTO k1 VALUES (1, 2)
+error
+> CREATE TABLE k2 (a INT, b INT, a_b INT UNIQUE, UNIQUE (a, b), UNIQUE (b, a))
+> INSERT INTO k2 VALUES (1, 1, 1)
+> INSERT INTO k2 VALUES (1, 1, 2)
+error
+> INSERT INTO k2 VALUES (2, 1, 1)
+error
+> INSERT INTO k2 VALUES (2, 1, 2)
+> CREATE TABLE k3 (pk INT UNIQUE, b INT, c INT, PRIMARY KEY (b, c))
+> INSERT INTO k3 VALUES (1, 1, 1)
+> INSERT INTO k3 VALUES (1, 1, 2)
+error
+> INSERT INTO k3 VALUES (2, 1, 1)
+error
+> INSERT INTO k3 VALUES (2, 1, 2)
+> ALTER TABLE k3 RENAME TO k4
+> INSERT INTO k4 VALUES (2, 3, 3)
+error
+> INSERT INTO k4 VALUES (3, 1, 2)
+error
+> SELECT * FROM k4 ORDER BY pk
+1 | 1 | 1
+2 | 1 | 2
+
+# rows are changed in the order of their ids, whichever index finds them
+> CREATE TABLE o (id INTEGER PRIMARY KEY, n INT UNIQUE)
+> INSERT INTO o VALUES (1, 30), (2, 20), (3, 10)
+> UPDATE o NOT INDEXED SET n = n + 10 WHERE n > 0
+> SELECT * FROM o ORDER BY id
+1 | 40
+2 | 30
+3 | 20
+> UPDATE o NOT INDEXED SET n = n - 10 WHERE n > 0
+error
+> UPDATE OR REPLACE o NOT INDEXED SET n = 5 WHERE n > 0
+> SELECT * FROM o ORDER BY id
+3 | 5
+> UPDATE OR IGNORE o SET id = NULL
+error
+> UPDATE o SET id = NULL
+error
+
+# BEFORE triggers come before the constraints
+> CREATE TABLE log (m TEXT)
+> CREATE TABLE c (id INTEGER PRIMARY KEY, a INT NOT NULL CHECK (a < 10), t TEXT)
+> CREATE TRIGGER c1 BEFORE INSERT ON c BEGIN INSERT INTO log VALUES ('insert ' || quote(NEW.a) || ' ' || quote(NEW.t)); END
+> CREATE TRIGGER c2 BEFORE UPDATE ON c BEGIN INSERT INTO log VALUES ('update ' || quote(NEW.a) || ' ' || NEW.id || ' ' || NEW.rowid || ' ' || quote(NEW.t)); END
+> INSERT OR IGNORE INTO c (a, t) VALUES (NULL, 'x'), (20, 'y'), ('3', 4)
+> UPDATE OR IGNORE c SET a = '30', id = 7, t = 5
+> UPDATE c SET a = '4', id = 7, t = 5
+> SELECT * FROM log
+'insert NULL 'x''
+'insert 20 'y''
+'insert 3 '4''
+'update 30 7 7 '5''
+'update 4 7 7 '5''
+> SELECT * FROM c
+7 | 4 | '5'
+
+# the conflict handling of a statement holds for its triggers too
+> CREATE TABLE u (n INT UNIQUE)
+> INSERT INTO u VALUES (1)
+> CREATE TABLE w (n INT)
+> CREATE TRIGGER w1 AFTER INSERT ON w BEGIN INSERT INTO u VALUES (NEW.n); END
+> INSERT INTO w VALUES (1)
+error
+> INSERT OR IGNORE INTO w VALUES (1)
+> SELECT (SELECT count(*) FROM w), (SELECT count(*) FROM u)
+1 | 1
+
+# a trigger does not fire itself
+> CREATE TABLE doc (id INTEGER PRIMARY KEY, body TEXT, version INT DEFAULT 0)
+> CREATE TRIGGER doc1 AFTER UPDATE ON doc BEGIN UPDATE doc SET version = version + 1 WHERE id = NEW.id; END
+> INSERT INTO doc (body) VALUES ('one')
+> UPDATE doc SET body = 'two'
+> SELECT * FROM doc
+1 | 'two' | 1
+> CREATE TABLE down (n INT)
+> CREATE TRIGGER down1 AFTER INSERT ON down WHEN NEW.n > 0 BEGIN INSERT INTO down VALUES (NEW.n - 1); END
+> INSERT INTO down VALUES (4)
+> SELECT * FROM down
+4
+3
+> PRAGMA recursive_triggers
+0
+> PRAGMA recursive_triggers = on
+> PRAGMA recursive_triggers
+1
+> INSERT INTO down VALUES (4)
+> SELECT * FROM down
+4
+3
+4
+3
+2
+1
+0
+# and REPLACE fires DELETE triggers only with recursive_triggers
+> CREATE TRIGGER o1 AFTER DELETE ON o BEGIN INSERT INTO log VALUES ('deleted ' || OLD.id); END
+> DELETE FROM log
+> INSERT OR REPLACE INTO o VALUES (3, 99)
+> PRAGMA recursive_triggers = off
+> INSERT OR REPLACE INTO o VALUES (3, 98)
+> SELECT * FROM log
+'deleted 3'
+
+# a trigger may change the row that its statement deletes
+> CREATE TABLE e (id INTEGER PRIMARY KEY, n INT UNIQUE)
+> CREATE TRIGGER e1 BEFORE DELETE ON e BEGIN UPDATE e SET n = n + 100 WHERE id = OLD.id; END
+> INSERT INTO e VALUES (1, 1), (2, 2)
+> DELETE FROM e WHERE id = 1 RETURNING *
+1 | 1
+> SELECT * FROM e
+2 | 2
+
+# new database
+> CREATE TABLE p (id INTEGER PRIMARY KEY)
+> INSERT INTO p VALUES (1), (2), (3)
+# SET DEFAULT with the key that goes away
+> CREATE TABLE d (id INTEGER PRIMARY KEY, p INT DEFAULT 1 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT)
+> INSERT INTO d VALUES (10, 1), (11, 2)
+> DELETE FROM p WHERE id = 2
+> SELECT * FROM d ORDER BY id
+10 | 1
+11 | 1
+> DELETE FROM p WHERE id = 1
+error
+> UPDATE p SET id = 7 WHERE id = 1
+error
+> SELECT count(*) FROM p
+2
+> PRAGMA foreign_key_check
+# RESTRICT waits too with defer_foreign_keys
+> CREATE TABLE r (p INT REFERENCES p ON DELETE RESTRICT)
+> INSERT INTO r VALUES (3)
+> BEGIN
+> DELETE FROM p WHERE id = 3
+error
+> PRAGMA defer_foreign_keys = on
+> DELETE FROM p WHERE id = 3
+> COMMIT
+error
+> INSERT INTO p VALUES (3)
+> COMMIT
+> SELECT * FROM r JOIN p ON r.p = p.id
+3 | 3
+# the last foreign key of a table acts first
+> CREATE TABLE log (m TEXT)
+> CREATE TABLE two (a INT REFERENCES p ON DELETE SET NULL, b INT REFERENCES p ON DELETE SET NULL)
+> CREATE TRIGGER two1 AFTER UPDATE ON two BEGIN INSERT INTO log VALUES (quote(NEW.a) || ' ' || quote(NEW.b)); END
+> INSERT INTO p VALUES (9)
+> INSERT INTO two VALUES (9, 9)
+> DELETE FROM p WHERE id = 9
+> SELECT * FROM log
+'9 NULL'
+'NULL NULL'

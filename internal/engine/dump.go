@@ -298,12 +298,16 @@ func (im *importer) finish() error {
 			}
 		}
 		if len(failed) == len(im.views) {
-			return fmt.Errorf("bangdb: import: %w", lastErr)
+			// Their tables were dropped, perhaps, or they use something
+			// BangDB lacks: they are skipped and reported, not fatal.
+			for _, v := range failed {
+				im.skip(v + " -- " + lastErr.Error())
+			}
+			break
 		}
 		im.views = failed
 	}
-	// Triggers come last (the data is already in). One that uses
-	// something BangDB lacks is skipped and reported, not fatal.
+	// Triggers come last (the data is already in), skipped in the same way.
 	for _, text := range im.triggers {
 		if _, err := im.exec(text); err != nil {
 			im.skip(text + " -- " + err.Error())

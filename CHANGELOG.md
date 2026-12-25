@@ -23,13 +23,25 @@
 - 비교와 정렬이 SQLite의 타입 친화도·collation 규칙을 따름. 예: TEXT 컬럼과 숫자의 비교, `COLLATE`가 없을 때 쓰는 규칙의 우선순위
 - REAL을 문자열로 바꾸면 `1`이 아니라 `1.0`(`CAST(x AS TEXT)`, `||`, 문자열 함수). `Scan`과 셸의 표시는 그대로
 - 외래 키는 행마다가 아니라 **문장이 끝날 때** 검사. `CASCADE` 등으로 바뀐 행도 트리거를 실행
+- **트리거는 기본적으로 자기 자신을 다시 부르지 않음**(SQLite의 기본값). `AFTER UPDATE … BEGIN UPDATE 같은 테이블 …`(수정 시각 기록 등)이 "too many levels" 오류 없이 동작함. 트리거의 재귀에 기대던 스키마는 연결마다 `PRAGMA recursive_triggers = on`을 실행해야 함
+- `BEFORE` 트리거는 `NOT NULL`·`CHECK` 검사보다 먼저 실행되고, 저장될 타입으로 바뀐 값을 봄. `INSERT OR IGNORE`처럼 문장에 쓴 충돌 처리는 그 문장이 부른 트리거 안의 문장에도 적용
+- 자동으로 정하는 행 번호가 SQLite와 같아짐: 가장 큰 번호의 행을 지우면 그 번호를 다시 씀(`AUTOINCREMENT`는 다시 쓰지 않음). `UPDATE`·`DELETE`는 어떤 인덱스로 찾았든 행 번호 순서로 바꿈
+- `PRAGMA defer_foreign_keys = on`이면 `RESTRICT`도 `COMMIT`까지 미룸
 - 이름이 `bangdb_`·`sqlite_`·`pragma_`로 시작하는 테이블·뷰를 새로 만들 수 없음
 - 이전 버전에서 만든 식 인덱스 중 규칙이 바뀐 것은 첫 쓰기 때 자동으로 다시 만들어짐. 그때까지 조회는 그 인덱스를 쓰지 않으므로 결과는 항상 맞음
 - 카탈로그 필드 추가(`Index.colls`, `Index.sem`, `ForeignKey.deferred`, `onDelete`/`onUpdate`의 `SET DEFAULT`): 이 기능을 쓴 파일은 이전 버전에서 열 수 없음
 
+고친 결함
+
+- **적용되지 않던 `UNIQUE`**: `a INT UNIQUE … PRIMARY KEY (a, b)`처럼 복합 기본 키의 첫 컬럼에 붙은 `UNIQUE`(기본 키가 아닌 컬럼도 인덱스 이름이 겹치면 해당. 예: `UNIQUE (a, b)`와 컬럼 `a_b`)가 오류 없이 무시되었음. 이전 버전에서 만든 테이블은 `PRAGMA integrity_check`가 알려 주고, `REINDEX 테이블`이 제약을 살림(중복된 값이 있으면 먼저 정리해야 함)
+- **부모 없는 외래 키**: `SET DEFAULT`의 기본값이 지금 지우거나 바꾸는 키와 같으면 부모가 없는 참조가 남았음. 이제 문장이 실패함. 이전 데이터는 `PRAGMA foreign_key_check`로 확인
+- `ROLLBACK TO`나 실패한 `ALTER TABLE … RENAME` 뒤에 지연 외래 키 검사가 빠질 수 있던 문제
+- 테이블이 지워진 뷰가 있는 덤프를 가져올 수 없던 문제(그 뷰는 건너뛰고 `Skipped`에 표시), `UPDATE OF`나 `NEW`/`OLD`로 트리거가 쓰는 컬럼을 지울 수 있던 문제
+
 검증
 
 - `testdata/sqldiff`: 기대값을 SQLite가 계산한 SQL 파일(`TestSQLDiff`, `scripts/sqldiff.py`). 무작위로 만든 질의 2만여 개를 SQLite와 비교하며 찾은 차이를 고침
+- 트랜잭션·세이브포인트·외래 키·트리거·스키마 변경을 섞은 무작위 시나리오 3천여 개(문장 34만여 개)를 SQLite와 한 문장씩 비교해 차이가 없음을 확인. 그중 일부는 `testdata/sqldiff/scenario.txt`에 남김
 
 ### 온톨로지, CTE, 셸
 

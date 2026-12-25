@@ -9,6 +9,7 @@ with an empty database. Its lines are
 
     # comment
     # max-rows 4         longer results are replaced by a checksum (default 40)
+    # new database       go on with an empty database
     > SELECT ...         a statement; the rows are compared in order
     >~ SELECT ...        the same, but the rows are sorted first
     . FROM ...           a further line of the statement above
@@ -54,9 +55,14 @@ def run(db, sql, unordered, max_rows):
     return rows
 
 
-def fill(path):
+def connect():
     db = sqlite3.connect(":memory:", isolation_level=None)
     db.execute("PRAGMA foreign_keys = on")
+    return db
+
+
+def fill(path):
+    db = connect()
     out, stmt, max_rows = [], None, 40
 
     def flush():
@@ -79,6 +85,9 @@ def fill(path):
             out.append(line)
             if line.startswith("# max-rows "):
                 max_rows = int(line.split()[2])
+            elif line == "# new database":
+                db.close()
+                db = connect()
     flush()
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(out).rstrip("\n") + "\n")

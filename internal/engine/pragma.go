@@ -20,7 +20,7 @@ var noPragmas = map[string]bool{"analysis_limit": true, "auto_vacuum": true, "au
 	"cache_size": true, "cache_spill": true, "case_sensitive_like": true, "cell_size_check": true, "checkpoint_fullfsync": true,
 	"fullfsync": true, "ignore_check_constraints": true, "incremental_vacuum": true, "journal_size_limit": true,
 	"legacy_alter_table": true, "locking_mode": true, "mmap_size": true, "optimize": true, "query_only": true,
-	"read_uncommitted": true, "recursive_triggers": true, "reverse_unordered_selects": true, "secure_delete": true,
+	"read_uncommitted": true, "reverse_unordered_selects": true, "secure_delete": true,
 	"shrink_memory": true, "soft_heap_limit": true, "synchronous": true, "temp_store": true, "threads": true,
 	"trusted_schema": true, "wal_autocheckpoint": true, "wal_checkpoint": true, "writable_schema": true}
 
@@ -42,6 +42,7 @@ var refusedPragmas = map[string]bool{"case_sensitive_like": true, "ignore_check_
 //	foreign_key_check [(t)]     rows without a parent
 //	foreign_keys [= on]         always on (1)
 //	defer_foreign_keys [= on]   check foreign keys at COMMIT in this transaction
+//	recursive_triggers [= on]   triggers may fire themselves (in this session)
 //	journal_mode [= wal]        always "wal"
 //	page_count, page_size, encoding, data_version
 //	collation_list, database_list, function_list, pragma_list
@@ -109,6 +110,18 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 			return Result{}, nil
 		}
 		return one("defer_foreign_keys", boolInt(x.tx != nil && x.tx.deferAllFKs))
+	case "recursive_triggers":
+		if setting {
+			v, err := arg()
+			if err != nil {
+				return Result{}, err
+			}
+			if on, ok := pragmaBool(v); ok && x.session != nil {
+				x.session.recursive.Store(on)
+			}
+			return Result{}, nil
+		}
+		return one("recursive_triggers", boolInt(x.recursiveTriggers()))
 	case "journal_mode":
 		return one("journal_mode", "wal") // the only mode; setting another is ignored, as SQLite reports
 	case "encoding":
@@ -213,7 +226,7 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 			origin := "c"
 			if ix.Auto {
 				origin = "u"
-				if strings.HasSuffix(ix.Name, "_pk") {
+				if sameNames(ix.Columns, t.primaryKey()) {
 					origin = "pk"
 				}
 			}
@@ -310,7 +323,7 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 		for name := range pragmaColumns {
 			names = append(names, name)
 		}
-		names = append(names, "defer_foreign_keys", "encoding", "foreign_keys", "journal_mode", "quick_check")
+		names = append(names, "defer_foreign_keys", "encoding", "foreign_keys", "journal_mode", "quick_check", "recursive_triggers")
 		sort.Strings(names)
 		for _, name := range names {
 			res.Rows = append(res.Rows, []any{name})

@@ -40,9 +40,8 @@ func runSQLDiff(t *testing.T, file string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db := open(t)
-	c := db.Engine().Conn()
-	defer c.Close()
+	c := open(t).Engine().Conn()
+	defer func() { c.Close() }()
 
 	var stmt []string
 	var want []string
@@ -59,6 +58,12 @@ func runSQLDiff(t *testing.T, file string) {
 		}
 		stmt, want = nil, nil
 	}
+	integrity := func() {
+		r, err := c.Exec("PRAGMA integrity_check")
+		if err != nil || len(r.Rows) != 1 || r.Rows[0][0] != "ok" {
+			t.Errorf("%s: integrity_check before line %d: %v %v", file, line, r.Rows, err)
+		}
+	}
 	for i, l := range strings.Split(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n") {
 		switch {
 		case strings.HasPrefix(l, ">"):
@@ -71,15 +76,17 @@ func runSQLDiff(t *testing.T, file string) {
 		case l == "" || l[0] == '#':
 			check()
 			fmt.Sscanf(l, "# max-rows %d", &maxRows)
+			if l == "# new database" {
+				integrity()
+				c.Close()
+				c = open(t).Engine().Conn()
+			}
 		default:
 			want = append(want, l)
 		}
 	}
 	check()
-	r, err := c.Exec("PRAGMA integrity_check")
-	if err != nil || len(r.Rows) != 1 || r.Rows[0][0] != "ok" {
-		t.Errorf("%s: integrity_check: %v %v", file, r.Rows, err)
-	}
+	integrity()
 }
 
 func sqlDiffRows(c *engine.Conn, q string, unordered bool, maxRows int) ([]string, error) {

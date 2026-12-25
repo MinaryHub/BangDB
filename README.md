@@ -25,7 +25,7 @@ Go로 작성된 **경량 임베디드 관계형 데이터베이스**입니다. �
   - 파라미터: `?`, `?N`, `:name`, `@name`, `$name`
   - 집계의 `FILTER (WHERE …)`·`ORDER BY`, 윈도우 함수(`ROWS`/`RANGE`/`GROUPS` 프레임, `EXCLUDE`, 이름 있는 윈도 `WINDOW w AS (…)`), JSON 함수와 `->`/`->>` 연산자
   - Go로 만든 함수·집계 등록: `db.CreateFunction`, `db.CreateAggregate`
-  - 트리거: `CREATE TRIGGER … BEFORE|AFTER|INSTEAD OF INSERT|UPDATE [OF cols]|DELETE ON t [WHEN cond] BEGIN … END`, `NEW`/`OLD`, `RAISE(ABORT, '메시지')`·`RAISE(IGNORE)`. `INSTEAD OF`로 뷰에 쓰기 가능
+  - 트리거: `CREATE TRIGGER … BEFORE|AFTER|INSTEAD OF INSERT|UPDATE [OF cols]|DELETE ON t [WHEN cond] BEGIN … END`, `NEW`/`OLD`, `RAISE(ABORT, '메시지')`·`RAISE(IGNORE)`. `INSTEAD OF`로 뷰에 쓰기 가능. 트리거가 자기 자신을 다시 부르게 하려면 `PRAGMA recursive_triggers = on`(연결마다)
 - B+트리 기반 테이블/인덱스(삭제 시 병합, 긴 키 지원), 비용 기반 접근 경로 선택: rowid·인덱스 동등/범위/IN, OR → 인덱스 합집합, 인덱스 순서로 ORDER BY 생략, 해시 조인, covering index, `ANALYZE` 통계 기반 조인 순서
 - 디코드된 노드 캐시·플랜 캐시, 메모리 한도를 넘는 정렬·그룹핑은 임시 파일로 처리
 - 교체 가능한 저장 방식 인터페이스(`internal/store`, `CREATE TABLE … USING <kind>`) — 기본은 B+트리, **`USING memory`** 인메모리 테이블, **`USING timeseries`** 시계열 테이블
@@ -122,7 +122,7 @@ applied, err := db.Migrate(ctx, []bangdb.Migration{
 })
 ```
 
-`PRAGMA user_version`에 마지막으로 적용한 버전이 기록되고, 각 단계는 자기 트랜잭션에서 실행되어 실패하면 그 단계만 취소됩니다. 그 밖의 `PRAGMA`: `table_info(t)`, `table_xinfo(t)`, `index_list(t)`, `index_info(i)`, `foreign_key_list(t)`, `foreign_key_check`, `defer_foreign_keys`, `table_list`, `schema`, `integrity_check`, `foreign_keys`, `journal_mode`, `page_count`, `page_size`, `function_list` 등(`PRAGMA pragma_list`가 전부 보여 줌). SQLite 전용 설정(`synchronous`, `cache_size` 등)은 받아들이고 무시합니다.
+`PRAGMA user_version`에 마지막으로 적용한 버전이 기록되고, 각 단계는 자기 트랜잭션에서 실행되어 실패하면 그 단계만 취소됩니다. 그 밖의 `PRAGMA`: `table_info(t)`, `table_xinfo(t)`, `index_list(t)`, `index_info(i)`, `foreign_key_list(t)`, `foreign_key_check`, `defer_foreign_keys`, `recursive_triggers`, `table_list`, `schema`, `integrity_check`, `foreign_keys`, `journal_mode`, `page_count`, `page_size`, `function_list` 등(`PRAGMA pragma_list`가 전부 보여 줌). SQLite 전용 설정(`synchronous`, `cache_size` 등)은 받아들이고 무시합니다.
 
 질의로도 읽을 수 있습니다: `SELECT name, sql FROM sqlite_schema WHERE type = 'table'`(`sqlite_master`도 같음), `SELECT name FROM pragma_table_info('users')`.
 
@@ -260,7 +260,7 @@ n, err := db.ImportCSV(ctx, "people", csvFile, &bangdb.CSVOptions{Create: true})
 n, err = db.ExportCSV(ctx, w, nil, "SELECT * FROM people WHERE age > ?", 30)
 ```
 
-- `ImportSQL`은 SQLite 덤프를 그대로 받습니다: `PRAGMA`/`BEGIN`/`COMMIT` 무시, `sqlite_sequence`로 AUTOINCREMENT 값 복원, 부모보다 먼저 만든 자식 테이블은 부모가 생길 때까지 대기, `WITHOUT ROWID`/`STRICT` 제거. 트리거는 데이터를 넣은 뒤 만들고, BangDB에 없는 기능을 쓰는 트리거는 건너뛰어 결과(`Skipped`)에 표시. 외래 키는 마지막에 한 번 검사하며, 실패하면 아무것도 반영하지 않습니다.
+- `ImportSQL`은 SQLite 덤프를 그대로 받습니다: `PRAGMA`/`BEGIN`/`COMMIT` 무시, `sqlite_sequence`로 AUTOINCREMENT 값 복원, 부모보다 먼저 만든 자식 테이블은 부모가 생길 때까지 대기, `WITHOUT ROWID`/`STRICT` 제거. 트리거는 데이터를 넣은 뒤 만들고, BangDB에 없는 기능이나 없는 테이블을 쓰는 뷰·트리거는 건너뛰어 결과(`Skipped`)에 표시. 외래 키는 마지막에 한 번 검사하며, 실패하면 아무것도 반영하지 않습니다.
 - CLI: `.dump [FILE]`, `.read FILE`, `.import FILE TABLE`, `.export FILE QUERY`.
 
 ### 설정 파일·환경 변수 (CLI·서버 운영)
@@ -538,7 +538,9 @@ INSERT INTO emp (dept_id, email, salary) VALUES (1, 'kim@example.com', 100)
 **SQLite와 다른 점**
 
 - 컬럼 타입을 지킴(SQLite의 `STRICT`에 가까움): 손실 없이 바꿀 수 없는 값은 저장이 거부됨. 숫자가 아닌 문자열의 산술(`'a' + 1`)도 0으로 보지 않고 오류
-- 외래 키는 항상 적용되고 끌 수 없음. 부모 테이블이 먼저 있어야 하며, 참조되는 부모 테이블은 `DROP`할 수 없음. 즉시 검사는 문장이 끝날 때, 지연 제약은 `COMMIT` 때
+- 외래 키는 항상 적용되고 끌 수 없음. 부모 테이블이 먼저 있어야 하며, 참조되는 부모 테이블은 `DROP`할 수 없음. 즉시 검사는 문장이 끝날 때, 지연 제약은 `COMMIT` 때. 지연 검사에 실패한 SQL의 `COMMIT`은 SQLite처럼 트랜잭션을 열어 두지만, Go API의 `Tx.Commit()`은 롤백함
+- 기본 키 컬럼은 복합 키라도 항상 `NOT NULL`(SQLite는 `INTEGER PRIMARY KEY`가 아니면 NULL을 허용)
+- `UPDATE`·`DELETE`는 행 번호 순서로 바꿈(SQLite는 고른 인덱스의 순서). 고유 키를 옮기는 `UPDATE`(`SET n = n + 1`)의 성공 여부가 인덱스 선택에 따라 달라지지 않음
 - `RAISE(FAIL)`·`RAISE(ROLLBACK)`은 `RAISE(ABORT)`와 같이 그 문장만 취소함
 - `%`는 실수도 나머지를 계산(`7.9 % 3`은 1.9, SQLite는 1.0). `strftime`의 모르는 형식은 `NULL`이 아니라 오류
 - 바깥 질의의 컬럼만 쓰는 집계(`(SELECT max(o.x) FROM t)`)는 서브쿼리에서 계산함(SQLite는 바깥 질의에서)

@@ -13,11 +13,10 @@ import (
 // savepoint is the state of a transaction to which ROLLBACK TO returns (the
 // pages are in the view's mark with the same position).
 type savepoint struct {
-	name        string
-	cat         *Catalog
-	rowids      map[string]int64
-	fkLater     []fkCheck
-	deferAllFKs bool
+	name    string
+	cat     *Catalog
+	rowids  map[string]int64
+	fkLater []fkCheck
 }
 
 func copyRowids(m map[string]int64) map[string]int64 {
@@ -30,7 +29,7 @@ func copyRowids(m map[string]int64) map[string]int64 {
 
 func (tx *Tx) savepoint(name string) {
 	tx.v.Mark()
-	tx.saves = append(tx.saves, savepoint{name, tx.cat, copyRowids(tx.rowids), slices.Clip(tx.fkLater), tx.deferAllFKs})
+	tx.saves = append(tx.saves, savepoint{name, tx.cat, copyRowids(tx.rowids), slices.Clip(tx.fkLater)})
 }
 
 func (tx *Tx) findSavepoint(name string) (int, error) {
@@ -49,7 +48,7 @@ func (tx *Tx) rollbackTo(name string) error {
 	}
 	tx.v.RestoreMark(i)
 	s := tx.saves[i]
-	tx.cat, tx.rowids, tx.fkLater, tx.deferAllFKs = s.cat, copyRowids(s.rowids), s.fkLater, s.deferAllFKs
+	tx.cat, tx.rowids, tx.fkLater = s.cat, copyRowids(s.rowids), s.fkLater
 	tx.saves = tx.saves[:i+1]
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -136,4 +137,31 @@ func TestIndexesWithOlderRules(t *testing.T) {
 	exec(t, db, `UPDATE t SET s = 'q' WHERE id = 2; UPDATE t SET i = 101 WHERE id = 4`)
 	expect(t, db, `SELECT * FROM lg`, "4>101")
 	expect(t, db, `SELECT id, g FROM t WHERE id IN (2, 4)`, "2|2.5!;4|40.0!")
+}
+
+// lost-unique.db was written by 0.7, which left out the index of UNIQUE on a
+// column that is also the first one of a composite primary key: the table
+// has duplicates. integrity_check finds that, and REINDEX adds the index.
+func TestUniqueLostByOlderVersion(t *testing.T) {
+	durableOnly(t)
+	db, err := Open(copyFixture(t, filepath.Join("testdata", "compat", "lost-unique.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	expect(t, db, "SELECT * FROM t ORDER BY a, b", "1|1;1|2;2|1")
+	expect(t, db, "SELECT count(*), min(integrity_check LIKE '%UNIQUE%(a)%REINDEX t%') FROM pragma_integrity_check", "1|1")
+	exec(t, db, "INSERT INTO t VALUES (2, 2)") // as before
+	if _, err := db.Exec("REINDEX t"); err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed: t.a") {
+		t.Fatalf("REINDEX with duplicates: %v", err)
+	}
+	exec(t, db, "DELETE FROM t WHERE b = 2; REINDEX t")
+	checkIntegrity(t, db)
+	if _, err := db.Exec("INSERT INTO t VALUES (2, 2)"); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+		t.Fatalf("duplicate after REINDEX: %v", err)
+	}
+	expect(t, db, "SELECT name FROM pragma_index_list('t') ORDER BY 1", "bangdb_autoindex_t_a;bangdb_autoindex_t_pk")
+	if _, err := db.Exec("INSERT INTO ok VALUES (1, 2, 2)"); err == nil {
+		t.Fatal("UNIQUE (pk) is not enforced")
+	}
 }

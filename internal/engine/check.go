@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/knoxxr/bangdb/internal/btree"
+	"github.com/knoxxr/bangdb/internal/sql"
 	"github.com/knoxxr/bangdb/internal/store"
 	"github.com/knoxxr/bangdb/internal/value"
 )
@@ -91,6 +92,9 @@ func (x *execCtx) integrityCheck() []string {
 		}
 		if !structure("table "+t.Name, t.Root) {
 			continue // row and index checks would only repeat the damage
+		}
+		for _, k := range t.lostKeys() {
+			add("table %s: the UNIQUE or PRIMARY KEY constraint on (%s) is not enforced, because an older version made the table without its index (REINDEX %s adds it)", t.Name, strings.Join(k, ", "), sql.QuoteIdent(t.Name))
 		}
 		rows := x.checkRows(t, add)
 		for _, ix := range t.indexes {

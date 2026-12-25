@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -395,6 +396,17 @@ func (c *Catalog) link() {
 		ix.resolve(t)
 		t.indexes = append(t.indexes, ix)
 	}
+	for _, t := range c.tables { // not in the random order of the maps
+		slices.SortFunc(t.indexes, func(a, b *Index) int { return strings.Compare(a.Name, b.Name) })
+		// The actions of a table's foreign keys run from the last to the
+		// first, as in SQLite.
+		slices.SortFunc(t.referencedBy, func(a, b fkRef) int {
+			if n := strings.Compare(a.child.Name, b.child.Name); n != 0 {
+				return n
+			}
+			return b.child.fkIndex(b.fk) - a.child.fkIndex(a.fk)
+		})
+	}
 }
 
 func (ix *Index) resolve(t *Table) {
@@ -646,7 +658,7 @@ func (t *Table) createSQL() string {
 		constraints = append(constraints, "PRIMARY KEY ("+quoteIdents(t.PrimaryKey)+")")
 	}
 	for _, ix := range t.indexes {
-		if ix.Auto && len(ix.Columns) > 1 && !strings.HasSuffix(ix.Name, "_pk") {
+		if ix.Auto && !slices.ContainsFunc(t.keys(), func(k []string) bool { return sameNames(k, ix.Columns) }) {
 			constraints = append(constraints, "UNIQUE ("+ix.columnList()+")")
 		}
 	}

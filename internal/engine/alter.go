@@ -149,7 +149,7 @@ func (x *execCtx) addColumn(st *sql.AlterTableAddColumn) error {
 		}
 	}
 	if def.Unique {
-		if err := x.addAutoIndex(t, []string{col.Name}, false); err != nil {
+		if err := x.addAutoIndex(t, []string{col.Name}); err != nil {
 			return err
 		}
 	}
@@ -276,17 +276,16 @@ func (x *execCtx) renameTable(st *sql.AlterTableRename) error {
 	delete(x.cat.tables, strings.ToLower(old))
 	t.Name = st.NewName
 	x.cat.tables[strings.ToLower(t.Name)] = t
-	oldPrefix := strings.ToLower("bangdb_autoindex_" + old + "_")
 	for _, ix := range t.indexes {
 		ix.Table = t.Name
-		if ix.Auto && strings.HasPrefix(strings.ToLower(ix.Name), oldPrefix) {
+		if ix.Auto {
 			// Keep automatic index names tied to the table name, so that a
 			// new table with the old name can create its own.
 			if err := deleteEntry(x.v, indexKey(ix.Name)); err != nil {
 				return err
 			}
 			delete(x.cat.indexes, strings.ToLower(ix.Name))
-			ix.Name = "bangdb_autoindex_" + t.Name + "_" + ix.Name[len(oldPrefix):]
+			ix.Name = x.cat.autoIndexName(t, ix.Columns)
 			x.cat.indexes[strings.ToLower(ix.Name)] = ix
 		}
 	}
@@ -394,6 +393,22 @@ func (x *execCtx) renameColumn(st *sql.AlterTableRenameColumn) error {
 	return x.renameInSchema(rename{table: t.Name, column: true, old: old, new: st.New}, views)
 }
 
+// namesColumn reports whether tr lists a column of its table in UPDATE OF or
+// uses it with NEW or OLD.
+func (tr *Trigger) namesColumn(name string) bool {
+	if tr.def != nil && slices.ContainsFunc(tr.def.Columns, func(c string) bool { return strings.EqualFold(c, name) }) {
+		return true
+	}
+	ids, _ := sql.Idents(tr.SQL)
+	for i := 1; i < len(ids); i++ {
+		if row := ids[i-1]; strings.EqualFold(ids[i].Name, name) && (strings.EqualFold(row.Name, "NEW") || strings.EqualFold(row.Name, "OLD")) &&
+			strings.TrimSpace(tr.SQL[row.End:ids[i].Start]) == "." {
+			return true
+		}
+	}
+	return false
+}
+
 func (x *execCtx) dropColumn(st *sql.AlterTableDropColumn) error {
 	t, err := x.table(st.Table)
 	if err != nil {
@@ -432,7 +447,7 @@ func (x *execCtx) dropColumn(st *sql.AlterTableDropColumn) error {
 	name := t.Columns[i].Name
 	for _, tr := range x.cat.triggers {
 		text, err := x.renameInText(rename{table: t.Name, column: true, old: name, new: "\x00"}, tr.SQL, tr.Table)
-		if err == nil && text != tr.SQL {
+		if err == nil && text != tr.SQL || strings.EqualFold(tr.Table, t.Name) && tr.namesColumn(name) {
 			return fmt.Errorf("bangdb: cannot drop column %s: trigger %s uses it (drop the trigger first)", name, tr.Name)
 		}
 	}

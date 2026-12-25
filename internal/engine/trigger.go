@@ -154,11 +154,31 @@ func (e *raiseError) Error() string { return "bangdb: " + e.msg }
 
 const maxTriggerDepth = 32
 
+// firing is the list of triggers whose bodies are running, from the inside
+// out. A trigger is not fired by its own body, directly or through other
+// triggers, unless PRAGMA recursive_triggers is on.
+type firing struct {
+	name  string
+	outer *firing
+}
+
+func (f *firing) has(name string) bool {
+	for ; f != nil; f = f.outer {
+		if f.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (x *execCtx) recursiveTriggers() bool { return x.session != nil && x.session.recursive.Load() }
+
 // fireTriggers runs t's triggers for an event on one row. old and new are
 // the row before and after the change (nil when there is none); set lists
 // the columns an UPDATE assigns (for UPDATE OF). It returns errIgnoreRow
-// when a BEFORE trigger raised IGNORE.
-func (x *execCtx) fireTriggers(t *Table, timing, event string, oldID int64, old []any, newID int64, newRow []any, set []int) error {
+// when a BEFORE trigger raised IGNORE. or is the conflict handling of the
+// statement (OR IGNORE, ...), which also applies to those in the trigger.
+func (x *execCtx) fireTriggers(t *Table, timing, event, or string, oldID int64, old []any, newID int64, newRow []any, set []int) error {
 	if len(x.cat.triggers) == 0 {
 		return nil
 	}
@@ -201,8 +221,12 @@ func (x *execCtx) fireTriggers(t *Table, timing, event string, oldID int64, old 
 				continue
 			}
 		}
+		if !x.recursiveTriggers() && x.firing.has(tr.Name) {
+			continue
+		}
 		y := *x // the trigger's statements run in this statement's transaction
-		y.outer, y.triggerDepth, y.args = outer, x.triggerDepth+1, nil
+		y.outer, y.triggerDepth, y.args, y.or = outer, x.triggerDepth+1, nil, or
+		y.firing = &firing{tr.Name, x.firing}
 		y.lastTable, y.plans, y.ctes, y.shared = nil, nil, nil, nil
 		if def.When != nil {
 			c := &compiler{x: &y, sc: &scope{outer: outer}}
@@ -229,8 +253,8 @@ func (x *execCtx) fireTriggers(t *Table, timing, event string, oldID int64, old 
 
 // afterTriggers fires AFTER triggers; RAISE(IGNORE) there ends the
 // trigger without effect on the row, which is already written.
-func (x *execCtx) afterTriggers(t *Table, event string, oldID int64, old []any, newID int64, newRow []any, set []int) error {
-	err := x.fireTriggers(t, "AFTER", event, oldID, old, newID, newRow, set)
+func (x *execCtx) afterTriggers(t *Table, event, or string, oldID int64, old []any, newID int64, newRow []any, set []int) error {
+	err := x.fireTriggers(t, "AFTER", event, or, oldID, old, newID, newRow, set)
 	if errors.Is(err, errIgnoreRow) {
 		return nil
 	}

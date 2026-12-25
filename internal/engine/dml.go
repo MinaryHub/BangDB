@@ -2,9 +2,11 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -196,10 +198,16 @@ func (x *execCtx) removeConflicts(t *Table, row []any, self int64) error {
 		if err != nil {
 			return err
 		}
-		if ok {
-			if err := x.removeRow(t, cf.rowid, old); err != nil {
-				return err
-			}
+		if !ok {
+			continue
+		}
+		if x.recursiveTriggers() { // as in SQLite, only then with DELETE triggers
+			err = x.eraseRow(t, cf.rowid, old, nil)
+		} else {
+			err = x.removeRow(t, cf.rowid, old)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -381,6 +389,10 @@ func (t *Table) conflictTarget(u *upsert, oc *sql.OnConflict) error {
 
 func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 	fail := func(err error) (Result, error) { return Result{}, err }
+	or := st.Or
+	if x.or != "" && st.OnConflict == nil {
+		or = x.or
+	}
 	t, view, err := x.dmlTable(st.Table, "INSERT")
 	if err != nil {
 		return fail(err)
@@ -440,8 +452,8 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 		return fail(err)
 	}
 
+	before := !view && len(x.cat.tableTriggers(t, "BEFORE", "INSERT")) > 0
 	res := ret.result()
-	maxID := int64(math.MinInt64)
 	for _, vals := range src {
 		if err := x.tick(); err != nil {
 			return fail(err)
@@ -458,7 +470,7 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 			}
 		}
 		if view {
-			if err := x.fireTriggers(t, "INSTEAD OF", "INSERT", 0, nil, -1, row, nil); err != nil {
+			if err := x.fireTriggers(t, "INSTEAD OF", "INSERT", or, 0, nil, -1, row, nil); err != nil {
 				if errors.Is(err, errIgnoreRow) {
 					continue
 				}
@@ -469,38 +481,60 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 			}
 			continue
 		}
-		if st.Or == "REPLACE" {
+		// BEFORE triggers run before the constraints are checked.
+		newID := int64(-1) // as in SQLite: unknown before the insert
+		if before {
+			if err := coerceRow(t, row); err != nil {
+				return fail(err)
+			}
+			if t.RowidCol >= 0 && row[t.RowidCol] != nil {
+				newID = row[t.RowidCol].(int64)
+			}
+			if err := x.fireTriggers(t, "BEFORE", "INSERT", or, 0, nil, newID, row, nil); err != nil {
+				if errors.Is(err, errIgnoreRow) {
+					continue
+				}
+				return fail(err)
+			}
+		}
+		if or == "REPLACE" {
 			if err := x.replaceNulls(t, row); err != nil {
 				return fail(err)
 			}
 		}
 		if err := prepareRow(t, row); err != nil {
-			if st.Or == "IGNORE" && ignorable(err) {
+			if or == "IGNORE" && ignorable(err) {
+				if t.autoIncrement() { // the row uses up its id
+					_, _, err = x.newRowid(t, row)
+				}
+				if err == nil || ignorable(err) {
+					continue
+				}
+			}
+			return fail(err)
+		}
+		id, free, err := x.newRowid(t, row)
+		if err != nil {
+			if or == "IGNORE" && ignorable(err) {
 				continue
 			}
 			return fail(err)
 		}
-		newID := int64(-1) // as in SQLite: unknown before the insert
-		if t.RowidCol >= 0 && row[t.RowidCol] != nil {
-			newID = row[t.RowidCol].(int64)
-		}
-		if err := x.fireTriggers(t, "BEFORE", "INSERT", 0, nil, newID, row, nil); err != nil {
-			if errors.Is(err, errIgnoreRow) {
-				continue
-			}
-			return fail(err)
+		self := int64(noRow)
+		if free {
+			self = id
 		}
 		switch {
-		case st.Or == "REPLACE":
-			if err := x.removeConflicts(t, row, noRow); err != nil {
+		case or == "REPLACE":
+			if err := x.removeConflicts(t, row, self); err != nil {
 				return fail(err)
 			}
-		case ups != nil || st.Or != "":
-			clashes, err := x.conflicts(t, row, noRow)
+		case ups != nil || or != "":
+			clashes, err := x.conflicts(t, row, self)
 			if err != nil {
 				return fail(err)
 			}
-			if len(clashes) > 0 && st.Or == "IGNORE" {
+			if len(clashes) > 0 && or == "IGNORE" {
 				continue
 			}
 			// The first clause that names a conflicting key handles the
@@ -523,25 +557,23 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 				continue
 			}
 		}
-		id, err := x.insertRow(t, row)
-		if err != nil {
+		if id, err = x.insertRow(t, row, id, free); err != nil {
 			return fail(err)
 		}
 		res.RowsAffected++
 		res.LastInsertID = id
-		maxID = max(maxID, id)
 		x.countRow(id)
 		if err := ret.add(&res, id, row); err != nil {
 			return fail(err)
 		}
-		if err := x.afterTriggers(t, "INSERT", 0, nil, id, row, nil); err != nil {
+		if err := x.afterTriggers(t, "INSERT", or, 0, nil, id, row, nil); err != nil {
 			return fail(err)
 		}
 	}
-	if maxID == math.MinInt64 {
+	if view {
 		return res, nil
 	}
-	return res, x.recordSequence(t, maxID)
+	return res, x.recordRowids(t)
 }
 
 // insertSource computes the rows to insert, of n values each.
@@ -740,6 +772,14 @@ func (x *execCtx) collect(q changeQuery) ([]target, error) {
 	if limit >= 0 {
 		out = out[:min(limit, int64(len(out)))]
 	}
+	if len(order) == 0 {
+		// The order of the changes matters for keys (SET id = id - 1), OR
+		// REPLACE and triggers: it must not depend on the index used.
+		byID := func(a, b target) int { return cmp.Compare(a.rowid, b.rowid) }
+		if !slices.IsSortedFunc(out, byID) {
+			slices.SortFunc(out, byID)
+		}
+	}
 	return out, nil
 }
 
@@ -774,7 +814,7 @@ func (x *execCtx) execDelete(st *sql.Delete) (Result, error) {
 	reread := len(t.referencedBy) > 0 || x.hasTriggers(t)
 	for _, tg := range targets {
 		if view {
-			if err := x.fireTriggers(t, "INSTEAD OF", "DELETE", tg.rowid, tg.row, 0, nil, nil); err != nil {
+			if err := x.fireTriggers(t, "INSTEAD OF", "DELETE", "", tg.rowid, tg.row, 0, nil, nil); err != nil {
 				if errors.Is(err, errIgnoreRow) {
 					continue
 				}
@@ -811,20 +851,23 @@ func (x *execCtx) execDelete(st *sql.Delete) (Result, error) {
 // table's triggers. deleted, if not nil, is called once the row is gone,
 // before the AFTER triggers; it is not called if a trigger skips the row.
 func (x *execCtx) eraseRow(t *Table, rowid int64, row []any, deleted func(row []any) error) error {
+	cur := row
 	if x.hasTriggers(t) {
-		if err := x.fireTriggers(t, "BEFORE", "DELETE", rowid, row, 0, nil, nil); err != nil {
+		if err := x.fireTriggers(t, "BEFORE", "DELETE", "", rowid, row, 0, nil, nil); err != nil {
 			if errors.Is(err, errIgnoreRow) {
 				return nil
 			}
 			return err
 		}
+		// The trigger may have deleted the row, or changed it: OLD and
+		// RETURNING still give the values before.
 		var ok bool
 		var err error
-		if row, ok, err = x.getRow(t, rowid); err != nil || !ok {
-			return err // the trigger deleted it
+		if cur, ok, err = x.getRow(t, rowid); err != nil || !ok {
+			return err
 		}
 	}
-	if err := x.removeRow(t, rowid, row); err != nil {
+	if err := x.removeRow(t, rowid, cur); err != nil {
 		return err
 	}
 	x.countRow(noRow)
@@ -833,12 +876,16 @@ func (x *execCtx) eraseRow(t *Table, rowid int64, row []any, deleted func(row []
 			return err
 		}
 	}
-	return x.afterTriggers(t, "DELETE", rowid, row, 0, nil, nil)
+	return x.afterTriggers(t, "DELETE", "", rowid, row, 0, nil, nil)
 }
 
 // ---- UPDATE ----
 
 func (x *execCtx) execUpdate(st *sql.Update) (Result, error) {
+	or := st.Or
+	if x.or != "" {
+		or = x.or
+	}
 	t, view, err := x.dmlTable(st.Table, "UPDATE")
 	if err != nil {
 		return Result{}, err
@@ -885,7 +932,7 @@ func (x *execCtx) execUpdate(st *sql.Update) (Result, error) {
 		return Result{}, err
 	}
 	res := ret.result()
-	reread := len(t.referencedBy) > 0 || x.hasTriggers(t) || st.Or == "REPLACE"
+	reread := len(t.referencedBy) > 0 || x.hasTriggers(t) || or == "REPLACE"
 	for _, tg := range targets {
 		if tg.row == nil || reread && !view {
 			row, ok, err := x.getRow(t, tg.rowid)
@@ -910,7 +957,7 @@ func (x *execCtx) execUpdate(st *sql.Update) (Result, error) {
 			return Result{}, err
 		}
 		if view {
-			if err := x.fireTriggers(t, "INSTEAD OF", "UPDATE", tg.rowid, tg.row, tg.rowid, newRow, set); err != nil {
+			if err := x.fireTriggers(t, "INSTEAD OF", "UPDATE", or, tg.rowid, tg.row, tg.rowid, newRow, set); err != nil {
 				if errors.Is(err, errIgnoreRow) {
 					continue
 				}
@@ -921,7 +968,7 @@ func (x *execCtx) execUpdate(st *sql.Update) (Result, error) {
 			}
 			continue
 		}
-		_, err = x.changeRow(t, st.Or, tg.rowid, tg.row, newRow, set, func(id int64, row []any) error {
+		_, err = x.changeRow(t, or, tg.rowid, tg.row, newRow, set, func(id int64, row []any) error {
 			res.RowsAffected++
 			return ret.add(&res, id, row)
 		})
@@ -937,13 +984,17 @@ func (x *execCtx) execUpdate(st *sql.Update) (Result, error) {
 // the columns assigned. changed, if not nil, is called with the row's new id
 // before the AFTER triggers. The result is false if the row was skipped.
 func (x *execCtx) changeRow(t *Table, or string, rowid int64, old, newRow []any, set []int, changed func(id int64, row []any) error) (bool, error) {
+	before := old // for the triggers, even if they change the row themselves
 	if x.hasTriggers(t) {
-		if t.hasGen { // for the triggers; computed again when stored
-			if err := t.generate(newRow); err != nil {
-				return false, err
-			}
+		// The triggers see the values as they will be stored.
+		if err := coerceRow(t, newRow); err != nil {
+			return false, err
 		}
-		if err := x.fireTriggers(t, "BEFORE", "UPDATE", rowid, old, rowid, newRow, set); err != nil {
+		newID := rowid
+		if t.RowidCol >= 0 && newRow[t.RowidCol] != nil {
+			newID = newRow[t.RowidCol].(int64)
+		}
+		if err := x.fireTriggers(t, "BEFORE", "UPDATE", or, rowid, old, newID, newRow, set); err != nil {
 			if errors.Is(err, errIgnoreRow) {
 				err = nil
 			}
@@ -997,7 +1048,7 @@ func (x *execCtx) changeRow(t *Table, or string, rowid int64, old, newRow []any,
 			return false, err
 		}
 	}
-	return true, x.afterTriggers(t, "UPDATE", rowid, old, id, newRow, set)
+	return true, x.afterTriggers(t, "UPDATE", or, rowid, before, id, newRow, set)
 }
 
 // checkUpdate checks the keys of newRow (already prepared), which is to
@@ -1006,7 +1057,8 @@ func (x *execCtx) checkUpdate(t *Table, oldID int64, old, newRow []any) (int64, 
 	newID := oldID
 	if t.RowidCol >= 0 {
 		if newRow[t.RowidCol] == nil {
-			return 0, constraintErr("NOT NULL constraint failed: %s.%s", t.Name, t.Columns[t.RowidCol].Name)
+			// not a constraint that OR IGNORE skips, as in SQLite
+			return 0, fmt.Errorf("bangdb: column %s.%s: type mismatch: a row id cannot be NULL", t.Name, t.Columns[t.RowidCol].Name)
 		}
 		newID = newRow[t.RowidCol].(int64)
 	}
@@ -1073,6 +1125,7 @@ func (x *execCtx) applyUpdate(t *Table, oldID int64, old []any, newID int64, new
 		if _, err := rows.Delete(oldID); err != nil {
 			return err
 		}
+		x.freeRowid(t, oldID)
 	}
 	if err := rows.Put(newID, newRow); err != nil {
 		return err

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,8 +41,10 @@ type execCtx struct {
 
 	keyPart []byte // key part of the index entry being visited (covering scans)
 
-	triggerDepth int // nesting of trigger bodies
-	actionDepth  int // nesting of foreign key actions
+	triggerDepth int     // nesting of trigger bodies
+	firing       *firing // the triggers whose bodies are running
+	or           string  // conflict handling of the statement that fired the trigger
+	actionDepth  int     // nesting of foreign key actions
 
 	closureWrite bool                   // closure maintenance: may write closure tables
 	graphs       map[string]*graphEdges // edge sets read by graph_walk/graph_path in this statement
@@ -348,6 +351,9 @@ func (x *execCtx) checkUnique(t *Table, ix *Index, row []any, self int64) error 
 	return constraintErr("UNIQUE constraint failed: %s.%s", t.Name, strings.Join(ix.Columns, ", "+t.Name+"."))
 }
 
+// nextRowid returns the id for the next row of t, as SQLite chooses it: one
+// more than the largest id in the table, or with AUTOINCREMENT than any id
+// the table ever gave.
 func (x *execCtx) nextRowid(t *Table) (int64, error) {
 	key := strings.ToLower(t.Name)
 	if id, ok := x.tx.rowids[key]; ok {
@@ -362,6 +368,7 @@ func (x *execCtx) nextRowid(t *Table) (int64, error) {
 		high = last
 	}
 	if t.autoIncrement() {
+		high = max(high, 0)
 		// AUTOINCREMENT never reuses ids, even after the largest row was
 		// deleted: honour the recorded high-water mark.
 		if hw, err := x.sequence(t); err != nil {
@@ -373,9 +380,52 @@ func (x *execCtx) nextRowid(t *Table) (int64, error) {
 	if high == math.MaxInt64 {
 		return 0, errors.New("bangdb: rowid space exhausted")
 	}
-	next := max(high+1, 1)
+	next := high + 1
 	x.tx.rowids[key] = next
 	return next, nil
+}
+
+// newRowid chooses the id of a row to insert, puts it into row and reports
+// whether it is a free one. The table store may choose it later instead
+// (store.RowidAssigner). A row that is not inserted after all uses up its id
+// only with AUTOINCREMENT.
+func (x *execCtx) newRowid(t *Table, row []any) (id int64, free bool, err error) {
+	if _, ok := x.rows(t).(store.RowidAssigner); ok {
+		return noRow, true, nil
+	}
+	if t.RowidCol >= 0 && row[t.RowidCol] != nil {
+		id = row[t.RowidCol].(int64)
+		if t.autoIncrement() {
+			if _, err := x.nextRowid(t); err != nil && id != math.MaxInt64 {
+				return 0, false, err
+			}
+			x.noteRowid(t, id)
+		}
+		return id, false, nil
+	}
+	if id, err = x.nextRowid(t); err != nil {
+		return 0, false, err
+	}
+	if t.RowidCol >= 0 {
+		row[t.RowidCol] = id
+		if t.autoIncrement() {
+			x.noteRowid(t, id)
+		}
+		if t.hasGen { // generated columns may use the new id
+			if err := prepareRow(t, row); err != nil {
+				return 0, false, err
+			}
+		}
+	}
+	return id, true, nil
+}
+
+// recordRowids stores the ids that rows of an AUTOINCREMENT table used up.
+func (x *execCtx) recordRowids(t *Table) error {
+	if next, ok := x.tx.rowids[strings.ToLower(t.Name)]; ok && t.autoIncrement() {
+		return x.recordSequence(t, next-1)
+	}
+	return nil
 }
 
 // metaSequenceRoot is the header meta slot of the AUTOINCREMENT high-water
@@ -426,6 +476,7 @@ func (x *execCtx) dropSequence(t *Table) error {
 	return err
 }
 
+// noteRowid is called for a row that now has this id.
 func (x *execCtx) noteRowid(t *Table, id int64) {
 	key := strings.ToLower(t.Name)
 	if next, ok := x.tx.rowids[key]; ok && id >= next && id < math.MaxInt64 {
@@ -433,9 +484,31 @@ func (x *execCtx) noteRowid(t *Table, id int64) {
 	}
 }
 
+// freeRowid is called when no row has this id any more.
+func (x *execCtx) freeRowid(t *Table, id int64) {
+	key := strings.ToLower(t.Name)
+	if next, ok := x.tx.rowids[key]; ok && id == next-1 && !t.autoIncrement() {
+		delete(x.tx.rowids, key)
+	}
+}
+
 // prepareRow coerces values to column types and checks NOT NULL and CHECK
 // constraints.
 func prepareRow(t *Table, row []any) error {
+	if err := coerceRow(t, row); err != nil {
+		return err
+	}
+	for i, c := range t.Columns {
+		if row[i] == nil && (c.NotNull || (c.PrimaryKey && i != t.RowidCol)) {
+			return constraintErr("NOT NULL constraint failed: %s.%s", t.Name, c.Name)
+		}
+	}
+	return checkRow(t, row)
+}
+
+// coerceRow converts the values to the column types and computes the
+// generated columns.
+func coerceRow(t *Table, row []any) error {
 	// Generated columns are computed from the coerced values of the others.
 	for pass := 0; pass < 2; pass++ {
 		gen := pass == 1
@@ -456,47 +529,31 @@ func prepareRow(t *Table, row []any) error {
 				return fmt.Errorf("bangdb: column %s.%s: %w", t.Name, c.Name, err)
 			}
 			row[i] = v
-			if v == nil && (c.NotNull || (c.PrimaryKey && i != t.RowidCol)) {
-				return constraintErr("NOT NULL constraint failed: %s.%s", t.Name, c.Name)
-			}
 		}
 	}
-	return checkRow(t, row)
+	return nil
 }
 
-// insertRow writes a new row (already prepared) and returns its rowid.
-func (x *execCtx) insertRow(t *Table, row []any) (int64, error) {
-	var rowid int64
+// insertRow writes a new row (already prepared), whose id and free are the
+// result of newRowid, and returns its rowid.
+func (x *execCtx) insertRow(t *Table, row []any, rowid int64, free bool) (int64, error) {
 	rows := x.rows(t)
 	if a, ok := rows.(store.RowidAssigner); ok {
 		var err error
 		if rowid, err = a.AssignRowid(row); err != nil {
 			return 0, err
 		}
-	} else if t.RowidCol >= 0 && row[t.RowidCol] != nil {
-		rowid = row[t.RowidCol].(int64)
-		_, exists, err := rows.Get(rowid)
-		if err != nil {
-			return 0, err
-		}
-		if exists {
-			return 0, constraintErr("UNIQUE constraint failed: %s.%s", t.Name, t.Columns[t.RowidCol].Name)
-		}
-		x.noteRowid(t, rowid)
 	} else {
-		var err error
-		if rowid, err = x.nextRowid(t); err != nil {
-			return 0, err
-		}
-		x.tx.rowids[strings.ToLower(t.Name)] = rowid + 1
-		if t.RowidCol >= 0 {
-			row[t.RowidCol] = rowid
-			if t.hasGen { // generated columns may use the new id
-				if err := prepareRow(t, row); err != nil {
-					return 0, err
-				}
+		if !free {
+			_, exists, err := rows.Get(rowid)
+			if err != nil {
+				return 0, err
+			}
+			if exists {
+				return 0, constraintErr("UNIQUE constraint failed: %s.%s", t.Name, t.Columns[t.RowidCol].Name)
 			}
 		}
+		x.noteRowid(t, rowid)
 	}
 	for _, ix := range t.indexes {
 		if err := x.checkUnique(t, ix, row, rowid); err != nil {
@@ -541,6 +598,7 @@ func (x *execCtx) deleteRow(t *Table, rowid int64, row []any) error {
 	if _, err := x.rows(t).Delete(rowid); err != nil {
 		return err
 	}
+	x.freeRowid(t, rowid)
 	return x.v.SpillPoint()
 }
 
@@ -643,28 +701,20 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 			return fmt.Errorf("bangdb: AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")
 		}
 	}
-	type autoIdx struct {
-		cols []string
-		pk   bool
-	}
-	var autos []autoIdx
 	if len(pkCols) > 1 {
 		for _, i := range pkCols {
 			t.PrimaryKey = append(t.PrimaryKey, t.Columns[i].Name)
 		}
-		autos = append(autos, autoIdx{t.PrimaryKey, true})
 	}
-	for i, c := range t.Columns {
-		if i != t.RowidCol && (c.Unique || c.PrimaryKey && len(pkCols) == 1) {
-			autos = append(autos, autoIdx{[]string{c.Name}, c.PrimaryKey})
-		}
-	}
+	keys := t.keys()
 	for _, u := range st.Uniques {
 		_, canon, err := resolve(u)
 		if err != nil {
 			return err
 		}
-		autos = append(autos, autoIdx{cols: canon})
+		if !slices.ContainsFunc(keys, func(k []string) bool { return sameNames(k, canon) }) {
+			keys = append(keys, canon)
+		}
 	}
 	checks := append([]sql.Expr(nil), st.Checks...)
 	for _, cd := range st.Columns {
@@ -704,8 +754,8 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 	if err := saveEntry(x.v, tableKey(t.Name), t); err != nil {
 		return err
 	}
-	for _, a := range autos {
-		if err := x.addAutoIndex(t, a.cols, a.pk); err != nil {
+	for _, cols := range keys {
+		if err := x.addAutoIndex(t, cols); err != nil {
 			return err
 		}
 	}
@@ -741,16 +791,54 @@ func reservedName(name string) error {
 }
 
 // addAutoIndex creates the index of a UNIQUE or PRIMARY KEY constraint.
-func (x *execCtx) addAutoIndex(t *Table, cols []string, pk bool) error {
-	name := fmt.Sprintf("bangdb_autoindex_%s_%s", t.Name, strings.Join(cols, "_"))
-	if pk {
-		name = fmt.Sprintf("bangdb_autoindex_%s_pk", t.Name)
-	}
-	if x.cat.index(name) != nil {
-		return nil // e.g. UNIQUE (a) next to a UNIQUE column a
-	}
-	return x.addIndex(&Index{Name: name, Table: t.Name, Columns: cols, Unique: true, Auto: true})
+func (x *execCtx) addAutoIndex(t *Table, cols []string) error {
+	return x.addIndex(&Index{Name: x.cat.autoIndexName(t, cols), Table: t.Name, Columns: cols, Unique: true, Auto: true})
 }
+
+// autoIndexName returns a free name for the index of a key of t.
+func (c *Catalog) autoIndexName(t *Table, cols []string) string {
+	base := fmt.Sprintf("bangdb_autoindex_%s_%s", t.Name, strings.Join(cols, "_"))
+	if sameNames(cols, t.primaryKey()) {
+		base = fmt.Sprintf("bangdb_autoindex_%s_pk", t.Name)
+	}
+	name := base
+	for n := 2; c.index(name) != nil; n++ { // UNIQUE (a, b) and UNIQUE (a_b)
+		name = fmt.Sprintf("%s_%d", base, n)
+	}
+	return name
+}
+
+// keys returns the keys in the definition of t that need an index: those of
+// the primary key and of the UNIQUE columns. The keys of UNIQUE constraints
+// of the table are known from their indexes only.
+func (t *Table) keys() [][]string {
+	var out [][]string
+	if t.RowidCol < 0 {
+		if pk := t.primaryKey(); pk != nil {
+			out = append(out, pk)
+		}
+	}
+	for i, c := range t.Columns {
+		if c.Unique && i != t.RowidCol && !(len(out) == 1 && sameNames(out[0], []string{c.Name})) {
+			out = append(out, []string{c.Name})
+		}
+	}
+	return out
+}
+
+// lostKeys returns the keys without an index. Older versions ignored a key if
+// the name for its index was in use.
+func (t *Table) lostKeys() [][]string {
+	var out [][]string
+	for _, k := range t.keys() {
+		if !slices.ContainsFunc(t.indexes, func(ix *Index) bool { return ix.Auto && sameNames(ix.Columns, k) }) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func sameNames(a, b []string) bool { return slices.EqualFunc(a, b, strings.EqualFold) }
 
 // addCheck adds a CHECK constraint to the definition of t.
 func (t *Table) addCheck(e sql.Expr) error {
@@ -794,7 +882,11 @@ func (x *execCtx) createTableAs(st *sql.CreateTable) error {
 		if err := prepareRow(t, row); err != nil {
 			return err
 		}
-		if _, err := x.insertRow(t, row); err != nil {
+		id, free, err := x.newRowid(t, row)
+		if err != nil {
+			return err
+		}
+		if _, err := x.insertRow(t, row, id, free); err != nil {
 			return err
 		}
 	}

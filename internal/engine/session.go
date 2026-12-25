@@ -14,6 +14,7 @@ import (
 // report. Every Conn has its own; statements run on the DB itself share one.
 type session struct {
 	lastID, changes, total atomic.Int64
+	recursive              atomic.Bool // PRAGMA recursive_triggers
 }
 
 // ---- functions of the application ----

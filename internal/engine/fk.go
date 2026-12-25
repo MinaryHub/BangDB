@@ -510,6 +510,9 @@ func (x *execCtx) keyGone(t *Table, old, newRow []any) error {
 				continue // referenced key unchanged
 			}
 		}
+		if action == "RESTRICT" && x.tx != nil && x.tx.deferAllFKs {
+			action = "NO ACTION" // PRAGMA defer_foreign_keys includes it, as in SQLite
+		}
 		limit := 0
 		if action == "" || action == "NO ACTION" || action == "RESTRICT" {
 			limit = 1
@@ -566,6 +569,15 @@ func (x *execCtx) keyGone(t *Table, old, newRow []any) error {
 			}
 			if _, err := x.changeRow(ref.child, "", k.rowid, cur, upd, ref.fk.cols, nil); err != nil {
 				return err
+			}
+			if action != "SET DEFAULT" {
+				continue
+			}
+			if dv, ok := fkValues(upd, ref.fk.cols); ok && sameValues(dv, vals) {
+				// The default is the key that is gone: the row has not changed.
+				if err := x.recheck(ref.fk, fkCheck{child: ref.child.Name, fk: ref.child.fkIndex(ref.fk), vals: vals}); err != nil {
+					return err
+				}
 			}
 		}
 	}

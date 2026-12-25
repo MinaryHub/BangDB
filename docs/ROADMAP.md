@@ -15,7 +15,7 @@
 | 스키마 | 문장 끝 외래 키 검사, 지연 외래 키, `SET DEFAULT`, `INSTEAD OF`, `ALTER COLUMN`, 제약이 있는 `ADD COLUMN`, 인덱스 `COLLATE`, 이름 변경을 뷰·트리거에 반영(`internal/engine/rename.go`), `sqlite_schema`·`pragma_*` |
 | 확장 | Go 함수·집계 등록(`DB.CreateFunction`, `DB.CreateAggregate`) |
 | 이전 파일 | 키 계산 규칙이 바뀐 식 인덱스는 카탈로그의 `sem` 번호로 구별해, 조회에 쓰지 않고 첫 쓰기 때 다시 만듦(`internal/engine/reindex.go`). 0.7이 만든 파일을 픽스처로 추가 |
-| 검증 | SQLite가 기대값을 채운 SQL 파일(`testdata/sqldiff`, 고정 질의와 무작위 질의 약 1,100개), 무작위 질의 2만여 개의 일회성 비교, 퍼저 시드 추가, 메모리 저장 방식·경합 검사·크래시 토처·32비트로도 실행 |
+| 검증 | SQLite가 기대값을 채운 SQL 파일(`testdata/sqldiff`, 고정 질의와 무작위 질의 약 1,100개), 무작위 질의 2만여 개와 무작위 시나리오(트랜잭션·외래 키·트리거·스키마 변경) 3천여 개의 일회성 비교, 퍼저 시드 추가, 메모리 저장 방식·경합 검사·크래시 토처·32비트로도 실행 |
 
 - **남긴 것:** 상호 재귀 CTE, `ROLLUP`/`CUBE`, `ANY`/`ALL (서브쿼리)`, `LATERAL`, 임시 테이블, 식 인덱스의 covering 사용, 계산만 하는 `VIRTUAL` 생성 컬럼, 테이블 값 함수가 있는 조인의 재배치, 바깥 컬럼만 쓰는 집계를 바깥 질의에서 계산하기. SQLite와 다른 점은 README의 "현재 제약 사항"에 정리.
 

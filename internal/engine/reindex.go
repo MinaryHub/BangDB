@@ -122,6 +122,29 @@ func (x *execCtx) rebuildIndexes(list []*Index) error {
 	return nil
 }
 
+// addLostKeys creates the missing indexes of the keys of t, or of all tables.
+func (x *execCtx) addLostKeys(t *Table, all bool) (bool, error) {
+	added := false
+	for _, u := range x.cat.tables {
+		if u != t && !all {
+			continue
+		}
+		for _, k := range u.lostKeys() {
+			if !added {
+				x.mutableCatalog()
+				added = true
+			}
+			if err := x.addAutoIndex(x.cat.table(u.Name), k); err != nil {
+				return false, fmt.Errorf("bangdb: cannot enforce the constraint on (%s): %w", strings.Join(k, ", "), trimBangdb(err))
+			}
+		}
+	}
+	if added {
+		x.cat.link()
+	}
+	return added, nil
+}
+
 // reindex is REINDEX [table | index].
 func (x *execCtx) reindex(st *sql.Reindex) error {
 	var list []*Index
@@ -131,7 +154,11 @@ func (x *execCtx) reindex(st *sql.Reindex) error {
 			list = append(list, ix)
 		}
 	}
-	if len(list) == 0 {
+	added, err := x.addLostKeys(t, st.Name == "")
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 && !added {
 		switch strings.ToUpper(st.Name) {
 		case "", "NOCASE", "RTRIM", "BINARY": // REINDEX collation: they never change
 			return nil

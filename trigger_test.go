@@ -71,8 +71,12 @@ func TestTriggers(t *testing.T) {
 			t.Errorf("%s: %v, want %q", q, err, want)
 		}
 	}
-	// A trigger that fires itself stops at the recursion limit.
-	exec(t, db, `CREATE TABLE loop (n INT); CREATE TRIGGER again AFTER INSERT ON loop BEGIN INSERT INTO loop VALUES (NEW.n + 1); END`)
+	// By default a trigger does not fire itself. With recursive_triggers it
+	// does, and stops at the recursion limit.
+	exec(t, db, `CREATE TABLE loop (n INT); CREATE TRIGGER again AFTER INSERT ON loop BEGIN INSERT INTO loop VALUES (NEW.n + 1); END;
+		INSERT INTO loop VALUES (1)`)
+	expect(t, db, "SELECT group_concat(n) FROM loop", "1,2")
+	exec(t, db, "DELETE FROM loop; PRAGMA recursive_triggers = on")
 	if _, err := db.Exec("INSERT INTO loop VALUES (1)"); err == nil || !strings.Contains(err.Error(), "recursion") {
 		t.Fatalf("recursive trigger: %v", err)
 	}
