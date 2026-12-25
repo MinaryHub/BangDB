@@ -3,6 +3,7 @@ package bangdb
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -84,7 +85,8 @@ CREATE TABLE c (
 );`
 	schema := func(db *DB) string {
 		c := db.e.Catalog()
-		return strings.Join([]string{c.Describe("a"), c.Describe("b"), c.Describe("c")}, "\n")
+		text := strings.Join([]string{c.Describe("a"), c.Describe("b"), c.Describe("c")}, "\n")
+		return strings.ReplaceAll(text, " USING "+os.Getenv("BANGDB_TEST_STORE"), "")
 	}
 	check := func(what string, db *DB) {
 		t.Helper()

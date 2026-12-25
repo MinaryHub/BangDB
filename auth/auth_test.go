@@ -47,7 +47,7 @@ func TestUsers(t *testing.T) {
 	if _, err := LoadUsers(path); err == nil || !strings.Contains(err.Error(), "hash") {
 		t.Errorf("plain password accepted: %v", err)
 	}
-	if RoleRead.Allows(engine.AccessWrite) || !RoleWrite.Allows(engine.AccessWrite) || RoleWrite.Allows(engine.AccessAdmin) || !RoleAdmin.Allows(engine.AccessAdmin) {
+	if RoleRead.Allows(engine.AccessWrite) || !RoleWrite.Allows(engine.AccessWrite) || RoleWrite.Allows(engine.AccessAdmin) || !RoleAdmin.Allows(engine.AccessAdmin) || RoleAdmin.Allows(engine.AccessLocal) {
 		t.Error("Allows")
 	}
 }

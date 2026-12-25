@@ -13,6 +13,9 @@ import (
 // metaUserVersion is the header meta slot of PRAGMA user_version.
 const metaUserVersion = 3
 
+// metaApplicationID is the slot of PRAGMA application_id.
+const metaApplicationID = 4
+
 // noPragmas are settings of SQLite that BangDB has no use for: reading them
 // gives nothing, and setting them is accepted so that programs written for
 // SQLite keep working.
@@ -31,6 +34,7 @@ var refusedPragmas = map[string]bool{"case_sensitive_like": true, "ignore_check_
 // pragma runs PRAGMA statements, mostly as in SQLite:
 //
 //	user_version [= n]    schema version kept for the application (migrations)
+//	application_id [= n]  a number that identifies the application's files
 //	table_list            tables and views with their storage kind
 //	table_info(t)         columns of t (table_xinfo: with hidden ones)
 //	index_list(t)         indexes of t
@@ -75,9 +79,13 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 		return Result{}, nil
 	}
 	switch st.Name {
-	case "user_version":
+	case "user_version", "application_id":
+		slot := metaUserVersion
+		if st.Name == "application_id" {
+			slot = metaApplicationID
+		}
 		if !setting {
-			return one("user_version", int64(int32(x.v.Meta(metaUserVersion))))
+			return one(st.Name, int64(int32(x.v.Meta(slot))))
 		}
 		v, err := arg()
 		if err != nil {
@@ -85,9 +93,9 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 		}
 		n, ok := v.(int64)
 		if !ok || n < -1<<31 || n >= 1<<31 {
-			return Result{}, fmt.Errorf("bangdb: user_version must be a 32-bit integer")
+			return Result{}, fmt.Errorf("bangdb: %s must be a 32-bit integer", st.Name)
 		}
-		x.v.SetMeta(metaUserVersion, uint32(int32(n)))
+		x.v.SetMeta(slot, uint32(int32(n)))
 		return Result{}, nil
 	case "foreign_keys":
 		if setting {
@@ -323,7 +331,7 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 		for name := range pragmaColumns {
 			names = append(names, name)
 		}
-		names = append(names, "defer_foreign_keys", "encoding", "foreign_keys", "journal_mode", "quick_check", "recursive_triggers")
+		names = append(names, "application_id", "defer_foreign_keys", "encoding", "foreign_keys", "journal_mode", "quick_check", "recursive_triggers")
 		sort.Strings(names)
 		for _, name := range names {
 			res.Rows = append(res.Rows, []any{name})

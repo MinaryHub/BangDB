@@ -73,7 +73,7 @@ func (r Role) Allows(access engine.Access) bool {
 	case engine.AccessWrite:
 		return r >= RoleWrite
 	}
-	return r == RoleAdmin
+	return r == RoleAdmin && access == engine.AccessAdmin
 }
 
 // ErrForbidden is returned when a role may not run a statement.
@@ -88,8 +88,11 @@ func Check(db *engine.DB, role Role, src string) error {
 		return nil
 	}
 	what := "change data"
-	if need == engine.AccessAdmin {
+	switch need {
+	case engine.AccessAdmin:
 		what = "change the schema or settings"
+	case engine.AccessLocal:
+		what = "write files on the server"
 	}
 	return fmt.Errorf("%w: role %s may not %s", ErrForbidden, role, what)
 }

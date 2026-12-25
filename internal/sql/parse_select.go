@@ -52,7 +52,12 @@ func (p *parser) startsClause() bool {
 
 // alias parses an optional alias: [AS] name.
 func (p *parser) alias() (string, error) {
-	if p.acceptKw("AS") {
+	as := p.acceptKw("AS")
+	if t := p.peek(); t.kind == tString { // SELECT 1 'x', as in SQLite
+		p.pos++
+		return t.text, nil
+	}
+	if as {
 		return p.ident()
 	}
 	if t := p.peek(); t.kind == tQuotedIdent || t.kind == tIdent && !reserved[strings.ToUpper(t.text)] && !p.startsClause() {

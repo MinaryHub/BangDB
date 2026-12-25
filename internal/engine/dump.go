@@ -38,6 +38,9 @@ func (x *execCtx) dump(w *bufio.Writer) error {
 	if uv := int32(x.v.Meta(metaUserVersion)); uv != 0 {
 		fmt.Fprintf(w, "PRAGMA user_version = %d;\n", uv)
 	}
+	if id := int32(x.v.Meta(metaApplicationID)); id != 0 {
+		fmt.Fprintf(w, "PRAGMA application_id = %d;\n", id)
+	}
 	// Closure tables are rebuilt by CREATE CLOSURE after their source.
 	closureOwned := map[string]bool{}
 	for _, cl := range x.cat.closures {
@@ -601,29 +604,6 @@ func (db *DB) ExportCSV(ctx context.Context, w io.Writer, opts *CSVOptions, quer
 
 // Functions that SQLite dumps and scripts commonly use.
 func init() {
-	scalarFuncs["CHAR"] = scalarFunc{0, -1, func(a []any) (any, error) {
-		var b strings.Builder
-		for _, v := range a {
-			n, ok := v.(int64)
-			if !ok {
-				if v == nil {
-					continue
-				}
-				return nil, errors.New("bangdb: char() takes integer code points")
-			}
-			b.WriteRune(rune(n))
-		}
-		return b.String(), nil
-	}, nil}
-	scalarFuncs["UNICODE"] = scalarFunc{1, 1, func(a []any) (any, error) {
-		if a[0] == nil {
-			return nil, nil
-		}
-		for _, r := range value.ToString(a[0]) {
-			return int64(r), nil
-		}
-		return nil, nil
-	}, nil}
 	scalarFuncs["HEX"] = scalarFunc{1, 1, func(a []any) (any, error) {
 		switch x := a[0].(type) {
 		case nil:
@@ -633,15 +613,5 @@ func init() {
 		default:
 			return strings.ToUpper(hex.EncodeToString([]byte(value.ToString(x)))), nil
 		}
-	}, nil}
-	scalarFuncs["UNHEX"] = scalarFunc{1, 1, func(a []any) (any, error) {
-		if a[0] == nil {
-			return nil, nil
-		}
-		b, err := hex.DecodeString(value.ToString(a[0]))
-		if err != nil {
-			return nil, nil
-		}
-		return b, nil
 	}, nil}
 }

@@ -24,7 +24,7 @@ func TestJSONFunctions(t *testing.T) {
 			json_type('[]', '$[0]')`: "array|integer|real|null|true|object|NULL",
 		`SELECT json_array_length('[1,2,3]'), json_array_length('{"a":[1]}', '$.a'), json_array_length('{}')`:   "3|1|0",
 		`SELECT json_array(1, 2.0, 'x', NULL, json_array(3), json('{"k":1}'), '[4]')`:                           `[1,2.0,"x",null,[3],{"k":1},"[4]"]`,
-		`SELECT json_object('a', 1, 'b', json_object('c', 'd"q'), 'a', 2)`:                                      `{"a":2,"b":{"c":"d\"q"}}`,
+		`SELECT json_object('a', 1, 'b', json_object('c', 'd"q'), 'a', 2)`:                                      `{"a":1,"b":{"c":"d\"q"},"a":2}`,
 		`SELECT json_set('{"a":1}', '$.a', 2, '$.b.c', 3, '$.arr[#]', 4)`:                                       `{"a":2,"b":{"c":3},"arr":[4]}`,
 		`SELECT json_insert('{"a":1,"l":[1]}', '$.a', 2, '$.z', 'new', '$.l[#]', 9)`:                            `{"a":1,"l":[1,9],"z":"new"}`,
 		`SELECT json_replace('{"a":1}', '$.a', json_array(1), '$.z', 2)`:                                        `{"a":[1]}`,
@@ -64,7 +64,7 @@ func TestJSONFunctions(t *testing.T) {
 		`SELECT json_extract('{}', '$.a[x]')`:   "bad JSON path",
 		`SELECT json_object('a')`:               "even number",
 		`SELECT json_object(1, 2)`:              "TEXT",
-		`SELECT json_array(x'00')`:              "BLOB",
+		`SELECT json_array(x'ff')`:              "BLOB",
 		`SELECT json_group_object(id) FROM doc`: "two arguments",
 	} {
 		rows, err := db.Query(q)

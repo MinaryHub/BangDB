@@ -18,7 +18,7 @@ with an empty database. Its lines are
     error                the statement fails (written by this script)
 
 Everything below a statement is replaced. Needs the sqlite3 module with SQLite
-3.44 or later.
+3.51 or later.
 """
 import hashlib
 import math

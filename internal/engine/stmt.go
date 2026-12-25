@@ -104,6 +104,7 @@ const (
 	AccessRead  Access = iota // SELECT, EXPLAIN, PRAGMA reads
 	AccessWrite               // INSERT, UPDATE, DELETE and transaction control
 	AccessAdmin               // schema changes, VACUUM, ANALYZE, PRAGMA settings
+	AccessLocal               // VACUUM INTO: writes a file, not for clients of a server
 )
 
 // SQLAccess returns the privilege needed by every statement of src.
@@ -133,6 +134,10 @@ func stmtAccess(s sql.Stmt) Access {
 			return AccessRead
 		}
 		return AccessAdmin
+	case *sql.Vacuum:
+		if st.Into != nil {
+			return AccessLocal
+		}
 	case *sql.Insert, *sql.Update, *sql.Delete, *sql.Begin, *sql.Commit, *sql.Rollback, *sql.Savepoint, *sql.Release:
 		return AccessWrite
 	}

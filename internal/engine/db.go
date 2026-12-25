@@ -779,6 +779,9 @@ func (c *Conn) execStmt(ctx context.Context, s sql.Stmt, args []any) (Result, er
 		if c.tx != nil {
 			return Result{}, errors.New("bangdb: cannot VACUUM from within a transaction")
 		}
+		if st.Into != nil {
+			return Result{}, c.db.vacuumInto(ctx, st.Into, args)
+		}
 		return Result{}, c.db.Vacuum(ctx)
 	case *sql.Rollback:
 		if st.To != "" {

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -333,6 +334,12 @@ func TestServerUserRoles(t *testing.T) {
 	}
 	if res := mustExec(t, r, "SELECT count(*) FROM t"); res.Rows[0][0] != int64(1) {
 		t.Fatalf("reader query: %v", res.Rows)
+	}
+	// Nobody writes files on the server.
+	_, _, addr = start(t, server.Options{})
+	file := filepath.Join(t.TempDir(), "x.db")
+	if _, err := dial(t, addr, nil).Exec(context.Background(), "VACUUM INTO ?", file); !errors.Is(err, client.ErrForbidden) {
+		t.Fatalf("VACUUM INTO through the server: %v", err)
 	}
 }
 

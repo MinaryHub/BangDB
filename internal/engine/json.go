@@ -85,11 +85,8 @@ func decodeJSON(dec *json.Decoder) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				if i := obj.index(k); i >= 0 {
-					obj.vals[i] = v
-				} else {
-					obj.keys, obj.vals = append(obj.keys, k), append(obj.vals, v)
-				}
+				// Repeated labels are kept, as in SQLite: lookups find the first.
+				obj.keys, obj.vals = append(obj.keys, k), append(obj.vals, v)
 			}
 			_, err := dec.Token()
 			return obj, err
@@ -200,6 +197,9 @@ func toJSON(v any) (any, error) {
 		}
 		return json.Number(s), nil
 	case []byte:
+		if doc, ok := decodeJSONB(x); ok {
+			return doc, nil
+		}
 		return nil, errors.New("bangdb: JSON cannot hold BLOB values")
 	}
 	return nil, fmt.Errorf("bangdb: unsupported value %T in JSON", v)
@@ -260,7 +260,10 @@ func jsonDoc(v any) (doc any, ok bool, err error) {
 	case jsonText:
 		doc, err = parseJSON(string(x))
 	case []byte:
-		return nil, false, errors.New("bangdb: JSON cannot hold BLOB values")
+		if doc, ok = decodeJSONB(x); ok {
+			return doc, true, nil
+		}
+		doc, err = parseJSON(string(x)) // JSON text in a BLOB, as in SQLite
 	default:
 		doc, err = toJSON(v) // a number is a valid JSON document
 	}
@@ -506,6 +509,9 @@ func jsonProducing(e sql.Expr) bool {
 // jsonValueArg reports whether argument i of function name is a JSON value
 // (as opposed to a document, path or key).
 func jsonValueArg(name string, i int) bool {
+	if rest, ok := strings.CutPrefix(name, "JSONB_"); ok {
+		name = "JSON_" + rest
+	}
 	switch name {
 	case "JSON_ARRAY", "JSON_GROUP_ARRAY":
 		return true
@@ -561,17 +567,26 @@ func fnJSON(a []any) (any, error) {
 	return jsonString(doc), nil
 }
 
-// fnJSONValid is json_valid(x [, flags]). Of SQLite's flags, only the ones
-// for text (1: JSON, 2: JSON5) can be satisfied; both mean strict JSON here.
+// fnJSONValid is json_valid(x [, flags]). The flags say what is valid: 1 is
+// JSON text, 2 JSON5 text (strict JSON here), 4 and 8 are JSONB.
 func fnJSONValid(a []any) (any, error) {
-	if len(a) == 2 && a[1] != nil {
+	flags := int64(1)
+	if len(a) == 2 {
 		f, ok := a[1].(int64)
 		if !ok || f < 1 || f > 15 {
 			return nil, errors.New("bangdb: the flags of json_valid() must be between 1 and 15")
 		}
-		if f&3 == 0 && a[0] != nil {
-			return int64(0), nil
+		flags = f
+	}
+	if x, ok := a[0].([]byte); ok {
+		if _, ok := decodeJSONB(x); ok {
+			return boolVal(flags&12 != 0), nil
 		}
+		_, err := parseJSON(string(x))
+		return boolVal(err == nil && flags&3 != 0), nil
+	}
+	if flags&3 == 0 && a[0] != nil {
+		return int64(0), nil
 	}
 	switch x := a[0].(type) {
 	case nil:
@@ -720,11 +735,7 @@ func fnJSONObject(a []any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if j := obj.index(k); j >= 0 {
-			obj.vals[j] = v
-		} else {
-			obj.keys, obj.vals = append(obj.keys, k), append(obj.vals, v)
-		}
+		obj.keys, obj.vals = append(obj.keys, k), append(obj.vals, v)
 	}
 	return jsonString(obj), nil
 }
@@ -894,6 +905,12 @@ func fnJSONErrorPosition(a []any) (any, error) {
 		return nil, nil
 	}
 	s := value.ToString(a[0])
+	if x, ok := a[0].([]byte); ok {
+		if _, ok := decodeJSONB(x); ok {
+			return int64(0), nil
+		}
+		s = string(x)
+	}
 	var raw json.RawMessage
 	err := json.Unmarshal([]byte(s), &raw)
 	if err == nil {

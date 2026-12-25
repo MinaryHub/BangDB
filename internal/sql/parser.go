@@ -182,10 +182,14 @@ func (p *parser) ident() (string, error) {
 // tableName parses the name of a table, view or index, optionally qualified
 // with the only schema, "main".
 func (p *parser) tableName() (string, error) {
+	p.acceptSchema()
+	return p.ident()
+}
+
+func (p *parser) acceptSchema() {
 	if t := p.peek(); (t.kind == tIdent || t.kind == tQuotedIdent) && strings.EqualFold(t.text, "main") && p.isOpAt(1, ".") {
 		p.pos += 2
 	}
-	return p.ident()
 }
 
 // parseOptions parses "(name = value, ...)": values are identifiers,
@@ -278,8 +282,17 @@ func (p *parser) parseStmt() (Stmt, error) {
 		p.acceptKw("TRANSACTION")
 		return &Commit{}, nil
 	case p.acceptKw("VACUUM"):
-		return &Vacuum{}, nil
+		p.acceptKw("MAIN")
+		st := &Vacuum{}
+		if p.acceptKw("INTO") {
+			var err error
+			if st.Into, err = p.parseExpr(); err != nil {
+				return nil, err
+			}
+		}
+		return st, nil
 	case p.acceptKw("PRAGMA"):
+		p.acceptSchema()
 		t := p.next()
 		if t.kind != tIdent && t.kind != tQuotedIdent {
 			return nil, &SyntaxError{t.pos, "expected a pragma name"}

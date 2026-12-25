@@ -268,6 +268,11 @@ func (db *DB) BackupContext(ctx context.Context, path string) error { return db.
 // wait while it runs; replicas re-synchronize from a snapshot afterwards.
 func (db *DB) Vacuum(ctx context.Context) error { return db.e.Vacuum(ctx) }
 
+// VacuumInto writes a compact copy of the database to a new file at path
+// (same as VACUUM INTO). Readers and writers go on while it runs. Rows of
+// memory tables are not copied. The copy is encrypted like this database.
+func (db *DB) VacuumInto(ctx context.Context, path string) error { return db.e.VacuumInto(ctx, path) }
+
 // IntegrityCheck verifies checksums, B+tree structure, page accounting and
 // index/table consistency on a snapshot, without blocking other work. It
 // returns the problems found; an empty slice means the database is sound.

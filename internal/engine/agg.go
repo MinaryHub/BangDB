@@ -40,32 +40,34 @@ func init() {
 	spread := func(s *aggSpec) accumulator { return &varAcc{name: s.name} }
 	quantile := func(s *aggSpec) accumulator { return &quantileAcc{name: s.name} }
 	aggregates = map[string]aggInfo{
-		"COUNT":             {1, 1, false, func(*aggSpec) accumulator { return new(countAcc) }},
-		"SUM":               {1, 1, false, sum},
-		"AVG":               {1, 1, false, sum},
-		"TOTAL":             {1, 1, false, sum},
-		"MIN":               {1, 1, false, func(s *aggSpec) accumulator { return &extremeAcc{sign: -1, coll: s.coll} }},
-		"MAX":               {1, 1, false, func(s *aggSpec) accumulator { return &extremeAcc{sign: 1, coll: s.coll} }},
-		"GROUP_CONCAT":      {1, 2, false, concat},
-		"STRING_AGG":        {2, 2, false, concat},
-		"JSON_GROUP_ARRAY":  {1, 1, true, func(*aggSpec) accumulator { return &jsonArrayAcc{} }},
-		"JSON_GROUP_OBJECT": {2, 2, true, func(*aggSpec) accumulator { return &jsonObjectAcc{} }},
-		"BIT_AND":           {1, 1, false, bits},
-		"BIT_OR":            {1, 1, false, bits},
-		"BIT_XOR":           {1, 1, false, bits},
-		"BOOL_AND":          {1, 1, false, boolean},
-		"EVERY":             {1, 1, false, boolean},
-		"BOOL_OR":           {1, 1, false, boolean},
-		"VARIANCE":          {1, 1, false, spread},
-		"VAR_SAMP":          {1, 1, false, spread},
-		"VAR_POP":           {1, 1, false, spread},
-		"STDDEV":            {1, 1, false, spread},
-		"STDDEV_SAMP":       {1, 1, false, spread},
-		"STDDEV_POP":        {1, 1, false, spread},
-		"MEDIAN":            {1, 1, false, quantile},
-		"PERCENTILE":        {2, 2, false, quantile},
-		"PERCENTILE_CONT":   {2, 2, false, quantile},
-		"PERCENTILE_DISC":   {2, 2, false, quantile},
+		"COUNT":              {1, 1, false, func(*aggSpec) accumulator { return new(countAcc) }},
+		"SUM":                {1, 1, false, sum},
+		"AVG":                {1, 1, false, sum},
+		"TOTAL":              {1, 1, false, sum},
+		"MIN":                {1, 1, false, func(s *aggSpec) accumulator { return &extremeAcc{sign: -1, coll: s.coll} }},
+		"MAX":                {1, 1, false, func(s *aggSpec) accumulator { return &extremeAcc{sign: 1, coll: s.coll} }},
+		"GROUP_CONCAT":       {1, 2, false, concat},
+		"STRING_AGG":         {2, 2, false, concat},
+		"JSON_GROUP_ARRAY":   {1, 1, true, func(*aggSpec) accumulator { return &jsonArrayAcc{} }},
+		"JSON_GROUP_OBJECT":  {2, 2, true, func(*aggSpec) accumulator { return &jsonObjectAcc{} }},
+		"JSONB_GROUP_ARRAY":  {1, 1, true, func(*aggSpec) accumulator { return jsonbAcc{&jsonArrayAcc{}} }},
+		"JSONB_GROUP_OBJECT": {2, 2, true, func(*aggSpec) accumulator { return jsonbAcc{&jsonObjectAcc{}} }},
+		"BIT_AND":            {1, 1, false, bits},
+		"BIT_OR":             {1, 1, false, bits},
+		"BIT_XOR":            {1, 1, false, bits},
+		"BOOL_AND":           {1, 1, false, boolean},
+		"EVERY":              {1, 1, false, boolean},
+		"BOOL_OR":            {1, 1, false, boolean},
+		"VARIANCE":           {1, 1, false, spread},
+		"VAR_SAMP":           {1, 1, false, spread},
+		"VAR_POP":            {1, 1, false, spread},
+		"STDDEV":             {1, 1, false, spread},
+		"STDDEV_SAMP":        {1, 1, false, spread},
+		"STDDEV_POP":         {1, 1, false, spread},
+		"MEDIAN":             {1, 1, false, quantile},
+		"PERCENTILE":         {2, 2, false, quantile},
+		"PERCENTILE_CONT":    {2, 2, false, quantile},
+		"PERCENTILE_DISC":    {2, 2, false, quantile},
 	}
 }
 
@@ -679,18 +681,14 @@ type jsonObjectAcc struct{ obj jsonObj }
 
 func (a *jsonObjectAcc) step(args []any) error {
 	if args[0] == nil {
-		return errors.New("bangdb: json_group_object() labels must not be NULL")
+		return nil // no label, no member
 	}
 	k := value.ToString(args[0])
 	j, err := toJSON(args[1])
 	if err != nil {
 		return err
 	}
-	if i := a.obj.index(k); i >= 0 {
-		a.obj.vals[i] = j
-	} else {
-		a.obj.keys, a.obj.vals = append(a.obj.keys, k), append(a.obj.vals, j)
-	}
+	a.obj.keys, a.obj.vals = append(a.obj.keys, k), append(a.obj.vals, j)
 	return nil
 }
 

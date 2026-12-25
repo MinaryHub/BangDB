@@ -73,6 +73,9 @@ func FuzzExec(f *testing.F) {
 			INSERT INTO u (tid, v) VALUES (1, x'01'), (3, NULL)`); err != nil {
 			t.Fatal(err)
 		}
+		if need, err := db.SQLAccess(src); err != nil || need == AccessLocal {
+			return // VACUUM INTO would write files
+		}
 		db.Exec(src)
 		if rows, err := db.QueryRows(context.Background(), src); err == nil {
 			for rows.Next() {
@@ -82,6 +85,34 @@ func FuzzExec(f *testing.F) {
 		problems, err := db.IntegrityCheck(context.Background())
 		if err != nil || len(problems) > 0 {
 			t.Fatalf("after %q: %v\n%s", src, err, strings.Join(problems, "\n"))
+		}
+	})
+}
+
+// FuzzJSONB decodes arbitrary bytes as JSONB: they are refused, or give a
+// value that has the same meaning when it is encoded again.
+func FuzzJSONB(f *testing.F) {
+	for _, s := range []string{`null`, `[1,2.5,"a\"b",{"k":[true,false]}]`, `{"long":"0123456789012345678901234567890"}`, `-0.5e10`} {
+		doc, err := parseJSON(s)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(encodeJSONB(nil, doc))
+	}
+	f.Add([]byte("\x44\x30x1F"))
+	f.Add([]byte("\x36-.5"))
+	f.Add([]byte("\x59\\x41\\'"))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		doc, ok := decodeJSONB(b)
+		if !ok {
+			return
+		}
+		text := jsonString(doc)
+		if again, ok := decodeJSONB(encodeJSONB(nil, doc)); !ok || jsonString(again) != text {
+			t.Fatalf("%x: %s became %s", b, text, jsonString(again))
+		}
+		if parsed, err := parseJSON(text); err != nil || jsonString(parsed) != text {
+			t.Fatalf("%x: %s is not JSON: %v", b, text, err)
 		}
 	})
 }

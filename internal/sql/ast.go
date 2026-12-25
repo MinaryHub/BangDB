@@ -314,8 +314,9 @@ type Release struct{ Name string }
 // Reindex is REINDEX [table | index]: rebuilds indexes from the rows.
 type Reindex struct{ Name string }
 
-// Vacuum rebuilds the database file compactly.
-type Vacuum struct{}
+// Vacuum rebuilds the database file compactly, or with Into (VACUUM INTO
+// path) writes the compact copy to another file.
+type Vacuum struct{ Into Expr }
 
 // Pragma reads (Value == nil) or sets a database setting:
 // PRAGMA name, PRAGMA name = value, PRAGMA name(value).

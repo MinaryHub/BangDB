@@ -1,0 +1,114 @@
+# JSONB and the other functions of SQLite 3.45 and later.
+> SELECT hex(jsonb('null')), hex(jsonb('true')), hex(jsonb('false')), hex(jsonb('1')), hex(jsonb('-1.50')), hex(jsonb('1e5'))
+'00' | '01' | '02' | '1331' | '552D312E3530' | '35316535'
+> SELECT hex(jsonb('"a"')), hex(jsonb('""')), hex(jsonb('"a\n"')), hex(jsonb('"é"')), hex(jsonb('"0123456789a"')), hex(jsonb('"0123456789ab"'))
+'1761' | '07' | '38615C6E' | '27C3A9' | 'B73031323334353637383961' | 'C70C303132333435363738396162'
+> SELECT hex(jsonb('[]')), hex(jsonb('{}')), hex(jsonb('[1,[2,"x"],{}]')), hex(jsonb('{"a":{"b":null}}')), hex(jsonb(' [ 1 , 2 ] '))
+'0B' | '0C' | '8B13314B133217780C' | '6C17613C176200' | '4B13311332'
+> SELECT length(jsonb(json_array(hex(zeroblob(100))))), length(jsonb(json_array(hex(zeroblob(127))))), length(jsonb(json_array(hex(zeroblob(128))))), length(jsonb(json_array(hex(zeroblob(33000)))))
+204 | 259 | 262 | 66010
+> SELECT json(jsonb(json_array(hex(zeroblob(33000))))) = json_array(hex(zeroblob(33000)))
+1
+> SELECT json(jsonb('{"a":[1,2.5,"x\"y",null,true,false],"b":{"c":"é"}}'))
+'{"a":[1,2.5,"x\\"y",null,true,false],"b":{"c":"é"}}'
+> SELECT jsonb(NULL), typeof(jsonb('1')), jsonb('x')
+error
+> SELECT jsonb('[1,2')
+error
+> SELECT json(x'0B'), json(x'1331'), json(x'1761'), json(x'38615C6E'), json(x'4B13311332')
+'[]' | '1' | '"a"' | '"a\\n"' | '[1,2]'
+> SELECT json(x'5b5d'), json(x'7B2261223A317D')
+'[]' | '{"a":1}'
+> SELECT json(x'41')
+error
+> SELECT json(x'2B1331')
+'[1]'
+# JSON5 numbers and texts, and raw text.
+> SELECT json(x'4430783146'), json(x'262E35'), json(x'26352E'), json(x'362D2E35'), json(x'3A612262')
+'31' | '0.5' | '5.0' | '-0.5' | '"a\\"b"'
+> SELECT json_extract(x'495C783431', '$'), json(x'295C27'), json(x'295C76')
+'A' | '"'"' | '"\\u000b"'
+> SELECT json_valid(jsonb('[1]')), json_valid(jsonb('[1]'), 4), json_valid(jsonb('[1]'), 8), json_valid(x'41'), json_valid(x'41', 8), json_valid('[1]', 4), json_valid('[1]', 5), json_valid(NULL, 4)
+0 | 1 | 1 | 0 | 0 | 0 | 1 | NULL
+> SELECT json_valid('[1]', NULL)
+error
+> SELECT json_type(jsonb('[1]')), json_array_length(jsonb('[1,2,3]')), jsonb('[1,2]') -> 0, jsonb('[1,2]') ->> 1, jsonb('{"a":"b"}') ->> 'a', json_extract(jsonb('{"a":[1]}'), '$.a')
+'array' | 3 | '1' | 2 | 'b' | '[1]'
+> SELECT json_quote(jsonb('[1]')), json_array(jsonb('[1]'), 1), json_object('a', jsonb('{"b":1}')), json_error_position(jsonb('[1]')), json_error_position(x'41')
+'[1]' | '[[1],1]' | '{"a":{"b":1}}' | 0 | 1
+> SELECT json_array(x'41')
+error
+> SELECT typeof(jsonb_extract('{"a":1}', '$.a')), typeof(jsonb_extract('{"a":[1]}', '$.a')), typeof(jsonb_extract('{"a":"s"}', '$.a')), typeof(jsonb_extract('{"a":[1]}', '$.b')), json(jsonb_extract('{"a":[1]}', '$.a', '$.b'))
+'integer' | 'blob' | 'text' | 'null' | '[[1],null]'
+> SELECT json(jsonb_array(1, 'x', NULL, 2.5, json('[1]'), jsonb('{"a":1}'))), json(jsonb_object('x', 1, 'y', json('[]')))
+'[1,"x",null,2.5,[1],{"a":1}]' | '{"x":1,"y":[]}'
+> SELECT json(jsonb_set('{"a":1}', '$.b', json('[1,2]'))), json(jsonb_insert('[1]', '$[1]', 5)), json(jsonb_replace('[1]', '$[0]', 'q')), json(jsonb_remove('[1,2]', '$[0]')), json(jsonb_patch('{"a":1}', '{"a":null,"b":2}')), json(jsonb_array_insert('[1]', '$[0]', 5))
+'{"a":1,"b":[1,2]}' | '[1,5]' | '["q"]' | '[2]' | '{"b":2}' | '[5,1]'
+> SELECT typeof(jsonb_set('{"a":1}', '$.b', 2)), typeof(jsonb_patch('{"a":1}', '{"b":2}')), typeof(jsonb_array(1)), typeof(jsonb_object())
+'blob' | 'blob' | 'blob' | 'blob'
+> CREATE TABLE j (id INTEGER PRIMARY KEY, d BLOB)
+> INSERT INTO j VALUES (1, jsonb('{"name":"kim","tags":["a","b"]}')), (2, jsonb('{"name":"lee","tags":[]}')), (3, NULL)
+> SELECT id, d ->> 'name', json(d) FROM j
+1 | 'kim' | '{"name":"kim","tags":["a","b"]}'
+2 | 'lee' | '{"name":"lee","tags":[]}'
+3 | NULL | NULL
+> UPDATE j SET d = jsonb_set(d, '$.age', id * 10) WHERE d IS NOT NULL
+> SELECT id, json(d), d -> '$.tags' FROM j WHERE d ->> 'age' > 5
+1 | '{"name":"kim","tags":["a","b"],"age":10}' | '["a","b"]'
+2 | '{"name":"lee","tags":[],"age":20}' | '[]'
+> CREATE INDEX j_name ON j (d ->> 'name')
+> SELECT id FROM j WHERE d ->> 'name' = 'lee'
+2
+> SELECT j.id, t.value FROM j, json_each(j.d, '$.tags') t ORDER BY 1, 2
+1 | 'a'
+1 | 'b'
+> SELECT json(jsonb_group_array(id ORDER BY id)), typeof(jsonb_group_array(id)), json(jsonb_group_object(id, d ->> 'name')) FROM j WHERE +id = 2
+'[2]' | 'blob' | '{"2":"lee"}'
+> SELECT json(jsonb_group_array(id)) FROM j WHERE 0
+'[]'
+> SELECT key, type, typeof(value), typeof(atom), fullkey FROM jsonb_tree('[[1],{"a":2}]')
+NULL | 'array' | 'blob' | 'null' | '$'
+0 | 'array' | 'blob' | 'null' | '$[0]'
+0 | 'integer' | 'integer' | 'integer' | '$[0][0]'
+1 | 'object' | 'blob' | 'null' | '$[1]'
+'a' | 'integer' | 'integer' | 'integer' | '$[1].a'
+> SELECT key, typeof(value), json(value) FROM jsonb_each(jsonb('[[1],2]'))
+0 | 'blob' | '[1]'
+1 | 'integer' | '2'
+> SELECT key, type, typeof(value) FROM json_each(jsonb('[[1],2]'))
+0 | 'array' | 'text'
+1 | 'integer' | 'integer'
+> SELECT unistr('\0041\u0042\+000043\U00000044\\e'), unistr('é'), unistr(NULL), unistr(5), unistr('\+01F600')
+'ABCD\\e' | 'é' | NULL | '5' | '😀'
+> SELECT unistr('\00')
+error
+> SELECT unistr('\zz00')
+error
+> SELECT unistr_quote('a' || char(10) || 'b\'), unistr_quote('it''s'), unistr_quote(5), unistr_quote(NULL), unistr_quote('a\b')
+'unistr('a\\u000ab\\\\')' | ''it''s'' | '5' | 'NULL' | ''a\\b''
+> SELECT sqlite_compileoption_used('NOPE'), sqlite_compileoption_used(NULL), sqlite_compileoption_get(99999)
+0 | NULL | NULL
+> SELECT 'a' 'b', 1 'c d', 2 AS 'e'
+'a' | 1 | 2
+> SELECT z.x FROM (SELECT 1 AS x) 'z', (SELECT 2 AS y) AS 'w' WHERE w.y = 2
+1
+> PRAGMA application_id
+0
+> PRAGMA main.application_id = 5
+> PRAGMA application_id
+5
+> PRAGMA main.user_version = -3
+> PRAGMA main.user_version
+-3
+# Repeated labels.
+> SELECT json('{"a":1,"a":2}'), json_extract('{"a":1,"a":2}','$.a'), json_set('{"a":1,"a":2}','$.a',5), json_remove('{"a":1,"a":2}','$.a')
+'{"a":1,"a":2}' | 1 | '{"a":5,"a":2}' | '{"a":2}'
+> SELECT json_patch('{"a":1,"a":2}','{"a":3}'), json_patch('{"b":1}','{"a":3,"a":4}'), json_patch('{"a":1,"a":2}','{"a":null}')
+'{"a":3,"a":2}' | '{"b":1,"a":4}' | '{"a":2}'
+> SELECT key, value FROM json_each('{"a":1,"a":2}')
+'a' | 1
+'a' | 2
+> SELECT json_object('a',1,'a',2), json(jsonb('{"a":1,"a":2}')), json_pretty('{"a":1,"a":2}')
+'{"a":1,"a":2}' | '{"a":1,"a":2}' | '{\n    "a": 1,\n    "a": 2\n}'
+> SELECT json_group_object(x, y) FROM (SELECT 'a' x, 1 y UNION ALL SELECT 'a', 2 UNION ALL SELECT NULL, 3)
+'{"a":1,"a":2}'

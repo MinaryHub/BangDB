@@ -38,6 +38,8 @@ func init() {
 		"UNICODE":      {1, 1, fnUnicode, nil},
 		"UNHEX":        {1, 2, fnUnhex, nil},
 		"OCTET_LENGTH": {1, 1, fnOctetLength, nil},
+		"UNISTR":       {1, 1, fnUnistr, nil},
+		"UNISTR_QUOTE": {1, 1, fnUnistrQuote, nil},
 		"ZEROBLOB":     {1, 1, fnZeroblob, nil},
 		"IIF":          {2, -1, nil, iif},
 		"IF":           {2, -1, nil, iif},
@@ -81,6 +83,14 @@ func init() {
 		"TRUNC":          {1, 1, roundFunc(math.Trunc), nil},
 		"VERSION":        {0, 0, func([]any) (any, error) { return "BangDB " + Version(), nil }, nil},
 		"SQLITE_VERSION": {0, 0, func([]any) (any, error) { return sqliteVersion, nil }, nil},
+		// BangDB has none of SQLite's compile-time options.
+		"SQLITE_COMPILEOPTION_USED": {1, 1, func(a []any) (any, error) {
+			if a[0] == nil {
+				return nil, nil
+			}
+			return int64(0), nil
+		}, nil},
+		"SQLITE_COMPILEOPTION_GET": {1, 1, func([]any) (any, error) { return nil, nil }, nil},
 
 		"PI":  {0, 0, func([]any) (any, error) { return math.Pi, nil }, nil},
 		"LOG": {1, 2, fnLog, nil},
@@ -398,6 +408,70 @@ func fnChar(a []any) (any, error) {
 		sb.WriteRune(rune(n))
 	}
 	return sb.String(), nil
+}
+
+// fnUnistr replaces the escapes \XXXX, \uXXXX, \+XXXXXX, \UXXXXXXXX (code
+// points in hexadecimal) and \\.
+func fnUnistr(a []any) (any, error) {
+	if a[0] == nil {
+		return nil, nil
+	}
+	s := value.ToString(a[0])
+	var b strings.Builder
+	for {
+		i := strings.IndexByte(s, '\\')
+		if i < 0 {
+			b.WriteString(s)
+			return b.String(), nil
+		}
+		b.WriteString(s[:i])
+		s = s[i+1:]
+		skip, digits := 0, 4
+		switch {
+		case strings.HasPrefix(s, "\\"):
+			b.WriteByte('\\')
+			s = s[1:]
+			continue
+		case strings.HasPrefix(s, "u"):
+			skip = 1
+		case strings.HasPrefix(s, "+"):
+			skip, digits = 1, 6
+		case strings.HasPrefix(s, "U"):
+			skip, digits = 1, 8
+		}
+		if len(s) < skip+digits {
+			return nil, errUnistr
+		}
+		n, err := strconv.ParseUint(s[skip:skip+digits], 16, 32)
+		if err != nil {
+			return nil, errUnistr
+		}
+		b.WriteRune(rune(min(n, unicode.MaxRune+1))) // U+FFFD if it is no code point
+		s = s[skip+digits:]
+	}
+}
+
+var errUnistr = errors.New("bangdb: invalid Unicode escape")
+
+// fnUnistrQuote is quote() for text with control characters: they are
+// escaped in a call of unistr().
+func fnUnistrQuote(a []any) (any, error) {
+	s, ok := a[0].(string)
+	if !ok || strings.IndexFunc(s, func(r rune) bool { return r < ' ' }) < 0 {
+		return value.Quote(a[0]), nil
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c < ' ':
+			fmt.Fprintf(&b, "\\u%04x", c)
+		case c == '\\':
+			b.WriteString("\\\\")
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return "unistr(" + value.Quote(b.String()) + ")", nil
 }
 
 func fnUnicode(a []any) (any, error) {
