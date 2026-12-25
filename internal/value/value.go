@@ -493,6 +493,75 @@ func DecodeRow(b []byte) ([]any, error) {
 	return vals, nil
 }
 
+// DecodeCols stores the values of a row produced by EncodeRow in dst, but
+// only those of the columns marked in want, which may be shorter than dst.
+// It returns the number of values in the row.
+func DecodeCols(dst []any, b []byte, want []bool) (int, error) {
+	n, k := binary.Uvarint(b)
+	if k <= 0 {
+		return 0, errBadRow
+	}
+	b = b[k:]
+	if n > uint64(len(b)) {
+		return 0, errBadRow
+	}
+	for i := 0; i < len(want) && i < int(n); i++ {
+		if len(b) == 0 {
+			return 0, errBadRow
+		}
+		tag := b[0]
+		b = b[1:]
+		switch tag {
+		case tagNull:
+			if want[i] {
+				dst[i] = nil
+			}
+		case tagInt:
+			x, k := binary.Varint(b)
+			if k <= 0 {
+				return 0, errBadRow
+			}
+			if want[i] {
+				dst[i] = x
+			}
+			b = b[k:]
+		case tagDec:
+			x, k := binary.Varint(b)
+			if k <= 0 || len(b) <= k || b[k] > MaxDecimalScale {
+				return 0, errBadRow
+			}
+			if want[i] {
+				dst[i] = Decimal{x, b[k]}
+			}
+			b = b[k+1:]
+		case tagFloat:
+			if len(b) < 8 {
+				return 0, errBadRow
+			}
+			if want[i] {
+				dst[i] = math.Float64frombits(binary.BigEndian.Uint64(b))
+			}
+			b = b[8:]
+		case tagText, tagBlob:
+			l, k := binary.Uvarint(b)
+			if k <= 0 || uint64(len(b)-k) < l {
+				return 0, errBadRow
+			}
+			if want[i] {
+				if data := b[k : k+int(l)]; tag == tagText {
+					dst[i] = string(data)
+				} else {
+					dst[i] = append([]byte(nil), data...)
+				}
+			}
+			b = b[k+int(l):]
+		default:
+			return 0, errBadRow
+		}
+	}
+	return int(n), nil
+}
+
 // ---- Order-preserving key encoding ----
 
 // Key tags are ordered so that byte-wise comparison matches Compare for

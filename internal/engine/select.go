@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -482,7 +481,7 @@ func (x *execCtx) runSelect(r *selectRun, sink func(vals []any) (bool, error)) e
 	}
 	var out []outRow
 	sortOut := func() {
-		sort.SliceStable(out, func(i, j int) bool { return keyLess(out[i].keys, out[j].keys) })
+		sortStable(out, func(a, b outRow) bool { return keyLess(a.keys, b.keys) })
 	}
 	topK := int64(-1)
 	const maxTopK = 1 << 20 // beyond that, the sorter that can spill is better
@@ -1037,9 +1036,7 @@ func (x *execCtx) runCompound(r *selectRun, sink func(vals []any) (bool, error))
 		}
 	}
 	if len(r.order) > 0 {
-		sort.SliceStable(rows, func(i, j int) bool {
-			return compareCompound(r.order, rows[i], rows[j]) < 0
-		})
+		sortStable(rows, func(a, b []any) bool { return compareCompound(r.order, a, b) < 0 })
 	}
 	if r.offset > 0 {
 		rows = rows[min(r.offset, int64(len(rows))):]

@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"io"
 	"os"
-	"sort"
 
 	"github.com/knoxxr/bangdb/internal/value"
 )
@@ -78,7 +77,7 @@ func (s *extSorter) Add(rec []any) error {
 func (s *extSorter) Spilled() bool { return len(s.runs) > 0 }
 
 func (s *extSorter) sortMem() {
-	sort.SliceStable(s.mem, func(i, j int) bool { return s.less(s.mem[i], s.mem[j]) })
+	sortStable(s.mem, s.less)
 }
 
 func (s *extSorter) spill() error {

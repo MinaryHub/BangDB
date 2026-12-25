@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bytes"
 	"fmt"
 	"sort"
 
@@ -136,8 +135,9 @@ func (c *compiler) compileWindow(f *sql.Func) (evalFn, error) {
 
 // collect returns the window inputs of the current row.
 func collectWindowRow(specs []*winSpec, e *env) (winRow, error) {
-	r := winRow{row: append([]any(nil), e.row...), aggs: append([]any(nil), e.aggs...)}
-	for _, s := range specs {
+	r := winRow{row: append([]any(nil), e.row...), aggs: append([]any(nil), e.aggs...),
+		args: make([][]any, len(specs)), part: make([][]byte, len(specs)), ord: make([][]any, len(specs))}
+	for i, s := range specs {
 		args := make([]any, len(s.args))
 		for i, f := range s.args {
 			v, err := f(e)
@@ -158,7 +158,7 @@ func collectWindowRow(specs []*winSpec, e *env) (winRow, error) {
 		if err != nil {
 			return r, err
 		}
-		r.args, r.part, r.ord = append(r.args, args), append(r.part, part), append(r.ord, ord)
+		r.args[i], r.part[i], r.ord[i] = args, part, ord
 	}
 	return r, nil
 }
@@ -178,18 +178,25 @@ func computeWindows(specs []*winSpec, rows []winRow, args []any) ([][]any, error
 }
 
 func (s *winSpec) compute(si int, rows []winRow, out [][]any, args []any) error {
-	idx := make([]int, len(rows))
-	for i := range idx {
-		idx[i] = i
-	}
 	cmpOrder := func(a, b int) int { return compareKeys(s.order, rows[a].ord[si], rows[b].ord[si]) }
-	sort.SliceStable(idx, func(i, j int) bool {
-		a, b := idx[i], idx[j]
-		if c := bytes.Compare(rows[a].part[si], rows[b].part[si]); c != 0 {
-			return c < 0
+	var parts [][]int // the rows of each partition
+	if len(s.partition) == 0 {
+		parts = [][]int{make([]int, len(rows))}
+		for i := range rows {
+			parts[0][i] = i
 		}
-		return cmpOrder(a, b) < 0
-	})
+	} else {
+		ids := map[string]int{}
+		for i := range rows {
+			p, ok := ids[string(rows[i].part[si])]
+			if !ok {
+				p = len(parts)
+				ids[string(rows[i].part[si])] = p
+				parts = append(parts, nil)
+			}
+			parts[p] = append(parts[p], i)
+		}
+	}
 	// Frame offsets (constant expressions).
 	var startN, endN any = int64(0), int64(0)
 	if f := s.frame; f != nil {
@@ -216,15 +223,13 @@ func (s *winSpec) compute(si int, rows []winRow, out [][]any, args []any) error 
 			*b.dst = v
 		}
 	}
-	for ps := 0; ps < len(idx); {
-		pe := ps + 1
-		for pe < len(idx) && bytes.Equal(rows[idx[pe]].part[si], rows[idx[ps]].part[si]) {
-			pe++
+	for _, part := range parts {
+		if len(s.order) > 0 {
+			sortStable(part, func(a, b int) bool { return cmpOrder(a, b) < 0 })
 		}
-		if err := s.computePartition(si, rows, idx[ps:pe], out, cmpOrder, startN, endN); err != nil {
+		if err := s.computePartition(si, rows, part, out, cmpOrder, startN, endN); err != nil {
 			return err
 		}
-		ps = pe
 	}
 	return nil
 }

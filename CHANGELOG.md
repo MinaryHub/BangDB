@@ -38,6 +38,11 @@
 - `ROLLBACK TO`나 실패한 `ALTER TABLE … RENAME` 뒤에 지연 외래 키 검사가 빠질 수 있던 문제
 - 테이블이 지워진 뷰가 있는 덤프를 가져올 수 없던 문제(그 뷰는 건너뛰고 `Skipped`에 표시), `UPDATE OF`나 `NEW`/`OLD`로 트리거가 쓰는 컬럼을 지울 수 있던 문제
 
+성능 (5만 행 테이블, 이 단계 이전과 비교)
+
+- 질의가 쓰는 컬럼만 저장된 행에서 읽음: 전체 스캔과 필터 1.2~2.5배, `UPDATE`·UPSERT 약 2배 빠름
+- 정렬을 병합 정렬로 바꾸고(`ORDER BY` 1.5배), 윈도우 함수는 파티션을 해시로 나눔(2배), 해시 조인 테이블의 할당을 줄임(1.6배). `strftime` 등 날짜 함수 3.5배
+
 검증
 
 - `testdata/sqldiff`: 기대값을 SQLite가 계산한 SQL 파일(`TestSQLDiff`, `scripts/sqldiff.py`). 무작위로 만든 질의 2만여 개를 SQLite와 비교하며 찾은 차이를 고침

@@ -340,12 +340,34 @@ func (x *execCtx) reorderJoin(sc *scope, levels []*level, items []fromItem, wher
 // Index returns the index with the given name, or nil.
 func (c *Catalog) Index(name string) *Index { return c.index(name) }
 
+// usedCols returns the columns of l's table that the query refers to.
+func (p *selectPlan) usedCols(l *level) *usedCols {
+	want, n := make([]bool, len(l.t.Columns)), 0
+	for col := range want {
+		slot := l.offset + col
+		if slot < len(p.sc.used) && p.sc.used[slot] || l.acc.kind == accHash && col == l.acc.hashCol {
+			want[col], n = true, col+1
+		}
+	}
+	return &usedCols{want[:n], l.offset}
+}
+
+func (acc *access) use(cols *usedCols) {
+	acc.cols = cols
+	for _, sub := range acc.subs {
+		sub.use(cols)
+	}
+}
+
 // coveringIndexes marks index access paths that can be served from the
 // index entries alone: every column the query references at that level
 // is an indexed column (stored in the key with its own value, so not
 // under a collation) or the rowid.
 func (p *selectPlan) coveringIndexes() {
 	for _, l := range p.levels {
+		if l.acc != nil && l.virtual == nil && l.fn == nil {
+			l.acc.use(p.usedCols(l))
+		}
 		acc := l.acc
 		if l.virtual != nil || acc == nil || acc.kind != accIndex || acc.covering {
 			continue

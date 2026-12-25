@@ -52,17 +52,66 @@ type access struct {
 	// covering: the query uses only columns stored in the index key, so
 	// rows are built from index entries without reading the table.
 	covering bool
+	// cols, if not nil, are the columns of the table that the query uses:
+	// the others are not read from the rows.
+	cols *usedCols
 
 	subs    []*access // accUnion
 	hashCol int       // accHash: hashed column (-1 = rowid)
 	// hashConv converts the hashed column's values for the comparison.
 	hashConv conv
-	hash     map[string][]hashRow
+	hash     *hashTable
 }
+
+// usedCols marks the columns to read (up to the last one of them). The rows
+// are stored in env.row from offset on, where the next one replaces them.
+type usedCols struct {
+	want   []bool
+	offset int
+}
+
+// hashTable holds the rows of a table by the value of a column. Rows with
+// the same value are chained in the order they were added.
+type hashTable struct {
+	keys   map[string]int32 // position in chains
+	chains []hashChain
+	rows   []hashRow
+	free   []any  // the rest of a block of memory for rows
+	key    []byte // reused for the key of a value
+}
+
+type hashChain struct{ first, last int32 }
 
 type hashRow struct {
 	rowid int64
 	row   []any
+	next  int32 // position of the next row + 1
+}
+
+func (h *hashTable) add(v any, rowid int64, row []any) {
+	n := int32(len(h.rows))
+	h.rows = append(h.rows, hashRow{rowid: rowid, row: row})
+	h.key = value.AppendEqualKey(h.key[:0], v)
+	if i, ok := h.keys[string(h.key)]; ok {
+		c := &h.chains[i]
+		h.rows[c.last].next = n + 1
+		c.last = n
+		return
+	}
+	h.keys[string(h.key)] = int32(len(h.chains))
+	h.chains = append(h.chains, hashChain{n, n})
+}
+
+// clone copies a row into the table's memory.
+func (h *hashTable) clone(row []any) []any {
+	n := len(row)
+	if len(h.free) < n {
+		h.free = make([]any, max(n, min(64*n, 4096)))
+	}
+	out := h.free[:n:n]
+	h.free = h.free[n:]
+	copy(out, row)
+	return out
 }
 
 // level is one table in a FROM/JOIN chain.
@@ -724,13 +773,14 @@ func rangeBound(v any, t value.Type, lower bool, inc bool) (any, bool, bool) {
 }
 
 // scan feeds every row located by acc to fn. fn returns false to stop.
+// With acc.cols, the row is only valid during the call.
 func (x *execCtx) scan(t *Table, acc *access, e *env, visit func(rowid int64, row []any) (bool, error)) error {
 	// emit visits the row with the given rowid, if it exists.
 	emit := func(rowid int64) (bool, error) {
 		if err := x.tick(); err != nil {
 			return false, err
 		}
-		row, ok, err := x.getRow(t, rowid)
+		row, ok, err := x.getCols(t, rowid, acc.cols, e)
 		if err != nil || !ok {
 			return err == nil, err
 		}
@@ -750,7 +800,7 @@ func (x *execCtx) scan(t *Table, acc *access, e *env, visit func(rowid int64, ro
 		if err := x.tick(); err != nil {
 			return err
 		}
-		row, found, err := x.getRow(t, k.(int64))
+		row, found, err := x.getCols(t, k.(int64), acc.cols, e)
 		if err != nil || !found {
 			return err
 		}
@@ -820,7 +870,7 @@ func (x *execCtx) scan(t *Table, acc *access, e *env, visit func(rowid int64, ro
 		if !ok {
 			from, to = store.MinRowid, store.MaxRowid // not a number: filters decide
 		}
-		return x.scanRows(t, from, to, acc.reverse, visit)
+		return x.scanCols(t, from, to, acc.reverse, acc.cols, e, visit)
 	case accUnion:
 		return x.scanUnion(t, acc, e, visit)
 	case accRowidRange:
@@ -861,24 +911,66 @@ func (x *execCtx) scan(t *Table, acc *access, e *env, visit func(rowid int64, ro
 				}
 			}
 		}
-		return x.scanRows(t, lo, hi, acc.reverse, visit)
+		return x.scanCols(t, lo, hi, acc.reverse, acc.cols, e, visit)
 	}
-	return x.scanRows(t, store.MinRowid, store.MaxRowid, acc.reverse, visit)
+	return x.scanCols(t, store.MinRowid, store.MaxRowid, acc.reverse, acc.cols, e, visit)
+}
+
+// getCols returns the columns cols of a row, stored in e.
+func (x *execCtx) getCols(t *Table, rowid int64, cols *usedCols, e *env) ([]any, bool, error) {
+	if cols != nil {
+		if r, ok := x.rows(t).(store.ColumnReader); ok {
+			row := e.row[cols.offset : cols.offset+len(t.Columns)]
+			n, ok, err := r.GetCols(rowid, row, cols.want)
+			if err != nil || !ok {
+				return nil, false, err
+			}
+			padCols(t, row, n)
+			return row, true, nil
+		}
+	}
+	return x.getRow(t, rowid)
+}
+
+// scanCols is scanRows for the columns cols of the rows, stored in e.
+func (x *execCtx) scanCols(t *Table, lo, hi int64, desc bool, cols *usedCols, e *env, visit func(rowid int64, row []any) (bool, error)) error {
+	if cols != nil {
+		if r, ok := x.rows(t).(store.ColumnReader); ok {
+			row := e.row[cols.offset : cols.offset+len(t.Columns)]
+			return r.ScanCols(lo, hi, desc, row, cols.want, func(rowid int64, n int) (bool, error) {
+				if err := x.tick(); err != nil {
+					return false, err
+				}
+				padCols(t, row, n)
+				return visit(rowid, row)
+			})
+		}
+	}
+	return x.scanRows(t, lo, hi, desc, visit)
+}
+
+// padCols is padRow for a row stored in place that had n columns.
+func padCols(t *Table, row []any, n int) {
+	for ; n < len(row); n++ {
+		row[n] = t.Columns[n].defConst
+	}
 }
 
 // scanHash probes the level's hash table (built on first use).
 func (x *execCtx) scanHash(l *level, e *env, visit func(rowid int64, row []any) (bool, error)) error {
 	acc := l.acc
 	if acc.hash == nil {
-		acc.hash = map[string][]hashRow{}
+		acc.hash = &hashTable{keys: map[string]int32{}}
 		add := func(rowid int64, row []any) (bool, error) {
 			k := any(rowid)
 			if acc.hashCol >= 0 {
 				k = row[acc.hashCol]
 			}
 			if k = acc.hashConv.of(k); k != nil {
-				key := string(numKey(k))
-				acc.hash[key] = append(acc.hash[key], hashRow{rowid, row})
+				if acc.cols != nil { // the row is overwritten by the next one
+					row = acc.hash.clone(row[:len(acc.cols.want)])
+				}
+				acc.hash.add(k, rowid, row)
 			}
 			return true, nil
 		}
@@ -890,7 +982,7 @@ func (x *execCtx) scanHash(l *level, e *env, visit func(rowid int64, row []any) 
 				}
 			}
 		} else {
-			err = x.scan(l.t, &access{kind: accFull}, e, add)
+			err = x.scan(l.t, &access{kind: accFull, cols: acc.cols}, e, add)
 		}
 		if err != nil {
 			acc.hash = nil
@@ -901,10 +993,18 @@ func (x *execCtx) scanHash(l *level, e *env, visit func(rowid int64, row []any) 
 	if err != nil || v == nil {
 		return err
 	}
-	for _, hr := range acc.hash[string(numKey(v))] {
+	h := acc.hash
+	h.key = value.AppendEqualKey(h.key[:0], v)
+	i, ok := h.keys[string(h.key)]
+	if !ok {
+		return nil
+	}
+	for n := h.chains[i].first + 1; n > 0; {
+		hr := &h.rows[n-1]
 		if cont, err := visit(hr.rowid, hr.row); err != nil || !cont {
 			return err
 		}
+		n = hr.next
 	}
 	return nil
 }
@@ -915,6 +1015,9 @@ func (x *execCtx) scanUnion(t *Table, acc *access, e *env, visit func(rowid int6
 	rows := map[int64][]any{}
 	for _, sub := range acc.subs {
 		err := x.scan(t, sub, e, func(rowid int64, row []any) (bool, error) {
+			if sub.cols != nil {
+				row = append([]any(nil), row...)
+			}
 			rows[rowid] = row
 			return true, nil
 		})
@@ -1244,8 +1347,8 @@ func (o *keyOrder) flush() (bool, error) {
 			entries = append(entries, entry{o.ix.fullKey(row), id})
 		}
 	}
-	sort.SliceStable(entries, func(i, j int) bool {
-		c := bytes.Compare(entries[i].key, entries[j].key)
+	sortStable(entries, func(a, b entry) bool {
+		c := bytes.Compare(a.key, b.key)
 		if o.desc {
 			return c > 0
 		}

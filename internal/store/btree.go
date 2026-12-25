@@ -1,8 +1,6 @@
 package store
 
 import (
-	"bytes"
-
 	"github.com/knoxxr/bangdb/internal/btree"
 	"github.com/knoxxr/bangdb/internal/pager"
 	"github.com/knoxxr/bangdb/internal/value"
@@ -33,6 +31,15 @@ func (s *rowStore) Get(rowid int64) ([]any, bool, error) {
 	return row, err == nil, err
 }
 
+func (s *rowStore) GetCols(rowid int64, dst []any, want []bool) (int, bool, error) {
+	data, ok, err := s.t.Get(value.EncodeRowID(rowid))
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	n, err := value.DecodeCols(dst, data, want)
+	return n, err == nil, err
+}
+
 func (s *rowStore) Put(rowid int64, row []any) error {
 	return s.t.Put(value.EncodeRowID(rowid), value.EncodeRow(row))
 }
@@ -42,33 +49,57 @@ func (s *rowStore) Delete(rowid int64) (bool, error) {
 }
 
 func (s *rowStore) Scan(lo, hi int64, desc bool, fn func(int64, []any) (bool, error)) error {
-	if lo > hi {
-		return nil
-	}
-	loKey, hiKey := value.EncodeRowID(lo), value.EncodeRowID(hi)
-	visit := func(key []byte, val func() ([]byte, error)) (bool, error) {
-		data, err := val()
-		if err != nil {
-			return false, err
-		}
+	return s.scan(lo, hi, desc, func(rowid int64, data []byte) (bool, error) {
 		row, err := value.DecodeRow(data)
 		if err != nil {
 			return false, err
 		}
-		return fn(value.DecodeRowID(key), row)
+		return fn(rowid, row)
+	})
+}
+
+func (s *rowStore) ScanCols(lo, hi int64, desc bool, dst []any, want []bool, fn func(int64, int) (bool, error)) error {
+	return s.scan(lo, hi, desc, func(rowid int64, data []byte) (bool, error) {
+		n, err := value.DecodeCols(dst, data, want)
+		if err != nil {
+			return false, err
+		}
+		return fn(rowid, n)
+	})
+}
+
+func (s *rowStore) scan(lo, hi int64, desc bool, visit func(rowid int64, data []byte) (bool, error)) error {
+	if lo > hi {
+		return nil
 	}
 	if desc {
-		c := s.t.SeekReverse(hiKey)
-		for ; c.Valid() && bytes.Compare(c.Key(), loKey) >= 0; c.Prev() {
-			if cont, err := visit(c.Key(), c.Value); err != nil || !cont {
+		c := s.t.SeekReverse(value.EncodeRowID(hi))
+		for ; c.Valid(); c.Prev() {
+			rowid := value.DecodeRowID(c.Key())
+			if rowid < lo {
+				return nil
+			}
+			data, err := c.Value()
+			if err != nil {
+				return err
+			}
+			if cont, err := visit(rowid, data); err != nil || !cont {
 				return err
 			}
 		}
 		return c.Err()
 	}
-	c := s.t.Seek(loKey)
-	for ; c.Valid() && bytes.Compare(c.Key(), hiKey) <= 0; c.Next() {
-		if cont, err := visit(c.Key(), c.Value); err != nil || !cont {
+	c := s.t.Seek(value.EncodeRowID(lo))
+	for ; c.Valid(); c.Next() {
+		rowid := value.DecodeRowID(c.Key())
+		if rowid > hi {
+			return nil
+		}
+		data, err := c.Value()
+		if err != nil {
+			return err
+		}
+		if cont, err := visit(rowid, data); err != nil || !cont {
 			return err
 		}
 	}

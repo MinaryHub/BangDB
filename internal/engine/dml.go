@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/knoxxr/bangdb/internal/sql"
@@ -761,7 +760,7 @@ func (x *execCtx) collect(q changeQuery) ([]target, error) {
 		for i := range perm {
 			perm[i] = i
 		}
-		sort.SliceStable(perm, func(i, j int) bool { return compareKeys(order, keys[perm[i]], keys[perm[j]]) < 0 })
+		sortStable(perm, func(a, b int) bool { return compareKeys(order, keys[a], keys[b]) < 0 })
 		sorted := make([]target, len(out))
 		for i, k := range perm {
 			sorted[i] = out[k]

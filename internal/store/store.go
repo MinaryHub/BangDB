@@ -158,6 +158,17 @@ type ConfigurableKind interface {
 	OpenConfigured(v *pager.View, root uint32, cfg any) TableStore
 }
 
+// ColumnReader is a table store that can read some columns of its rows,
+// without the cost of the others.
+type ColumnReader interface {
+	// GetCols is Get for the columns marked in want, which are stored in
+	// dst; want may be shorter than dst. n is the number of columns that the
+	// stored row has.
+	GetCols(rowid int64, dst []any, want []bool) (n int, ok bool, err error)
+	// ScanCols is Scan in the same way: every row is stored in dst.
+	ScanCols(lo, hi int64, desc bool, dst []any, want []bool, fn func(rowid int64, n int) (bool, error)) error
+}
+
 // RowidAssigner is a table store that chooses the rowid of new rows (from
 // their values) instead of taking the next free one.
 type RowidAssigner interface {

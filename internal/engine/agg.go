@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"strings"
 
 	"github.com/knoxxr/bangdb/internal/sql"
@@ -266,7 +265,7 @@ func (st *aggState) result() (any, error) {
 		return st.acc.result()
 	}
 	items := append([]outRow(nil), st.items...)
-	sort.SliceStable(items, func(i, j int) bool { return compareKeys(st.spec.order, items[i].keys, items[j].keys) < 0 })
+	sortStable(items, func(a, b outRow) bool { return compareKeys(st.spec.order, a.keys, b.keys) < 0 })
 	acc := st.spec.info.start(st.spec)
 	for _, it := range items {
 		if err := acc.step(it.vals); err != nil {
@@ -646,7 +645,7 @@ func (a *quantileAcc) result() (any, error) {
 		return nil, nil
 	}
 	v := append([]any(nil), a.vals...)
-	sort.SliceStable(v, func(i, j int) bool { return value.Compare(v[i], v[j]) < 0 })
+	sortStable(v, func(a, b any) bool { return value.Compare(a, b) < 0 })
 	if a.name == "PERCENTILE_DISC" {
 		// The first value whose cumulative share reaches the fraction.
 		i := int(math.Ceil(a.frac*float64(len(v)))) - 1

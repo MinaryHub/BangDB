@@ -647,7 +647,7 @@ func (j *joiner) unmatched(li int) error {
 		j.clear(i)
 	}
 	e, l := j.e, *j.levels[li]
-	l.acc = &access{kind: accFull}
+	l.acc = &access{kind: accFull, cols: l.acc.cols}
 	return j.x.scanLevel(&l, e, func(rowid int64, row []any) (bool, error) {
 		if j.matched[li][rowid] {
 			return true, nil

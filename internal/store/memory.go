@@ -69,6 +69,15 @@ func (s memTable) Get(rowid int64) ([]any, bool, error) {
 	return row, err == nil, err
 }
 
+func (s memTable) GetCols(rowid int64, dst []any, want []bool) (int, bool, error) {
+	data, ok := s.tree().Get(rowid)
+	if !ok {
+		return 0, false, nil
+	}
+	n, err := value.DecodeCols(dst, data, want)
+	return n, err == nil, err
+}
+
 func (s memTable) Put(rowid int64, row []any) error {
 	s.set(s.tree().Put(s.v.Token(), rowid, value.EncodeRow(row)))
 	return nil
@@ -83,20 +92,32 @@ func (s memTable) Delete(rowid int64) (bool, error) {
 }
 
 func (s memTable) Scan(lo, hi int64, desc bool, fn func(int64, []any) (bool, error)) error {
+	return s.scan(lo, hi, desc, func(rowid int64, data []byte) (bool, error) {
+		return fn(rowid, must(value.DecodeRow(data)))
+	})
+}
+
+func (s memTable) ScanCols(lo, hi int64, desc bool, dst []any, want []bool, fn func(int64, int) (bool, error)) error {
+	return s.scan(lo, hi, desc, func(rowid int64, data []byte) (bool, error) {
+		return fn(rowid, must(value.DecodeCols(dst, data, want)))
+	})
+}
+
+func (s memTable) scan(lo, hi int64, desc bool, visit func(rowid int64, data []byte) (bool, error)) error {
 	if lo > hi {
 		return nil
 	}
 	t := s.tree()
 	if desc {
 		for it := t.SeekReverse(hi); it.Valid() && it.Key() >= lo; it.Next() {
-			if cont, err := fn(it.Key(), must(value.DecodeRow(it.Value()))); err != nil || !cont {
+			if cont, err := visit(it.Key(), it.Value()); err != nil || !cont {
 				return err
 			}
 		}
 		return nil
 	}
 	for it := t.Seek(lo); it.Valid() && it.Key() <= hi; it.Next() {
-		if cont, err := fn(it.Key(), must(value.DecodeRow(it.Value()))); err != nil || !cont {
+		if cont, err := visit(it.Key(), it.Value()); err != nil || !cont {
 			return err
 		}
 	}
@@ -110,11 +131,11 @@ func (s memTable) Last() (int64, bool, error) {
 
 func (s memTable) EstimateRows() (int64, error) { return int64(s.tree().Len()), nil }
 
-func must(row []any, err error) []any {
+func must[T any](v T, err error) T {
 	if err != nil {
 		panic(err) // rows are encoded by Put
 	}
-	return row
+	return v
 }
 
 type keyTree = memtree.Tree[[]byte, struct{}]
