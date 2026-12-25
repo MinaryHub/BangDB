@@ -554,6 +554,8 @@ INSERT INTO emp (dept_id, email, salary) VALUES (1, 'kim@example.com', 100)
 - `UPDATE`·`DELETE`는 행 번호 순서로 바꿈(SQLite는 고른 인덱스의 순서). 고유 키를 옮기는 `UPDATE`(`SET n = n + 1`)의 성공 여부가 인덱스 선택에 따라 달라지지 않음
 - `INSERT OR FAIL`이 중간에 실패하면 실패한 행은 번호를 쓰지 않지만, 앞서 들어간 행의 `AUTOINCREMENT` 번호는 기록함(SQLite는 그 번호를 다시 쓸 수 있음)
 - 별칭 없이 `FROM main.t, temp.t`처럼 이름이 같은 테이블을 함께 쓸 수 없음(별칭을 붙이면 됨). 복제본에서는 TEMP 테이블을 만들 수 없음
+- 큰따옴표는 항상 이름(SQLite는 그런 컬럼이 없으면 `"abc"`를 문자열로 읽어 오타를 놓침). 괄호 조인의 `USING` 컬럼이 다시 겹치는 `SELECT *`는 SQLite에서는 모호하다는 오류이고 여기서는 결과를 냄
+- `main` 테이블에 만든 TEMP 트리거는 나중에 같은 이름의 TEMP 테이블이 생겨도 원래 테이블에 남음(SQLite는 이름 변경 뒤 TEMP 테이블에 다시 연결함)
 - `LIKE`, `lower`/`upper`, `NOCASE`는 영어가 아닌 글자의 대소문자도 구별 없이 다룸(`'É' LIKE 'é'`는 참, SQLite는 ASCII만)
 - `%`는 실수도 나머지를 계산(`7.9 % 3`은 1.9, SQLite는 1.0). `strftime`의 모르는 형식은 `NULL`이 아니라 오류. `round(1234.5, -2)`는 1200(SQLite는 음수 자릿수를 0으로 봄)
 - `ALTER TABLE … RENAME`은 뷰와 트리거의 이름도 바꿈. 무엇을 가리키는지 확실하지 않으면(다른 테이블에도 같은 컬럼이 있는 경우 등) 아무것도 바꾸지 않고 오류를 냄

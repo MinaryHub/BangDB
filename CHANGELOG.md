@@ -69,7 +69,7 @@
 검증
 
 - `testdata/sqldiff`: 기대값을 SQLite가 계산한 SQL 파일(`TestSQLDiff`, `scripts/sqldiff.py`). 무작위로 만든 질의 2만여 개를 SQLite와 비교하며 찾은 차이를 고침
-- 트랜잭션·세이브포인트·외래 키·트리거·스키마 변경을 섞은 무작위 시나리오 1만여 개(문장 100만여 개, TEMP 객체와 충돌 처리 포함)를 SQLite와 한 문장씩 비교해 차이가 없음을 확인. 그중 일부는 `testdata/sqldiff/scenario.txt`에 남김
+- 트랜잭션·세이브포인트·외래 키·트리거·스키마 변경을 섞은 무작위 시나리오 1만여 개(문장 100만여 개, TEMP 객체와 충돌 처리 포함)를 SQLite와 한 문장씩 비교하며 찾은 차이를 고침. 남은 차이는 README의 "SQLite와 다른 점"에 정리. 그중 일부는 `testdata/sqldiff/scenario.txt`에 남김
 
 ### 온톨로지, CTE, 셸
 
