@@ -18,7 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"sync"
 
 	"github.com/knoxxr/bangdb/internal/pager"
@@ -117,18 +116,6 @@ func Lookup(name string) (Kind, error) {
 		return nil, fmt.Errorf("bangdb: %w %q", ErrUnknownKind, name)
 	}
 	return k, nil
-}
-
-// Kinds returns the registered kind names, sorted.
-func Kinds() []string {
-	mu.RLock()
-	defer mu.RUnlock()
-	var out []string
-	for n := range kinds {
-		out = append(out, n)
-	}
-	sort.Strings(out)
-	return out
 }
 
 // ---- optional capabilities ----

@@ -233,3 +233,132 @@ NULL | 1 | NULL | NULL | NULL
 2 | 20
 3 | 10
 4 | 'four'
+# USING on both sides of parenthesised joins.
+# new database
+> CREATE TABLE a (id INTEGER PRIMARY KEY, k INT, s TEXT)
+> CREATE TABLE b (k INT, id INT, v TEXT)
+> CREATE TABLE c (k INT, w TEXT)
+> CREATE TABLE d (k INT, y TEXT)
+> INSERT INTO a VALUES (1, 10, 'x'), (2, 20, 'Y'), (3, NULL, 'z'), (4, 40, 'q')
+> INSERT INTO b VALUES (10, 1, 'b1'), (30, 2, 'b2'), (NULL, 3, 'b3')
+> INSERT INTO c VALUES (10, 'c1'), (30, 'c3'), (40, 'c4')
+> INSERT INTO d VALUES (10, 'd1'), (20, 'd2'), (50, 'd4')
+> SELECT * FROM a JOIN (b FULL JOIN c USING (k)) USING (k) ORDER BY 1, 2, 3, 4, 5, 6
+1 | 10 | 'x' | 1 | 'b1' | 'c1'
+4 | 40 | 'q' | NULL | NULL | 'c4'
+> SELECT a.id, w FROM a JOIN (b FULL JOIN c USING (k)) ON a.k = c.k ORDER BY 1, 2
+1 | 'c1'
+4 | 'c4'
+> SELECT * FROM a JOIN (b JOIN c USING (k)) USING (k) ORDER BY 1, 2, 3, 4, 5, 6
+1 | 10 | 'x' | 1 | 'b1' | 'c1'
+> SELECT * FROM a LEFT JOIN (b LEFT JOIN c USING (k)) USING (k) ORDER BY 1, 2, 3, 4, 5, 6
+1 | 10 | 'x' | 1 | 'b1' | 'c1'
+2 | 20 | 'Y' | NULL | NULL | NULL
+3 | NULL | 'z' | NULL | NULL | NULL
+4 | 40 | 'q' | NULL | NULL | NULL
+> SELECT * FROM a JOIN (b RIGHT JOIN c USING (k)) USING (k) ORDER BY 1, 2, 3, 4, 5, 6
+1 | 10 | 'x' | 1 | 'b1' | 'c1'
+4 | 40 | 'q' | NULL | NULL | 'c4'
+> SELECT k FROM a JOIN (b RIGHT JOIN c USING (k)) USING (k) ORDER BY 1
+10
+40
+> SELECT k, b.k, c.k FROM (b RIGHT JOIN c USING (k)) ORDER BY 1
+10 | 10 | 10
+30 | 30 | 30
+40 | NULL | 40
+> SELECT * FROM (b RIGHT JOIN c USING (k)) ORDER BY 1, 2, 3, 4
+10 | 1 | 'b1' | 'c1'
+30 | 2 | 'b2' | 'c3'
+40 | NULL | NULL | 'c4'
+> SELECT * FROM (b FULL JOIN c USING (k)) JOIN a USING (k) ORDER BY 1, 2, 3, 4
+10 | 1 | 'b1' | 'c1' | 1 | 'x'
+40 | NULL | NULL | 'c4' | 4 | 'q'
+> SELECT * FROM a NATURAL JOIN (b RIGHT JOIN c USING (k)) ORDER BY 1, 2, 3, 4
+1 | 10 | 'x' | 'b1' | 'c1'
+> SELECT * FROM a FULL JOIN (b FULL JOIN c USING (k)) USING (k) ORDER BY 1, 2, 3, 4, 5, 6
+NULL | NULL | NULL | 3 | 'b3' | NULL
+NULL | 30 | NULL | 2 | 'b2' | 'c3'
+1 | 10 | 'x' | 1 | 'b1' | 'c1'
+2 | 20 | 'Y' | NULL | NULL | NULL
+3 | NULL | 'z' | NULL | NULL | NULL
+4 | 40 | 'q' | NULL | NULL | 'c4'
+> SELECT k FROM (a FULL JOIN b USING (k)) FULL JOIN (c FULL JOIN d USING (k)) USING (k) ORDER BY 1
+NULL
+NULL
+10
+20
+30
+40
+50
+> SELECT k, count(*) FROM (a FULL JOIN b USING (k)) FULL JOIN (c FULL JOIN d USING (k)) USING (k) GROUP BY k ORDER BY 1
+NULL | 2
+10 | 1
+20 | 1
+30 | 1
+40 | 1
+50 | 1
+> SELECT * FROM (a FULL JOIN b USING (k)) LEFT JOIN (c FULL JOIN d USING (k)) USING (k) ORDER BY 1, 2, 3, 4, 5
+NULL | NULL | NULL | 3 | 'b3' | NULL | NULL
+NULL | 30 | NULL | 2 | 'b2' | 'c3' | NULL
+1 | 10 | 'x' | 1 | 'b1' | 'c1' | 'd1'
+2 | 20 | 'Y' | NULL | NULL | NULL | 'd2'
+3 | NULL | 'z' | NULL | NULL | NULL | NULL
+4 | 40 | 'q' | NULL | NULL | 'c4' | NULL
+> SELECT * FROM (a FULL JOIN b USING (k)) RIGHT JOIN (c FULL JOIN d USING (k)) USING (k) ORDER BY 1, 2, 3, 4, 5, 6
+NULL | 30 | NULL | 2 | 'b2' | 'c3' | NULL
+NULL | 50 | NULL | NULL | NULL | NULL | 'd4'
+1 | 10 | 'x' | 1 | 'b1' | 'c1' | 'd1'
+2 | 20 | 'Y' | NULL | NULL | NULL | 'd2'
+4 | 40 | 'q' | NULL | NULL | 'c4' | NULL
+> SELECT k FROM (a FULL JOIN b USING (k)) RIGHT JOIN (c FULL JOIN d USING (k)) USING (k) ORDER BY 1
+10
+20
+30
+40
+50
+> SELECT k FROM a LEFT JOIN (c FULL JOIN d USING (k)) USING (k) ORDER BY 1
+NULL
+10
+20
+40
+> SELECT k FROM a LEFT JOIN (c FULL JOIN d USING (k)) USING (k) WHERE k = 40
+40
+> SELECT k FROM a JOIN c USING (k) JOIN (b FULL JOIN d USING (k)) USING (k) ORDER BY 1
+10
+> SELECT * FROM a JOIN (b JOIN (c FULL JOIN d USING (k)) USING (k)) USING (k) ORDER BY 1
+1 | 10 | 'x' | 1 | 'b1' | 'c1' | 'd1'
+> SELECT * FROM a FULL JOIN (b RIGHT JOIN (c FULL JOIN d USING (k)) USING (k)) USING (k) ORDER BY 1, 2, 3, 4, 5, 6
+NULL | 30 | NULL | 2 | 'b2' | 'c3' | NULL
+NULL | 50 | NULL | NULL | NULL | NULL | 'd4'
+1 | 10 | 'x' | 1 | 'b1' | 'c1' | 'd1'
+2 | 20 | 'Y' | NULL | NULL | NULL | 'd2'
+3 | NULL | 'z' | NULL | NULL | NULL | NULL
+4 | 40 | 'q' | NULL | NULL | 'c4' | NULL
+> SELECT k, a.k, b.k FROM a FULL JOIN b USING (k) WHERE k = 30
+30 | NULL | 30
+> SELECT k, a.k, b.k FROM a FULL JOIN b USING (k) WHERE k > 10 ORDER BY k
+20 | 20 | NULL
+30 | NULL | 30
+40 | 40 | NULL
+> SELECT k, a.k, b.k FROM a FULL JOIN b USING (k) ORDER BY k LIMIT 3
+NULL | NULL | NULL
+NULL | NULL | NULL
+10 | 10 | 10
+> SELECT k, a.k, b.k FROM a RIGHT JOIN b USING (k) ORDER BY k
+NULL | NULL | NULL
+10 | 10 | 10
+30 | NULL | 30
+> SELECT k, c.k, b.k FROM c RIGHT JOIN b USING (k) WHERE k + 1 = 11
+10 | 10 | 10
+> SELECT k, c.k, b.k FROM c FULL JOIN b USING (k) WHERE k + 1 = 31 OR k IS NULL ORDER BY 1
+NULL | NULL | NULL
+30 | 30 | 30
+> SELECT k, d.y FROM a FULL JOIN b USING (k) JOIN d ON d.k = k
+error
+> SELECT k, d.y FROM a FULL JOIN b USING (k) LEFT JOIN d USING (k) ORDER BY 1, 2
+NULL | NULL
+NULL | NULL
+10 | 'd1'
+20 | 'd2'
+30 | NULL
+40 | NULL

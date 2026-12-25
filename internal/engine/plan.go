@@ -216,9 +216,11 @@ func maxLevel(e sql.Expr, sc *scope) (int, error) {
 	var err error
 	walk(e, func(n sql.Expr) {
 		if c, ok := n.(*sql.ColumnRef); ok && err == nil {
-			var i int
-			if i, err = sc.resolve(c.Table, c.Name); err == nil {
-				lvl = max(lvl, sc.cols[i].level)
+			var slots []int
+			if slots, err = sc.slotsFor(c); err == nil {
+				for _, i := range slots {
+					lvl = max(lvl, sc.cols[i].level)
+				}
 			} else if sc.isOuter(c.Table, c.Name) {
 				err = nil // a constant for this query
 			}
@@ -286,8 +288,8 @@ func columnOf(e sql.Expr, sc *scope, l *level, li int) (int, bool) {
 	if !ok {
 		return 0, false
 	}
-	i, err := sc.resolve(c.Table, c.Name)
-	if err != nil || sc.cols[i].level != li {
+	i := sc.column(c)
+	if i < 0 || sc.cols[i].level != li {
 		return 0, false
 	}
 	pos := i - l.offset
@@ -668,22 +670,18 @@ func hashAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*ac
 	return nil, nil
 }
 
-func describeOp(col, op string, n int) string {
-	if op == "IN" {
-		return fmt.Sprintf("%s IN (%d values)", col, n)
-	}
-	return col + "=?"
-}
-
 // refsBelow reports whether e only references tables before level li.
 func refsBelow(e sql.Expr, sc *scope, li int) bool {
 	ok := true
 	walk(e, func(n sql.Expr) {
 		switch x := n.(type) {
 		case *sql.ColumnRef:
-			i, err := sc.resolve(x.Table, x.Name)
-			if err != nil && !sc.isOuter(x.Table, x.Name) || err == nil && sc.cols[i].level >= li {
+			slots, err := sc.slotsFor(x)
+			if err != nil && !sc.isOuter(x.Table, x.Name) {
 				ok = false
+			}
+			for _, i := range slots {
+				ok = ok && sc.cols[i].level < li
 			}
 		case *sql.Func:
 			if isAggregateCall(x) || volatileCall(x) {

@@ -85,8 +85,8 @@ func (x *execCtx) planSelect(st *sql.Select) (*selectPlan, error) {
 				}
 				matched = true
 				ref := &sql.ColumnRef{Table: col.table, Name: col.name}
-				if it.StarTable == "" && p.sc.merged[col.name] != nil {
-					ref.Table = "" // the first of the joined columns that is not NULL
+				if slots := p.sc.merged[i]; it.StarTable == "" && slots != nil {
+					ref = slotRef(slots...)
 				}
 				exprs = append(exprs, ref)
 				p.cols = append(p.cols, columnTitle(p.levels, p.sc, i))
@@ -1173,8 +1173,8 @@ func (p *selectPlan) useScanOrder(st *sql.Select) bool {
 			dirs = append(dirs, o.Desc)
 			continue
 		}
-		idx, err := p.sc.resolve(ref.Table, ref.Name)
-		if err != nil || p.sc.cols[idx].level != 0 {
+		idx := p.sc.column(ref)
+		if idx < 0 || p.sc.cols[idx].level != 0 {
 			return false
 		}
 		col := idx - l.offset

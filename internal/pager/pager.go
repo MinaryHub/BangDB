@@ -484,9 +484,6 @@ func scanWAL(r io.ReaderAt, size int64, fn func(seq uint64, frames []walFrame) b
 	}
 }
 
-// InMemory reports whether the pager has no backing file.
-func (p *Pager) InMemory() bool { return p.file == nil }
-
 // Close checkpoints everything (if no snapshot is open) and releases the
 // files.
 func (p *Pager) Close() error {

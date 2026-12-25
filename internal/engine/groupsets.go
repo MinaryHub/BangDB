@@ -47,19 +47,8 @@ func (g *grouping) text(e sql.Expr) string {
 }
 
 func (g *grouping) columnSlots(r *sql.ColumnRef) []int {
-	if slots := slotsOf(r.Name); slots != nil {
-		return slots
-	}
-	i, err := g.sc.resolve(r.Table, r.Name)
-	if err != nil {
-		return nil
-	}
-	if r.Table == "" {
-		if slots := g.sc.merged[strings.ToLower(r.Name)]; slots != nil {
-			return slots
-		}
-	}
-	return []int{i}
+	slots, _ := g.sc.slotsFor(r)
+	return slots
 }
 
 // newGrouping prepares the terms of a GROUP BY clause, in which ordinals and

@@ -170,8 +170,8 @@ func keyExprOf(e sql.Expr, sc *scope, l *level, li int) (int, bool) {
 		return 0, false
 	}
 	text := sql.FormatExprCols(e, func(r *sql.ColumnRef) string {
-		i, err := sc.resolve(r.Table, r.Name)
-		if err != nil || sc.cols[i].level != li || i-l.offset >= len(l.t.Columns) {
+		i := sc.column(r)
+		if i < 0 || sc.cols[i].level != li || i-l.offset >= len(l.t.Columns) {
 			ok = false
 			return ""
 		}

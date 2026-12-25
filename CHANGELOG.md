@@ -19,6 +19,7 @@
 - **충돌 처리**: `INSERT`/`UPDATE OR FAIL`·`OR ROLLBACK`·`OR ABORT`, 제약에 붙이는 `ON CONFLICT`(`UNIQUE ON CONFLICT REPLACE`, `NOT NULL ON CONFLICT IGNORE`, 기본 키 포함), `RAISE(FAIL)`·`RAISE(ROLLBACK)`. 우선순위와 여러 제약을 함께 어길 때의 순서도 SQLite와 같음
 - **TEMP**: `CREATE TEMP TABLE/VIEW/TRIGGER`와 `main.`·`temp.` 이름. 연결마다 따로 있고 메모리에만 두며, 트랜잭션·세이브포인트에 함께 들어감. `sqlite_temp_schema`, `PRAGMA temp.…`
 - **JSONB**: `jsonb()`, `jsonb_extract/array/object/set/insert/replace/remove/patch/array_insert`, `jsonb_group_array/object`, `jsonb_each/tree`. SQLite의 바이너리 형식 그대로라 파일을 주고받을 수 있고, 모든 JSON 함수가 JSONB도 받음. `json_valid(x, 플래그)`
+- **JSON5**: 모든 JSON 함수가 JSON5 텍스트를 받음(따옴표 없는 이름, 작은따옴표, 끝 쉼표, 주석, `0x1F`·`.5`·`Infinity` 등). 결과는 일반 JSON으로 씀. `json_valid(x)`는 그대로 엄격하고 `json_valid(x, 2)`가 JSON5를 인정. JSON 텍스트의 중첩은 JSONB·SQLite처럼 1,000단계까지
 - **`VACUUM INTO '파일'`**, `DB.VacuumInto`. `PRAGMA application_id`, `unistr`, `unistr_quote`, `sqlite_compileoption_used/get`
 - **스키마**: 지연 외래 키(`DEFERRABLE INITIALLY DEFERRED`, `PRAGMA defer_foreign_keys`), `ON DELETE/UPDATE SET DEFAULT`, `INSTEAD OF` 트리거, 인덱스 컬럼별 `COLLATE`, 다른 생성 컬럼을 참조하는 생성 컬럼, `ALTER TABLE ADD COLUMN`에 `CHECK`/`REFERENCES`/생성 컬럼, `ALTER COLUMN … SET/DROP DEFAULT`, `SET/DROP NOT NULL`
 - 테이블·컬럼 이름을 바꾸면 **뷰와 트리거의 SQL도 함께 바뀜**. 확실하지 않으면 오류를 내고 아무것도 바꾸지 않음. 뷰나 트리거가 쓰는 컬럼의 `DROP COLUMN`도 거부
@@ -54,6 +55,7 @@
 - **적용되지 않던 `UNIQUE`**: `a INT UNIQUE … PRIMARY KEY (a, b)`처럼 복합 기본 키의 첫 컬럼에 붙은 `UNIQUE`(기본 키가 아닌 컬럼도 인덱스 이름이 겹치면 해당. 예: `UNIQUE (a, b)`와 컬럼 `a_b`)가 오류 없이 무시되었음. 이전 버전에서 만든 테이블은 `PRAGMA integrity_check`가 알려 주고, `REINDEX 테이블`이 제약을 살림(중복된 값이 있으면 먼저 정리해야 함)
 - **부모 없는 외래 키**: `SET DEFAULT`의 기본값이 지금 지우거나 바꾸는 키와 같으면 부모가 없는 참조가 남았음. 이제 문장이 실패함. 이전 데이터는 `PRAGMA foreign_key_check`로 확인
 - `WHERE x IS NOT NULL` 부분 인덱스가 있고 `x NOT IN (SELECT …)`의 서브쿼리가 비었을 때, `x`가 `NULL`인 행이 결과에서 빠지던 문제
+- `a JOIN (b FULL JOIN c USING (k)) USING (k)`처럼 괄호 안팎에서 같은 컬럼으로 `USING`을 쓰고 안쪽이 `RIGHT`·`FULL JOIN`이면 조인 조건이 사라지던 문제(이 단계에서 추가한 기능의 결함)
 - `ROLLBACK TO`나 실패한 `ALTER TABLE … RENAME` 뒤에 지연 외래 키 검사가 빠질 수 있던 문제
 - 테이블이 지워진 뷰가 있는 덤프를 가져올 수 없던 문제(그 뷰는 건너뛰고 `Skipped`에 표시), `UPDATE OF`나 `NEW`/`OLD`로 트리거가 쓰는 컬럼을 지울 수 있던 문제
 
@@ -61,6 +63,7 @@
 
 - 질의가 쓰는 컬럼만 저장된 행에서 읽음: 전체 스캔과 필터 1.2~2.5배, `UPDATE`·UPSERT 약 2배 빠름
 - `x IN (SELECT …)`이 값마다 인덱스나 행 번호를 찾음(지금까지는 전체 스캔). 서브쿼리가 있는 조건도 필요한 테이블을 읽은 직후에 평가함(지금까지는 조인이 끝난 뒤)
+- JSON 텍스트를 1.6배 빠르게 읽음
 - 정렬을 병합 정렬로 바꾸고(`ORDER BY` 1.5배), 윈도우 함수는 파티션을 해시로 나눔(2배), 해시 조인 테이블의 할당을 줄임(1.6배). `strftime` 등 날짜 함수 3.5배
 
 검증

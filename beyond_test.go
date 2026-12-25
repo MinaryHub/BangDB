@@ -249,3 +249,23 @@ func TestMutualRecursion(t *testing.T) {
 	mustFail(t, db, `WITH a AS (SELECT 1 x EXCEPT SELECT x FROM c), c AS (SELECT x FROM a) SELECT * FROM a`, "not EXCEPT")
 	mustFail(t, db, `WITH a AS (SELECT 1 x UNION SELECT * FROM c), c AS (SELECT * FROM a UNION ALL SELECT 7, 'z') SELECT x, y FROM c`, "columns")
 }
+
+// TestStringFunctionsBeyondSQLite covers functions that SQLite lacks, so that
+// testdata/sqldiff cannot.
+func TestStringFunctionsBeyondSQLite(t *testing.T) {
+	db := open(t)
+	for q, want := range map[string]string{
+		`starts_with('hello', 'he'), starts_with('hello', ''), starts_with('hello', 'x'), starts_with(NULL, 'x')`:                      "1|1|0|NULL",
+		`split_part('a,b,c', ',', 2), split_part('a,b,c', ',', -1), split_part('a,b,c', ',', 9), split_part('abc', '', 1)`:             "b|c||abc",
+		`split_part('a--b', '--', 1), split_part('', ',', 1), split_part(NULL, ',', 1)`:                                                "a||NULL",
+		`regexp_replace('a1b22', '[0-9]+', '#'), regexp_replace('john smith', '(\w+) (\w+)', '$2 $1'), regexp_replace(NULL, 'a', 'b')`: "a#b#|smith john|NULL",
+		`regexp_substr('tel 010-1234', '[0-9]+-[0-9]+'), regexp_substr('abc', '[0-9]'), regexp_like('abc', 'B')`:                       "010-1234|NULL|0",
+		`repeat('ab', 3), repeat('ab', -1), reverse('héllo'), lpad('7', 3, '0'), rpad('ab', 5, 'xy'), lpad('abcdef', 3)`:               "ababab||olléh|007|abxyx|abc",
+		`left('hello', 2), right('hello', 2), left('hello', -2), right('hello', -2)`:                                                   "he|lo|hel|llo",
+		`md5('abc'), sha1('abc')`: "900150983cd24fb0d6963f7d28e17f72|a9993e364706816aba3e25717850c26c9cd0d89d",
+	} {
+		expect(t, db, "SELECT "+q, want)
+	}
+	mustFail(t, db, `SELECT split_part('a,b', ',', 0)`, "split_part")
+	mustFail(t, db, `SELECT regexp_replace('abc', '(', 'x')`, "invalid regular expression")
+}

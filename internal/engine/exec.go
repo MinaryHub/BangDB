@@ -327,14 +327,6 @@ func padRow(t *Table, row []any) []any {
 	return row
 }
 
-func (x *execCtx) decodeRow(t *Table, data []byte) ([]any, error) {
-	row, err := value.DecodeRow(data)
-	if err != nil {
-		return nil, err
-	}
-	return padRow(t, row), nil
-}
-
 func (x *execCtx) getRow(t *Table, rowid int64) ([]any, bool, error) {
 	row, ok, err := x.rows(t).Get(rowid)
 	if err != nil || !ok {

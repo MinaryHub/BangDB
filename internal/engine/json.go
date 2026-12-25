@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -40,62 +39,6 @@ func (o *jsonObj) index(k string) int {
 }
 
 var errMalformedJSON = errors.New("bangdb: malformed JSON")
-
-func parseJSON(s string) (any, error) {
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
-	v, err := decodeJSON(dec)
-	if err != nil {
-		return nil, errMalformedJSON
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, errMalformedJSON
-	}
-	return v, nil
-}
-
-func decodeJSON(dec *json.Decoder) (any, error) {
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	switch t := tok.(type) {
-	case json.Delim:
-		switch t {
-		case '[':
-			arr := []any{}
-			for dec.More() {
-				v, err := decodeJSON(dec)
-				if err != nil {
-					return nil, err
-				}
-				arr = append(arr, v)
-			}
-			_, err := dec.Token()
-			return arr, err
-		case '{':
-			obj := &jsonObj{}
-			for dec.More() {
-				kt, err := dec.Token()
-				if err != nil {
-					return nil, err
-				}
-				k, _ := kt.(string)
-				v, err := decodeJSON(dec)
-				if err != nil {
-					return nil, err
-				}
-				// Repeated labels are kept, as in SQLite: lookups find the first.
-				obj.keys, obj.vals = append(obj.keys, k), append(obj.vals, v)
-			}
-			_, err := dec.Token()
-			return obj, err
-		}
-		return nil, errMalformedJSON
-	default:
-		return t, nil // nil, bool, json.Number, string
-	}
-}
 
 func writeJSON(b *strings.Builder, v any) {
 	switch x := v.(type) {
@@ -567,8 +510,14 @@ func fnJSON(a []any) (any, error) {
 	return jsonString(doc), nil
 }
 
+// validJSONText checks a text for json_valid().
+func validJSONText(s string, flags int64) any {
+	_, extended, bad := scanJSON(s)
+	return boolVal(bad < 0 && (flags&2 != 0 || flags&1 != 0 && !extended))
+}
+
 // fnJSONValid is json_valid(x [, flags]). The flags say what is valid: 1 is
-// JSON text, 2 JSON5 text (strict JSON here), 4 and 8 are JSONB.
+// JSON text, 2 JSON5 text, 4 and 8 are JSONB.
 func fnJSONValid(a []any) (any, error) {
 	flags := int64(1)
 	if len(a) == 2 {
@@ -582,8 +531,7 @@ func fnJSONValid(a []any) (any, error) {
 		if _, ok := decodeJSONB(x); ok {
 			return boolVal(flags&12 != 0), nil
 		}
-		_, err := parseJSON(string(x))
-		return boolVal(err == nil && flags&3 != 0), nil
+		return validJSONText(string(x), flags), nil
 	}
 	if flags&3 == 0 && a[0] != nil {
 		return int64(0), nil
@@ -592,8 +540,7 @@ func fnJSONValid(a []any) (any, error) {
 	case nil:
 		return nil, nil
 	case string:
-		_, err := parseJSON(x)
-		return boolVal(err == nil), nil
+		return validJSONText(x, flags), nil
 	case jsonText:
 		return int64(1), nil
 	case int64, float64:
@@ -911,15 +858,9 @@ func fnJSONErrorPosition(a []any) (any, error) {
 		}
 		s = string(x)
 	}
-	var raw json.RawMessage
-	err := json.Unmarshal([]byte(s), &raw)
-	if err == nil {
+	_, _, bad := scanJSON(s)
+	if bad < 0 {
 		return int64(0), nil
 	}
-	pos := len(s) + 1 // the text ends too early
-	var se *json.SyntaxError
-	if errors.As(err, &se) && se.Offset > 0 && se.Error() != "unexpected end of JSON input" {
-		pos = int(se.Offset)
-	}
-	return int64(utf8.RuneCountInString(s[:pos-1]) + 1), nil
+	return int64(utf8.RuneCountInString(s[:bad]) + 1), nil
 }

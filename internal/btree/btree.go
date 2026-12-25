@@ -331,16 +331,6 @@ func (t *Tree) Get(key []byte) ([]byte, bool, error) {
 	return v, err == nil, err
 }
 
-// Has reports whether key exists.
-func (t *Tree) Has(key []byte) (bool, error) {
-	_, n, err := t.findLeaf(key)
-	if err != nil {
-		return false, err
-	}
-	_, ok := leafIndex(n, key)
-	return ok, nil
-}
-
 func (t *Tree) readValue(v value) ([]byte, error) {
 	if !v.overflow {
 		return v.inline, nil

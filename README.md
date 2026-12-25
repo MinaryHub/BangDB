@@ -24,7 +24,7 @@ Go로 작성된 **경량 임베디드 관계형 데이터베이스**입니다. �
   - 제약: 복합 `PRIMARY KEY`/`UNIQUE`, `NOT NULL`, `DEFAULT`, `CHECK`, `FOREIGN KEY`(`CASCADE`/`SET NULL`/`SET DEFAULT`/`RESTRICT`, `DEFERRABLE INITIALLY DEFERRED`), 제약마다 정하는 충돌 처리(`UNIQUE ON CONFLICT IGNORE` 등)
   - 생성 컬럼: `total DECIMAL(12,2) GENERATED ALWAYS AS (price * qty) STORED`
   - 파라미터: `?`, `?N`, `:name`, `@name`, `$name`
-  - 집계의 `FILTER (WHERE …)`·`ORDER BY`, 윈도우 함수(`ROWS`/`RANGE`/`GROUPS` 프레임, `EXCLUDE`, 이름 있는 윈도 `WINDOW w AS (…)`), JSON·JSONB 함수와 `->`/`->>` 연산자
+  - 집계의 `FILTER (WHERE …)`·`ORDER BY`, 윈도우 함수(`ROWS`/`RANGE`/`GROUPS` 프레임, `EXCLUDE`, 이름 있는 윈도 `WINDOW w AS (…)`), JSON·JSONB 함수(JSON5 입력 포함)와 `->`/`->>` 연산자
   - Go로 만든 함수·집계 등록: `db.CreateFunction`, `db.CreateAggregate`
   - 트리거: `CREATE TRIGGER … BEFORE|AFTER|INSTEAD OF INSERT|UPDATE [OF cols]|DELETE ON t [WHEN cond] BEGIN … END`, `NEW`/`OLD`, `RAISE(ABORT, '메시지')`·`FAIL`·`ROLLBACK`·`IGNORE`. `INSTEAD OF`로 뷰에 쓰기 가능. 트리거가 자기 자신을 다시 부르게 하려면 `PRAGMA recursive_triggers = on`(연결마다)
 - B+트리 기반 테이블/인덱스(삭제 시 병합, 긴 키 지원), 비용 기반 접근 경로 선택: rowid·인덱스 동등/범위/IN, OR → 인덱스 합집합, 인덱스 순서로 ORDER BY 생략, 해시 조인, covering index, `ANALYZE` 통계 기반 조인 순서

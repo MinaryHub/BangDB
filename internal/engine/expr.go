@@ -68,16 +68,26 @@ type scope struct {
 	cols  []scopeCol
 	outer *outerCtx
 	used  []bool // columns referenced by the query (see coveringIndexes)
-	// merged maps a USING column of RIGHT and FULL JOINs to the columns it
-	// stands for: its value is the first that is not NULL.
-	merged map[string][]int
+	// merged maps a USING column of RIGHT and FULL JOINs (the one that is
+	// found without a table's name) to the columns it then stands for: its
+	// value is the first that is not NULL.
+	merged map[int][]int
 }
 
-func (s *scope) merge(name string, slots []int) {
+func (s *scope) merge(i int, slots []int) {
 	if s.merged == nil {
-		s.merged = map[string][]int{}
+		s.merged = map[int][]int{}
 	}
-	s.merged[name] = slots
+	s.merged[i] = slots
+}
+
+// mergedSlots returns the columns that column i stands for where it is
+// named without its table.
+func (s *scope) mergedSlots(i int) []int {
+	if slots := s.merged[i]; slots != nil {
+		return slots
+	}
+	return []int{i}
 }
 
 // markUsed notes that the query refers to the columns.
@@ -131,6 +141,31 @@ func slotsOf(name string) []int {
 	return slots
 }
 
+// slotsFor returns the columns whose values a reference depends on: several
+// for a USING column of RIGHT and FULL JOINs.
+func (s *scope) slotsFor(ref *sql.ColumnRef) ([]int, error) {
+	if slots := slotsOf(ref.Name); slots != nil {
+		return slots, nil
+	}
+	i, err := s.resolve(ref.Table, ref.Name)
+	if err != nil {
+		return nil, err
+	}
+	if ref.Table == "" {
+		return s.mergedSlots(i), nil
+	}
+	return []int{i}, nil
+}
+
+// column returns the column that a reference is, or -1 if it is none of the
+// query's or stands for the first value of several.
+func (s *scope) column(ref *sql.ColumnRef) int {
+	if slots, err := s.slotsFor(ref); err == nil && len(slots) == 1 {
+		return slots[0]
+	}
+	return -1
+}
+
 // read returns the evaluator of a column reference; row yields the row it
 // reads from.
 func (s *scope) read(tbl, name string, row func(e *env) ([]any, error)) (evalFn, error) {
@@ -140,7 +175,7 @@ func (s *scope) read(tbl, name string, row func(e *env) ([]any, error)) (evalFn,
 	}
 	slots := slotsOf(name)
 	if slots == nil && tbl == "" {
-		slots = s.merged[strings.ToLower(name)]
+		slots = s.merged[i]
 	}
 	if slots != nil {
 		s.markUsed(slots...)

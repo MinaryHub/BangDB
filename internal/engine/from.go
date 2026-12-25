@@ -301,12 +301,12 @@ func (x *execCtx) buildLevels(items []fromItem, where sql.Expr, aliases map[stri
 				c.level = i
 				sc.cols = append(sc.cols, c)
 			}
-			for name, slots := range s.nested.merged {
+			for i, slots := range s.nested.merged {
 				moved := make([]int, len(slots))
 				for k, slot := range slots {
 					moved[k] = slot + l.offset
 				}
-				sc.merge(name, moved)
+				sc.merge(i+l.offset, moved)
 			}
 			sc.cols = append(sc.cols, scopeCol{level: i, hidden: true}) // no rowid of its own
 		} else {
@@ -529,14 +529,11 @@ func (x *execCtx) joinColumns(sc *scope, levels []*level, item fromItem) (sql.Ex
 		if a < 0 || b < 0 {
 			return nil, fmt.Errorf("bangdb: cannot join using column %s - it is not in both tables", name)
 		}
-		left := []int{a}
-		if slots := sc.merged[key]; slots != nil {
-			left = slots
-		}
-		on = and(on, &sql.Binary{Op: "=", L: slotRef(left...), R: slotRef(b)})
+		left, right := sc.mergedSlots(a), sc.mergedSlots(b)
+		on = and(on, &sql.Binary{Op: "=", L: slotRef(left...), R: slotRef(right...)})
 		sc.cols[b].merged = true
 		if item.right {
-			sc.merge(key, append(append([]int(nil), left...), b))
+			sc.merge(a, slices.Concat(left, right))
 		}
 	}
 	return on, nil

@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"math"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -129,12 +128,12 @@ func jsonbValue(b []byte, depth int) (v any, rest []byte, ok bool) {
 	case jbText, jbTextRaw:
 		return string(data), rest, utf8.Valid(data)
 	case jbTextJ:
-		v, err := parseJSON(`"` + string(data) + `"`)
+		v, err := parseStrictJSON(`"` + string(data) + `"`)
 		_, ok := v.(string)
 		return v, rest, err == nil && ok
 	case jbText5:
-		v, ok := unescapeJSON5(string(data))
-		return v, rest, ok
+		v, ok := unescapeJSON(string(data))
+		return v, rest, ok && utf8.Valid(data)
 	case jbArray:
 		arr := []any{}
 		for len(data) > 0 {
@@ -160,90 +159,6 @@ func jsonbValue(b []byte, depth int) (v any, rest []byte, ok bool) {
 		return o, rest, true
 	}
 	return nil, nil, false
-}
-
-// jsonNumber checks the text of a number; the numbers of JSON5 are turned
-// into JSON.
-func jsonNumber(s string, json5 bool) (json.Number, bool) {
-	if json5 {
-		sign := ""
-		s = strings.TrimPrefix(s, "+")
-		if rest, neg := strings.CutPrefix(s, "-"); neg {
-			sign, s = "-", rest
-		}
-		if len(s) > 2 && (s[:2] == "0x" || s[:2] == "0X") {
-			n, err := strconv.ParseUint(s[2:], 16, 64)
-			if err != nil {
-				return "", false
-			}
-			return json.Number(sign + strconv.FormatUint(n, 10)), true
-		}
-		if strings.HasPrefix(s, ".") {
-			s = "0" + s
-		}
-		if i := strings.IndexByte(s, '.'); i >= 0 && (i+1 == len(s) || s[i+1] < '0' || s[i+1] > '9') {
-			s = s[:i+1] + "0" + s[i+1:]
-		}
-		s = sign + s
-	}
-	digit := func(c byte) bool { return '0' <= c && c <= '9' }
-	if s == "" || s[0] != '-' && !digit(s[0]) || !digit(s[len(s)-1]) { // no space around it
-		return "", false
-	}
-	return json.Number(s), json.Valid([]byte(s))
-}
-
-// unescapeJSON5 replaces the escapes of a JSON5 string.
-func unescapeJSON5(s string) (string, bool) {
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		if s[i] != '\\' {
-			b.WriteByte(s[i])
-			continue
-		}
-		if i++; i == len(s) {
-			return "", false
-		}
-		switch s[i] {
-		case '\'':
-			b.WriteByte('\'')
-		case 'v':
-			b.WriteByte('\v')
-		case '0':
-			b.WriteByte(0)
-		case '\n':
-		case 'x':
-			if i+2 >= len(s) {
-				return "", false
-			}
-			n, err := strconv.ParseUint(s[i+1:i+3], 16, 8)
-			if err != nil {
-				return "", false
-			}
-			b.WriteRune(rune(n))
-			i += 2
-		case 'u':
-			end := i + 5
-			if end+6 <= len(s) && s[end] == '\\' && s[end+1] == 'u' {
-				end += 6 // perhaps the second half of a surrogate pair
-			}
-			v, err := parseJSON(`"` + s[i-1:min(end, len(s))] + `"`)
-			t, ok := v.(string)
-			if err != nil || !ok {
-				return "", false
-			}
-			b.WriteString(t)
-			i = end - 1
-		default:
-			v, err := parseJSON(`"\` + s[i:i+1] + `"`)
-			t, ok := v.(string)
-			if err != nil || !ok {
-				return "", false
-			}
-			b.WriteString(t)
-		}
-	}
-	return b.String(), utf8.ValidString(b.String())
 }
 
 // asJSONB makes the jsonb variant of a function that returns JSON text.
