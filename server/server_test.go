@@ -335,3 +335,30 @@ func TestServerUserRoles(t *testing.T) {
 		t.Fatalf("reader query: %v", res.Rows)
 	}
 }
+
+// The client knows about transactions that a failed request began or ended.
+func TestInTxAfterErrors(t *testing.T) {
+	_, _, addr := start(t, server.Options{})
+	c := dial(t, addr, nil)
+	mustExec(t, c, "CREATE TABLE a (x INT UNIQUE); INSERT INTO a VALUES (1)")
+	for _, step := range []struct {
+		sql         string
+		fails, want bool
+	}{
+		{"BEGIN; INSERT INTO a VALUES (1)", true, true},
+		{"INSERT INTO a VALUES (1)", true, true},
+		{"INSERT OR ROLLBACK INTO a VALUES (1)", true, false},
+		{"INSERT OR ROLLBACK INTO a VALUES (1)", true, false},
+		{"BEGIN", false, true},
+		{"COMMIT; INSERT INTO a VALUES (1)", true, false},
+		{"SELECT 1", false, false},
+	} {
+		_, err := c.Exec(context.Background(), step.sql)
+		if (err != nil) != step.fails || err != nil && !errors.Is(err, bangdb.ErrConstraint) {
+			t.Errorf("%s: %v", step.sql, err)
+		}
+		if c.InTx() != step.want {
+			t.Errorf("%s: InTx = %v", step.sql, c.InTx())
+		}
+	}
+}

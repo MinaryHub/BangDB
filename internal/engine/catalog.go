@@ -33,6 +33,9 @@ type Column struct {
 	// Generated is the expression of a generated column: its value is
 	// computed from the row's other columns whenever the row is written.
 	Generated string `json:"generated,omitempty"`
+	// NotNullOr is the ON CONFLICT clause of NOT NULL: ROLLBACK, FAIL,
+	// IGNORE, REPLACE or "" (ABORT).
+	NotNullOr string `json:"notNullOr,omitempty"`
 
 	defExpr  sql.Expr // parsed DefaultSQL
 	defConst any      // value used to pad rows written before ADD COLUMN
@@ -55,6 +58,9 @@ type Table struct {
 	// PrimaryKey lists the primary key columns when the key is composite
 	// (single-column keys are flagged on the column).
 	PrimaryKey []string `json:"primaryKey,omitempty"`
+	// RowidOr is the ON CONFLICT clause of an INTEGER PRIMARY KEY (that of
+	// other keys is in their index).
+	RowidOr string `json:"rowidOr,omitempty"`
 	// Checks are CHECK constraints as SQL expressions.
 	Checks      []string     `json:"checks,omitempty"`
 	ForeignKeys []ForeignKey `json:"foreignKeys,omitempty"`
@@ -62,11 +68,13 @@ type Table struct {
 	kind         store.Kind // resolved Store
 	storeCfg     any        // configuration of a store.ConfigurableKind
 	timeCol      int        // time column of a time-keyed kind, or -1
-	indexes      []*Index
+	indexes      []*Index   // by name
+	uniques      []*Index   // the unique ones in the order they are checked
 	checkFns     []evalFn   // compiled Checks
 	referencedBy []fkRef    // foreign keys of other tables pointing here
 	keyExprs     []*keyExpr // the expressions of its expression indexes
 	hasGen       bool       // it has generated columns
+	keyOr        bool       // a key has an ON CONFLICT clause
 	genOrder     []int      // the order to compute them in
 }
 
@@ -86,7 +94,11 @@ type Index struct {
 	Column string   `json:"column,omitempty"` // legacy single-column form
 	Unique bool     `json:"unique,omitempty"`
 	Auto   bool     `json:"auto,omitempty"` // created for UNIQUE / PRIMARY KEY
-	Root   uint32   `json:"root"`
+	Or     string   `json:"or,omitempty"`   // the constraint's ON CONFLICT clause; "" is ABORT
+	// Seq numbers the indexes of the table in the order they were made. It
+	// is 0 for the indexes of older versions.
+	Seq  int    `json:"seq,omitempty"`
+	Root uint32 `json:"root"`
 	// Stats (from ANALYZE): Stats[k] is the average number of entries
 	// sharing the values of the first k+1 indexed columns.
 	Stats []float64 `json:"stats,omitempty"`
@@ -342,7 +354,7 @@ func (c *Catalog) clone() *Catalog {
 			fk.cols = nil
 			nt.ForeignKeys = append(nt.ForeignKeys, fk)
 		}
-		nt.indexes, nt.checkFns, nt.referencedBy, nt.keyExprs = nil, nil, nil, nil
+		nt.indexes, nt.uniques, nt.checkFns, nt.referencedBy, nt.keyExprs = nil, nil, nil, nil, nil
 		n.tables[k] = &nt
 	}
 	for k, tr := range c.triggers {
@@ -373,6 +385,7 @@ func (c *Catalog) link() {
 		t.indexes = t.indexes[:0]
 		t.referencedBy = t.referencedBy[:0]
 		t.keyExprs = nil
+		t.keyOr = t.RowidOr != ""
 		t.compileGenerated()
 	}
 	for _, t := range c.tables {
@@ -395,9 +408,15 @@ func (c *Catalog) link() {
 		}
 		ix.resolve(t)
 		t.indexes = append(t.indexes, ix)
+		t.keyOr = t.keyOr || ix.Or != ""
 	}
 	for _, t := range c.tables { // not in the random order of the maps
 		slices.SortFunc(t.indexes, func(a, b *Index) int { return strings.Compare(a.Name, b.Name) })
+		// As in SQLite the newest is checked first. That decides what
+		// happens to a row that violates keys with different conflict
+		// handling.
+		t.uniques = slices.DeleteFunc(t.bySeq(), func(ix *Index) bool { return !ix.Unique })
+		slices.Reverse(t.uniques)
 		// The actions of a table's foreign keys run from the last to the
 		// first, as in SQLite.
 		slices.SortFunc(t.referencedBy, func(a, b fkRef) int {
@@ -610,7 +629,7 @@ func (c *Catalog) Describe(name string) string {
 		return ""
 	}
 	out := t.createSQL()
-	for _, ix := range t.indexes {
+	for _, ix := range t.bySeq() {
 		if !ix.Auto {
 			out += "\n" + ix.createSQL()
 		}
@@ -618,10 +637,31 @@ func (c *Catalog) Describe(name string) string {
 	return out
 }
 
+// bySeq returns t's indexes in the order they were made.
+func (t *Table) bySeq() []*Index {
+	out := slices.Clone(t.indexes)
+	slices.SortStableFunc(out, func(a, b *Index) int { return a.Seq - b.Seq })
+	return out
+}
+
 // createSQL is the CREATE TABLE statement of t (without its own indexes).
 func (t *Table) createSQL() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "CREATE TABLE %s (\n", sql.QuoteIdent(t.Name))
+	conflict := func(or string) string {
+		if or == "" {
+			return ""
+		}
+		return " ON CONFLICT " + or
+	}
+	keyConflict := func(cols ...string) string {
+		for _, ix := range t.indexes {
+			if ix.Auto && sameNames(ix.Columns, cols) {
+				return conflict(ix.Or)
+			}
+		}
+		return ""
+	}
 	for i, col := range t.Columns {
 		fmt.Fprintf(&sb, "  %s", sql.QuoteIdent(col.Name))
 		if col.DeclType != "" {
@@ -629,15 +669,20 @@ func (t *Table) createSQL() string {
 		}
 		if col.PrimaryKey && len(t.PrimaryKey) == 0 {
 			sb.WriteString(" PRIMARY KEY")
+			if i == t.RowidCol {
+				sb.WriteString(conflict(t.RowidOr))
+			} else {
+				sb.WriteString(keyConflict(col.Name))
+			}
 		}
 		if col.AutoIncrement {
 			sb.WriteString(" AUTOINCREMENT")
 		}
 		if col.NotNull {
-			sb.WriteString(" NOT NULL")
+			sb.WriteString(" NOT NULL" + conflict(col.NotNullOr))
 		}
 		if col.Unique {
-			sb.WriteString(" UNIQUE")
+			sb.WriteString(" UNIQUE" + keyConflict(col.Name))
 		}
 		if col.Generated != "" {
 			sb.WriteString(" GENERATED ALWAYS AS (" + col.Generated + ") STORED")
@@ -654,13 +699,16 @@ func (t *Table) createSQL() string {
 		sb.WriteString("\n")
 	}
 	var constraints []string
-	if len(t.PrimaryKey) > 0 {
-		constraints = append(constraints, "PRIMARY KEY ("+quoteIdents(t.PrimaryKey)+")")
-	}
-	for _, ix := range t.indexes {
-		if ix.Auto && !slices.ContainsFunc(t.keys(), func(k []string) bool { return sameNames(k, ix.Columns) }) {
-			constraints = append(constraints, "UNIQUE ("+ix.columnList()+")")
+	pk := "PRIMARY KEY (" + quoteIdents(t.PrimaryKey) + ")" + keyConflict(t.PrimaryKey...)
+	for _, ix := range t.bySeq() {
+		if ix.Auto && len(t.PrimaryKey) > 0 && sameNames(ix.Columns, t.PrimaryKey) {
+			constraints = append(constraints, pk)
+		} else if ix.Auto && !slices.ContainsFunc(t.keys(), func(k []string) bool { return sameNames(k, ix.Columns) }) {
+			constraints = append(constraints, "UNIQUE ("+ix.columnList()+")"+conflict(ix.Or))
 		}
+	}
+	if len(t.PrimaryKey) > 0 && !slices.Contains(constraints, pk) { // see lostKeys
+		constraints = append(constraints, pk)
 	}
 	for _, chk := range t.Checks {
 		constraints = append(constraints, "CHECK ("+chk+")")

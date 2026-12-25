@@ -149,7 +149,7 @@ func (x *execCtx) addColumn(st *sql.AlterTableAddColumn) error {
 		}
 	}
 	if def.Unique {
-		if err := x.addAutoIndex(t, []string{col.Name}); err != nil {
+		if err := x.addAutoIndex(t, []string{col.Name}, def.UniqueOr); err != nil {
 			return err
 		}
 	}
@@ -201,7 +201,7 @@ func (x *execCtx) alterColumn(st *sql.AlterTableAlterColumn) error {
 		if col.PrimaryKey {
 			return fmt.Errorf("bangdb: column %s.%s is in the PRIMARY KEY", t.Name, col.Name)
 		}
-		col.NotNull = false
+		col.NotNull, col.NotNullOr = false, ""
 	case "SET DEFAULT", "DROP DEFAULT":
 		if col.Generated != "" {
 			return fmt.Errorf("bangdb: generated column %s cannot have a DEFAULT", col.Name)

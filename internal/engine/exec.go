@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -159,22 +160,31 @@ func (x *execCtx) exec(s sql.Stmt) (Result, error) {
 // its own (not a trigger body), the closures over the tables it changed are
 // brought up to date.
 func (x *execCtx) afterDML(res Result, err error) (Result, error) {
-	if err == nil && x.session != nil {
+	kept := err == nil || haltAction(err) == "FAIL" // the changes stay
+	if x.triggerDepth == 0 && (!x.closureWrite || len(x.tx.fkNow) > 0) {
+		checks := x.tx.fkNow
+		x.tx.fkNow = nil
+		if kept {
+			if e := x.verifyForeignKeys(checks); e != nil {
+				err, kept = e, false
+			}
+		}
+		if kept && !x.closureWrite {
+			if e := x.flushClosures(); e != nil {
+				err, kept = e, false
+			}
+		}
+		if !kept {
+			x.tx.closureDirty = nil // the statement is rolled back
+		}
+	}
+	if !kept {
+		res = Result{}
+	}
+	if x.session != nil && (kept || errors.Is(err, ErrConstraint)) {
 		x.session.changes.Store(res.RowsAffected)
 	}
-	if x.triggerDepth > 0 || x.closureWrite && len(x.tx.fkNow) == 0 {
-		return res, err
-	}
-	checks := x.tx.fkNow
-	x.tx.fkNow = nil
-	if err == nil {
-		err = x.verifyForeignKeys(checks)
-	}
-	if err == nil && !x.closureWrite {
-		err = x.flushClosures()
-	}
 	if err != nil {
-		x.tx.closureDirty = nil // the statement is rolled back
 		return Result{}, err
 	}
 	return res, nil
@@ -192,13 +202,72 @@ func (x *execCtx) table(name string) (*Table, error) {
 }
 
 // constraintError matches ErrConstraint with errors.Is.
-type constraintError struct{ msg string }
+type constraintError struct {
+	msg string
+	or  string // the ON CONFLICT clause of the constraint
+}
 
 func (e *constraintError) Error() string        { return "bangdb: " + e.msg }
 func (e *constraintError) Is(target error) bool { return target == ErrConstraint }
 
 func constraintErr(format string, args ...any) error {
-	return &constraintError{fmt.Sprintf(format, args...)}
+	return &constraintError{msg: fmt.Sprintf(format, args...)}
+}
+
+// haltError is an error that does not just undo its statement: after FAIL
+// the rows changed before it stay changed, ROLLBACK undoes the transaction.
+type haltError struct {
+	action string // FAIL or ROLLBACK
+	err    error
+}
+
+func (e *haltError) Error() string { return e.err.Error() }
+func (e *haltError) Unwrap() error { return e.err }
+
+func halt(action string, err error) error {
+	if action == "FAIL" || action == "ROLLBACK" {
+		return &haltError{action, err}
+	}
+	return err
+}
+
+// haltAction returns what err does: FAIL, ROLLBACK or "" (ABORT).
+func haltAction(err error) string {
+	var h *haltError
+	if errors.As(err, &h) {
+		return h.action
+	}
+	return ""
+}
+
+// violated decides about a row that failed with err: skip it or fail. or is
+// the conflict handling of the statement, which goes before that of the
+// constraint. Errors other than violated constraints always fail.
+func violated(err error, or string) (skip bool, _ error) {
+	if !ignorable(err) {
+		return false, err
+	}
+	if or == "" {
+		var c *constraintError
+		errors.As(err, &c)
+		or = c.or
+	}
+	if or == "IGNORE" {
+		return true, nil
+	}
+	return false, halt(or, err)
+}
+
+func (ix *Index) violated(t *Table) error {
+	return &constraintError{fmt.Sprintf("UNIQUE constraint failed: %s.%s", t.Name, strings.Join(ix.Columns, ", "+t.Name+".")), ix.Or}
+}
+
+func (t *Table) rowidViolated() error {
+	name := "rowid"
+	if t.RowidCol >= 0 {
+		name = t.Columns[t.RowidCol].Name
+	}
+	return &constraintError{fmt.Sprintf("UNIQUE constraint failed: %s.%s", t.Name, name), t.RowidOr}
 }
 
 // ---- row storage helpers ----
@@ -348,7 +417,7 @@ func (x *execCtx) checkUnique(t *Table, ix *Index, row []any, self int64) error 
 	if _, found, err := x.findKey(t, ix, row, self); err != nil || !found {
 		return err
 	}
-	return constraintErr("UNIQUE constraint failed: %s.%s", t.Name, strings.Join(ix.Columns, ", "+t.Name+"."))
+	return ix.violated(t)
 }
 
 // nextRowid returns the id for the next row of t, as SQLite chooses it: one
@@ -500,7 +569,7 @@ func prepareRow(t *Table, row []any) error {
 	}
 	for i, c := range t.Columns {
 		if row[i] == nil && (c.NotNull || (c.PrimaryKey && i != t.RowidCol)) {
-			return constraintErr("NOT NULL constraint failed: %s.%s", t.Name, c.Name)
+			return &constraintError{fmt.Sprintf("NOT NULL constraint failed: %s.%s", t.Name, c.Name), c.NotNullOr}
 		}
 	}
 	return checkRow(t, row)
@@ -550,12 +619,12 @@ func (x *execCtx) insertRow(t *Table, row []any, rowid int64, free bool) (int64,
 				return 0, err
 			}
 			if exists {
-				return 0, constraintErr("UNIQUE constraint failed: %s.%s", t.Name, t.Columns[t.RowidCol].Name)
+				return 0, t.rowidViolated()
 			}
 		}
 		x.noteRowid(t, rowid)
 	}
-	for _, ix := range t.indexes {
+	for _, ix := range t.uniques {
 		if err := x.checkUnique(t, ix, row, rowid); err != nil {
 			return 0, err
 		}
@@ -706,14 +775,58 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 			t.PrimaryKey = append(t.PrimaryKey, t.Columns[i].Name)
 		}
 	}
-	keys := t.keys()
-	for _, u := range st.Uniques {
-		_, canon, err := resolve(u)
-		if err != nil {
+	// The keys and their ON CONFLICT clauses.
+	var keys [][]string
+	addKey := func(cols ...string) {
+		if !slices.ContainsFunc(keys, func(k []string) bool { return sameNames(k, cols) }) {
+			keys = append(keys, cols)
+		}
+	}
+	for i, c := range t.Columns {
+		if i != t.RowidCol && (c.Unique || st.Columns[i].PrimaryKey) {
+			addKey(c.Name)
+		}
+	}
+	for i := 0; i <= len(st.Uniques); i++ {
+		if st.PrimaryKey != nil && st.PrimaryKeyAt == i && t.RowidCol < 0 {
+			addKey(t.primaryKey()...)
+		}
+		if i < len(st.Uniques) {
+			_, canon, err := resolve(st.Uniques[i])
+			if err != nil {
+				return err
+			}
+			addKey(canon...)
+		}
+	}
+	ors := make([]string, len(keys))
+	conflict := func(cols []string, or string) error {
+		k := slices.IndexFunc(keys, func(k []string) bool { return sameNames(k, cols) })
+		if k < 0 { // the rowid
+			return nil
+		}
+		if or != "" && ors[k] != "" && or != ors[k] {
+			return errors.New("bangdb: conflicting ON CONFLICT clauses specified")
+		}
+		ors[k] = cmp.Or(ors[k], or)
+		return nil
+	}
+	pkOr := st.PrimaryKeyOr
+	for _, cd := range st.Columns {
+		if err := conflict([]string{cd.Name}, cd.UniqueOr); err != nil {
 			return err
 		}
-		if !slices.ContainsFunc(keys, func(k []string) bool { return sameNames(k, canon) }) {
-			keys = append(keys, canon)
+		pkOr = cmp.Or(pkOr, cd.PrimaryKeyOr)
+	}
+	if t.RowidCol >= 0 {
+		t.RowidOr = storedConflict(pkOr)
+	} else if err := conflict(t.primaryKey(), pkOr); err != nil {
+		return err
+	}
+	for i, u := range st.Uniques {
+		_, canon, _ := resolve(u)
+		if err := conflict(canon, st.UniquesOr[i]); err != nil {
+			return err
 		}
 	}
 	checks := append([]sql.Expr(nil), st.Checks...)
@@ -754,8 +867,8 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 	if err := saveEntry(x.v, tableKey(t.Name), t); err != nil {
 		return err
 	}
-	for _, cols := range keys {
-		if err := x.addAutoIndex(t, cols); err != nil {
+	for i, cols := range keys {
+		if err := x.addAutoIndex(t, cols, ors[i]); err != nil {
 			return err
 		}
 	}
@@ -790,9 +903,19 @@ func reservedName(name string) error {
 	return nil
 }
 
-// addAutoIndex creates the index of a UNIQUE or PRIMARY KEY constraint.
-func (x *execCtx) addAutoIndex(t *Table, cols []string) error {
-	return x.addIndex(&Index{Name: x.cat.autoIndexName(t, cols), Table: t.Name, Columns: cols, Unique: true, Auto: true})
+// storedConflict is an ON CONFLICT clause as the catalog has it: ABORT is
+// the default.
+func storedConflict(or string) string {
+	if or == "ABORT" {
+		return ""
+	}
+	return or
+}
+
+// addAutoIndex creates the index of a UNIQUE or PRIMARY KEY constraint with
+// an ON CONFLICT clause.
+func (x *execCtx) addAutoIndex(t *Table, cols []string, or string) error {
+	return x.addIndex(&Index{Name: x.cat.autoIndexName(t, cols), Table: t.Name, Columns: cols, Unique: true, Auto: true, Or: storedConflict(or)})
 }
 
 // autoIndexName returns a free name for the index of a key of t.
@@ -895,7 +1018,8 @@ func (x *execCtx) createTableAs(st *sql.CreateTable) error {
 
 func columnFromDef(cd sql.ColumnDef) (Column, error) {
 	col := Column{Name: cd.Name, Type: value.ParseType(cd.Type), DeclType: cd.Type,
-		NotNull: cd.NotNull, PrimaryKey: cd.PrimaryKey, Unique: cd.Unique, AutoIncrement: cd.AutoIncrement}
+		NotNull: cd.NotNull, PrimaryKey: cd.PrimaryKey, Unique: cd.Unique, AutoIncrement: cd.AutoIncrement,
+		NotNullOr: storedConflict(cd.NotNullOr)}
 	if cd.Collate != "BINARY" {
 		col.Collate = cd.Collate
 	}
@@ -1071,6 +1195,14 @@ func (x *execCtx) addIndex(ix *Index) error {
 	})
 	if err != nil {
 		return err
+	}
+	if ix.Seq == 0 { // else it is rebuilt
+		ix.Seq = 1
+		for _, other := range x.cat.indexes {
+			if strings.EqualFold(other.Table, ix.Table) {
+				ix.Seq = max(ix.Seq, other.Seq+1)
+			}
+		}
 	}
 	x.cat.indexes[strings.ToLower(ix.Name)] = ix
 	return saveEntry(x.v, indexKey(ix.Name), ix)

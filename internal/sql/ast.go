@@ -14,10 +14,14 @@ type ColumnDef struct {
 	AutoIncrement bool
 	NotNull       bool
 	Unique        bool
-	Default       Expr   // nil = no default
-	Collate       string // NOCASE, RTRIM, BINARY or ""
-	Check         Expr   // column CHECK constraint
-	References    *ForeignKey
+	// PrimaryKeyOr, NotNullOr and UniqueOr are the ON CONFLICT clauses of
+	// these constraints (ROLLBACK, ABORT, FAIL, IGNORE, REPLACE), or "".
+	PrimaryKeyOr, NotNullOr, UniqueOr string
+
+	Default    Expr   // nil = no default
+	Collate    string // NOCASE, RTRIM, BINARY or ""
+	Check      Expr   // column CHECK constraint
+	References *ForeignKey
 	// Generated is the expression of a generated column:
 	// [GENERATED ALWAYS] AS (expr) [STORED | VIRTUAL].
 	Generated Expr
@@ -41,9 +45,14 @@ type CreateTable struct {
 	Columns     []ColumnDef
 	PrimaryKey  []string   // table constraint PRIMARY KEY (a, b, ...)
 	Uniques     [][]string // table constraints UNIQUE (a, b, ...)
-	Checks      []Expr     // table constraints CHECK (...)
-	ForeignKeys []ForeignKey
-	Using       string // storage kind (CREATE TABLE ... USING kind); "" = default
+	// PrimaryKeyAt is the number of Uniques before the PRIMARY KEY.
+	PrimaryKeyAt int
+	// PrimaryKeyOr and UniquesOr are their ON CONFLICT clauses, or "".
+	PrimaryKeyOr string
+	UniquesOr    []string
+	Checks       []Expr // table constraints CHECK (...)
+	ForeignKeys  []ForeignKey
+	Using        string // storage kind (CREATE TABLE ... USING kind); "" = default
 	// UsingOptions are the kind's options: USING kind WITH (name = value).
 	UsingOptions map[string]string
 	// As is the query of CREATE TABLE ... AS SELECT: it gives the columns

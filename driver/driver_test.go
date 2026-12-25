@@ -5,12 +5,15 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/knoxxr/bangdb"
 	_ "github.com/knoxxr/bangdb/driver"
+	"github.com/knoxxr/bangdb/server"
 )
 
 func TestDatabaseSQL(t *testing.T) {
@@ -194,6 +197,78 @@ func TestFailedCommitRollsBack(t *testing.T) {
 		var n int
 		if err := db.QueryRow(`SELECT count(*) FROM c`).Scan(&n); err != nil || (n == 1) != parent {
 			t.Fatalf("%d rows with parent %v (%v)", n, parent, err)
+		}
+	}
+}
+
+func TestOrRollbackThroughDriver(t *testing.T) {
+	db, err := sql.Open("bangdb", filepath.Join(t.TempDir(), "a.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	testOrRollback(t, db)
+}
+
+func TestOrRollbackThroughServer(t *testing.T) {
+	db, err := bangdb.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := server.New(db, server.Options{})
+	go s.Serve(ln)
+	defer s.Close()
+	sdb, err := sql.Open("bangdb", "bangdb://"+ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sdb.Close()
+	testOrRollback(t, sdb)
+}
+
+// testOrRollback checks that no statement of a transaction runs on its own
+// after INSERT OR ROLLBACK has ended it.
+func testOrRollback(t *testing.T, db *sql.DB) {
+	t.Helper()
+	if _, err := db.Exec(`CREATE TABLE a (id INTEGER PRIMARY KEY); INSERT INTO a VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, end := range []func(*sql.Tx) error{
+		func(tx *sql.Tx) error {
+			if err := tx.Commit(); !errors.Is(err, bangdb.ErrTxDone) {
+				t.Errorf("Commit: %v", err)
+			}
+			return nil
+		},
+		(*sql.Tx).Rollback,
+	} {
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`INSERT INTO a VALUES (2)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`INSERT OR ROLLBACK INTO a VALUES (3), (1)`); !errors.Is(err, bangdb.ErrConstraint) {
+			t.Fatalf("conflict: %v", err)
+		}
+		if _, err := tx.Exec(`INSERT INTO a VALUES (4)`); !errors.Is(err, bangdb.ErrTxDone) {
+			t.Fatalf("after the rollback: %v", err)
+		}
+		if err := tx.QueryRow(`SELECT 1`).Scan(new(int)); !errors.Is(err, bangdb.ErrTxDone) {
+			t.Fatalf("query after the rollback: %v", err)
+		}
+		if err := end(tx); err != nil {
+			t.Errorf("end: %v", err)
+		}
+		var n int
+		if err := db.QueryRow(`SELECT count(*) FROM a`).Scan(&n); err != nil || n != 1 {
+			t.Errorf("%d rows, %v", n, err)
 		}
 	}
 }

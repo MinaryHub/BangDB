@@ -134,7 +134,7 @@ func (x *execCtx) addLostKeys(t *Table, all bool) (bool, error) {
 				x.mutableCatalog()
 				added = true
 			}
-			if err := x.addAutoIndex(x.cat.table(u.Name), k); err != nil {
+			if err := x.addAutoIndex(x.cat.table(u.Name), k, ""); err != nil {
 				return false, fmt.Errorf("bangdb: cannot enforce the constraint on (%s): %w", strings.Join(k, ", "), trimBangdb(err))
 			}
 		}

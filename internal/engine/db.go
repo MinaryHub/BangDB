@@ -512,7 +512,8 @@ type Tx struct {
 func (tx *Tx) ForceClosureWrite(on bool) { tx.rawClosures = on }
 
 // Exec runs statements inside the transaction. A failing statement is rolled
-// back on its own; the transaction stays usable.
+// back on its own; the transaction stays usable, except after a conflict in
+// a statement with OR ROLLBACK: then it is over (ErrTxDone).
 func (tx *Tx) Exec(src string, args ...any) (Result, error) {
 	return tx.ExecContext(context.Background(), src, args...)
 }
@@ -597,14 +598,18 @@ func (tx *Tx) execStmt(ctx context.Context, s sql.Stmt, args []any) (Result, err
 	cat, rowids, later := tx.cat, copyRowids(tx.rowids), slices.Clip(tx.fkLater)
 	x := tx.newExec(ctx, args)
 	res, err := x.exec(s)
-	if err != nil {
+	action := haltAction(err)
+	if err != nil && action != "FAIL" {
 		tx.v.Restore(sp)
 		tx.cat, tx.rowids = cat, rowids
 		tx.fkNow, tx.fkLater = nil, later
+		if action == "ROLLBACK" {
+			tx.Rollback()
+		}
 		return Result{}, err
 	}
 	tx.cat = x.cat
-	return res, nil
+	return res, err
 }
 
 // Commit makes the transaction's changes durable and visible. If a deferred
@@ -789,8 +794,12 @@ func (c *Conn) execStmt(ctx context.Context, s sql.Stmt, args []any) (Result, er
 		c.tx = nil
 		return Result{}, tx.Rollback()
 	}
-	if c.tx != nil {
-		return c.tx.execStmt(ctx, s, args)
+	if tx := c.tx; tx != nil {
+		res, err := tx.execStmt(ctx, s, args)
+		if tx.done { // OR ROLLBACK
+			c.tx = nil
+		}
+		return res, err
 	}
 	if isReadOnly(s) {
 		ctx, cancel := c.db.stmtContext(ctx)
@@ -803,11 +812,15 @@ func (c *Conn) execStmt(ctx context.Context, s sql.Stmt, args []any) (Result, er
 	}
 	tx.session = c.session
 	res, err := tx.execStmt(ctx, s, args)
-	if err != nil {
+	if err != nil && haltAction(err) != "FAIL" {
 		tx.Rollback()
 		return Result{}, err
 	}
-	return res, tx.Commit()
+	if cerr := tx.Commit(); cerr != nil {
+		c.session.changes.Store(0)
+		return Result{}, cerr
+	}
+	return res, err
 }
 
 func isTxControl(s sql.Stmt) bool {

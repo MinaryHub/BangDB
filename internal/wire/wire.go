@@ -62,6 +62,11 @@ const (
 	CodeUnauthorized = 6
 	CodeTooMany      = 7
 	CodeForbidden    = 8
+
+	// CodeTxChanged is added to the code when the failed request began or
+	// ended a transaction (OR ROLLBACK, or BEGIN before the statement that
+	// failed): inTx is no longer what the last 'd' message said.
+	CodeTxChanged = 0x80
 )
 
 // MaxMessage bounds a message's payload.

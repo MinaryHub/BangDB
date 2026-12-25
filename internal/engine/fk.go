@@ -33,7 +33,7 @@ const (
 	maxActionDepth = 1000
 )
 
-var errFK = &constraintError{"FOREIGN KEY constraint failed"}
+var errFK = &constraintError{msg: "FOREIGN KEY constraint failed"}
 
 // ---- CHECK ----
 
@@ -492,6 +492,22 @@ func (x *execCtx) parentUpdated(t *Table, old, newRow []any) error {
 // keyGone handles the rows that refer to old, a row of t that was deleted
 // or (newRow set) changed.
 func (x *execCtx) keyGone(t *Table, old, newRow []any) error {
+	err := x.keyActions(t, old, newRow)
+	if haltAction(err) == "FAIL" {
+		// A trigger stopped the actions and what they did stays, unless
+		// rows still refer to the key.
+		for _, ref := range t.referencedBy {
+			if vals, ok := fkValues(old, refCols(t, ref.fk)); ok {
+				if e := x.recheck(ref.fk, fkCheck{child: ref.child.Name, fk: ref.child.fkIndex(ref.fk), vals: vals}); e != nil {
+					return e
+				}
+			}
+		}
+	}
+	return err
+}
+
+func (x *execCtx) keyActions(t *Table, old, newRow []any) error {
 	x.actionDepth++
 	defer func() { x.actionDepth-- }()
 	if x.actionDepth > maxActionDepth {
@@ -549,7 +565,7 @@ func (x *execCtx) keyGone(t *Table, old, newRow []any) error {
 				continue
 			}
 			if action == "CASCADE" && newRow == nil {
-				if err := x.eraseRow(ref.child, k.rowid, cur, nil); err != nil {
+				if err := x.eraseRow(ref.child, "", k.rowid, cur, nil); err != nil {
 					return err
 				}
 				continue
@@ -567,7 +583,7 @@ func (x *execCtx) keyGone(t *Table, old, newRow []any) error {
 					}
 				}
 			}
-			if _, err := x.changeRow(ref.child, "", k.rowid, cur, upd, ref.fk.cols, nil); err != nil {
+			if _, err := x.changeRow(ref.child, "ABORT", k.rowid, cur, upd, ref.fk.cols, nil); err != nil {
 				return err
 			}
 			if action != "SET DEFAULT" {

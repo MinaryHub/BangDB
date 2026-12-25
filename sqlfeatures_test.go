@@ -236,7 +236,7 @@ func TestUnsupportedSQL(t *testing.T) {
 	for q, want := range map[string]string{
 		`CREATE TEMP TABLE b (x)`:             "expected TABLE or INDEX",
 		`ATTACH DATABASE 'x' AS y`:            "unknown statement",
-		`INSERT OR FAIL INTO a VALUES (1, 2)`: "expected IGNORE, REPLACE or ABORT",
+		`INSERT OR SKIP INTO a VALUES (1, 2)`: "expected ROLLBACK, ABORT, FAIL, IGNORE or REPLACE",
 		`PRAGMA foreign_keys = off`:           "cannot be turned off",
 		`PRAGMA nosuchpragma`:                 "pragma",
 		`CREATE TABLE sqlite_x (a)`:           "reserved",

@@ -160,8 +160,8 @@ func (x *execCtx) conflicts(t *Table, row []any, self int64) ([]conflict, error)
 			}
 		}
 	}
-	for _, ix := range t.indexes {
-		if !ix.Unique || ix.hasNull(row) {
+	for _, ix := range t.uniques {
+		if ix.hasNull(row) {
 			continue
 		}
 		if ok, err := ix.covers(row); err != nil {
@@ -183,40 +183,67 @@ func (x *execCtx) conflicts(t *Table, row []any, self int64) ([]conflict, error)
 // noRow is no row's id, for conflicts of a new row.
 const noRow = math.MinInt64
 
-// removeConflicts deletes the rows other than self that share a key with
-// row, for OR REPLACE. As in SQLite this fires no triggers, but foreign key
-// actions apply.
-func (x *execCtx) removeConflicts(t *Table, row []any, self int64) error {
-	clashes, err := x.conflicts(t, row, self)
-	if err != nil {
-		return err
+// or returns the conflict handling for c in a statement with OR or.
+func (c conflict) or(t *Table, or string) string {
+	switch {
+	case or != "":
+		return or
+	case c.ix == nil:
+		return t.RowidOr
+	}
+	return c.ix.Or
+}
+
+// mayConflict reports whether a statement with OR or does something else
+// than fail when a key of t is violated.
+func (t *Table) mayConflict(or string) bool { return or == "" && t.keyOr || or != "" && or != "ABORT" }
+
+// replaces reports whether a statement with OR or can delete rows of t that
+// it conflicts with.
+func (t *Table) replaces(or string) bool { return or == "" && t.keyOr || or == "REPLACE" }
+
+// settle handles the clashes of a new row: rows are deleted for REPLACE, but
+// only if no other key makes the statement skip the row or fail. As in
+// SQLite deleting them fires no triggers, but foreign key actions apply.
+func (x *execCtx) settle(t *Table, or string, clashes []conflict) (skip bool, err error) {
+	for _, cf := range clashes {
+		if cf.or(t, or) == "REPLACE" {
+			continue
+		}
+		if cf.ix == nil {
+			return violated(t.rowidViolated(), or)
+		}
+		return violated(cf.ix.violated(t), or)
 	}
 	for _, cf := range clashes {
 		// It may clash in several keys, or be gone by a foreign key action.
 		old, ok, err := x.getRow(t, cf.rowid)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !ok {
 			continue
 		}
 		if x.recursiveTriggers() { // as in SQLite, only then with DELETE triggers
-			err = x.eraseRow(t, cf.rowid, old, nil)
+			err = x.eraseRow(t, "REPLACE", cf.rowid, old, nil)
 		} else {
 			err = x.removeRow(t, cf.rowid, old)
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return false, nil
 }
 
-// replaceNulls gives NOT NULL columns that are NULL their default, for OR
-// REPLACE.
-func (x *execCtx) replaceNulls(t *Table, row []any) error {
+// replaceNulls gives NOT NULL columns that are NULL their default if the
+// conflict handling is REPLACE.
+func (x *execCtx) replaceNulls(t *Table, row []any, or string) error {
+	if or != "" && or != "REPLACE" {
+		return nil
+	}
 	for i, c := range t.Columns {
-		if row[i] != nil || !c.NotNull || c.defExpr == nil {
+		if row[i] != nil || !c.NotNull || c.defExpr == nil || or == "" && c.NotNullOr != "REPLACE" {
 			continue
 		}
 		var err error
@@ -387,10 +414,22 @@ func (t *Table) conflictTarget(u *upsert, oc *sql.OnConflict) error {
 // ---- INSERT ----
 
 func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
-	fail := func(err error) (Result, error) { return Result{}, err }
-	or := st.Or
-	if x.or != "" && st.OnConflict == nil {
-		or = x.or
+	or := cmp.Or(x.or, st.Or)
+	var t *Table
+	var res Result
+	fail := func(err error) (Result, error) {
+		if haltAction(err) == "FAIL" && t.kind != nil {
+			// The rows so far stay, but the one that failed uses up no id.
+			delete(x.tx.rowids, strings.ToLower(t.Name))
+			if last, ok, e := x.rows(t).Last(); e != nil {
+				return res, e
+			} else if ok {
+				if e := x.recordSequence(t, last); e != nil {
+					return res, e
+				}
+			}
+		}
+		return res, err
 	}
 	t, view, err := x.dmlTable(st.Table, "INSERT")
 	if err != nil {
@@ -443,8 +482,8 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 	if err != nil {
 		return fail(err)
 	}
-	if view && (st.OnConflict != nil || st.Or != "") {
-		return fail(fmt.Errorf("bangdb: cannot use ON CONFLICT or OR %s with view %s", st.Or, t.Name))
+	if view && st.OnConflict != nil {
+		return fail(fmt.Errorf("bangdb: cannot use ON CONFLICT with view %s", t.Name))
 	}
 	ups, err := x.compileUpsert(t, alias, st.OnConflict)
 	if err != nil {
@@ -452,7 +491,7 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 	}
 
 	before := !view && len(x.cat.tableTriggers(t, "BEFORE", "INSERT")) > 0
-	res := ret.result()
+	res = ret.result()
 	for _, vals := range src {
 		if err := x.tick(); err != nil {
 			return fail(err)
@@ -496,25 +535,25 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 				return fail(err)
 			}
 		}
-		if or == "REPLACE" {
-			if err := x.replaceNulls(t, row); err != nil {
-				return fail(err)
-			}
+		if err := x.replaceNulls(t, row, or); err != nil {
+			return fail(err)
 		}
 		if err := prepareRow(t, row); err != nil {
-			if or == "IGNORE" && ignorable(err) {
-				if t.autoIncrement() { // the row uses up its id
-					_, _, err = x.newRowid(t, row)
+			skip, err := violated(err, or)
+			if skip && t.autoIncrement() { // the row uses up its id
+				if _, _, err = x.newRowid(t, row); ignorable(err) {
+					err = nil
 				}
-				if err == nil || ignorable(err) {
-					continue
-				}
+			}
+			if err == nil {
+				continue
 			}
 			return fail(err)
 		}
 		id, free, err := x.newRowid(t, row)
 		if err != nil {
-			if or == "IGNORE" && ignorable(err) {
+			skip, err := violated(err, or)
+			if skip {
 				continue
 			}
 			return fail(err)
@@ -523,21 +562,13 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 		if free {
 			self = id
 		}
-		switch {
-		case or == "REPLACE":
-			if err := x.removeConflicts(t, row, self); err != nil {
-				return fail(err)
-			}
-		case ups != nil || or != "":
+		if ups != nil || t.mayConflict(or) {
 			clashes, err := x.conflicts(t, row, self)
 			if err != nil {
 				return fail(err)
 			}
-			if len(clashes) > 0 && or == "IGNORE" {
-				continue
-			}
 			// The first clause that names a conflicting key handles the
-			// row; without one the usual constraint error is raised.
+			// row; without one it is as if there was none.
 			var hit *upsert
 			var at conflict
 			for _, u := range ups {
@@ -553,6 +584,13 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 						return fail(err)
 					}
 				}
+				continue
+			}
+			skip, err := x.settle(t, or, clashes)
+			if err != nil {
+				return fail(err)
+			}
+			if skip {
 				continue
 			}
 		}
@@ -636,7 +674,7 @@ func (x *execCtx) upsertRow(t *Table, u *upsert, rowid int64, row []any, ret *re
 	if err != nil {
 		return err
 	}
-	_, err = x.changeRow(t, "", rowid, old, newRow, set, func(id int64, row []any) error {
+	_, err = x.changeRow(t, "ABORT", rowid, old, newRow, set, func(id int64, row []any) error {
 		res.RowsAffected++
 		return ret.add(res, id, row)
 	})
@@ -835,24 +873,24 @@ func (x *execCtx) execDelete(st *sql.Delete) (Result, error) {
 			}
 			tg.row = row
 		}
-		err := x.eraseRow(t, tg.rowid, tg.row, func(row []any) error {
+		err := x.eraseRow(t, "", tg.rowid, tg.row, func(row []any) error {
 			res.RowsAffected++
 			return ret.add(&res, tg.rowid, row)
 		})
 		if err != nil {
-			return Result{}, err
+			return res, err
 		}
 	}
 	return res, nil
 }
 
 // eraseRow deletes a row for a statement or a foreign key action: with the
-// table's triggers. deleted, if not nil, is called once the row is gone,
+// table's triggers, whose conflict handling is or. deleted, if not nil, is called once the row is gone,
 // before the AFTER triggers; it is not called if a trigger skips the row.
-func (x *execCtx) eraseRow(t *Table, rowid int64, row []any, deleted func(row []any) error) error {
+func (x *execCtx) eraseRow(t *Table, or string, rowid int64, row []any, deleted func(row []any) error) error {
 	cur := row
 	if x.hasTriggers(t) {
-		if err := x.fireTriggers(t, "BEFORE", "DELETE", "", rowid, row, 0, nil, nil); err != nil {
+		if err := x.fireTriggers(t, "BEFORE", "DELETE", or, rowid, row, 0, nil, nil); err != nil {
 			if errors.Is(err, errIgnoreRow) {
 				return nil
 			}
@@ -875,16 +913,13 @@ func (x *execCtx) eraseRow(t *Table, rowid int64, row []any, deleted func(row []
 			return err
 		}
 	}
-	return x.afterTriggers(t, "DELETE", "", rowid, row, 0, nil, nil)
+	return x.afterTriggers(t, "DELETE", or, rowid, row, 0, nil, nil)
 }
 
 // ---- UPDATE ----
 
 func (x *execCtx) execUpdate(st *sql.Update) (Result, error) {
-	or := st.Or
-	if x.or != "" {
-		or = x.or
-	}
+	or := cmp.Or(x.or, st.Or)
 	t, view, err := x.dmlTable(st.Table, "UPDATE")
 	if err != nil {
 		return Result{}, err
@@ -931,7 +966,7 @@ func (x *execCtx) execUpdate(st *sql.Update) (Result, error) {
 		return Result{}, err
 	}
 	res := ret.result()
-	reread := len(t.referencedBy) > 0 || x.hasTriggers(t) || or == "REPLACE"
+	reread := len(t.referencedBy) > 0 || x.hasTriggers(t) || t.replaces(or)
 	for _, tg := range targets {
 		if tg.row == nil || reread && !view {
 			row, ok, err := x.getRow(t, tg.rowid)
@@ -972,14 +1007,15 @@ func (x *execCtx) execUpdate(st *sql.Update) (Result, error) {
 			return ret.add(&res, id, row)
 		})
 		if err != nil {
-			return Result{}, err
+			return res, err
 		}
 	}
 	return res, nil
 }
 
 // changeRow updates a row for a statement or a foreign key action: with the
-// table's triggers, and or ("", IGNORE or REPLACE) for conflicts. set lists
+// table's triggers, and or for conflicts ("" for the constraints' own
+// clauses, which such actions and UPSERT do not follow). set lists
 // the columns assigned. changed, if not nil, is called with the row's new id
 // before the AFTER triggers. The result is false if the row was skipped.
 func (x *execCtx) changeRow(t *Table, or string, rowid int64, old, newRow []any, set []int, changed func(id int64, row []any) error) (bool, error) {
@@ -1011,14 +1047,20 @@ func (x *execCtx) changeRow(t *Table, or string, rowid int64, old, newRow []any,
 		}
 		old, newRow = cur, row
 	}
-	if or == "REPLACE" {
-		if err := x.replaceNulls(t, newRow); err != nil {
-			return false, err
-		}
+	if t.RowidCol >= 0 && newRow[t.RowidCol] == nil {
+		// not a constraint that OR IGNORE skips, as in SQLite
+		return false, fmt.Errorf("bangdb: column %s.%s: type mismatch: a row id cannot be NULL", t.Name, t.Columns[t.RowidCol].Name)
+	}
+	if err := x.replaceNulls(t, newRow, or); err != nil {
+		return false, err
 	}
 	err := prepareRow(t, newRow)
-	if err == nil && or == "REPLACE" {
-		if err := x.removeConflicts(t, newRow, rowid); err != nil {
+	if err == nil && t.mayConflict(or) {
+		clashes, err := x.conflicts(t, newRow, rowid)
+		if err != nil {
+			return false, err
+		}
+		if skip, err := x.settle(t, or, clashes); skip || err != nil {
 			return false, err
 		}
 		// Foreign key actions may have changed the row.
@@ -1033,9 +1075,7 @@ func (x *execCtx) changeRow(t *Table, or string, rowid int64, old, newRow []any,
 		id, err = x.checkUpdate(t, rowid, old, newRow)
 	}
 	if err != nil {
-		if or == "IGNORE" && ignorable(err) {
-			err = nil
-		}
+		_, err = violated(err, or)
 		return false, err
 	}
 	if err := x.applyUpdate(t, rowid, old, id, newRow); err != nil {
@@ -1055,10 +1095,6 @@ func (x *execCtx) changeRow(t *Table, or string, rowid int64, old, newRow []any,
 func (x *execCtx) checkUpdate(t *Table, oldID int64, old, newRow []any) (int64, error) {
 	newID := oldID
 	if t.RowidCol >= 0 {
-		if newRow[t.RowidCol] == nil {
-			// not a constraint that OR IGNORE skips, as in SQLite
-			return 0, fmt.Errorf("bangdb: column %s.%s: type mismatch: a row id cannot be NULL", t.Name, t.Columns[t.RowidCol].Name)
-		}
 		newID = newRow[t.RowidCol].(int64)
 	}
 	if tc := t.timeColumn(); tc >= 0 && !bytes.Equal(value.AppendKey(nil, old[tc]), value.AppendKey(nil, newRow[tc])) {
@@ -1072,15 +1108,11 @@ func (x *execCtx) checkUpdate(t *Table, oldID int64, old, newRow []any) (int64, 
 		if _, exists, err := x.getRow(t, newID); err != nil {
 			return 0, err
 		} else if exists {
-			name := "rowid"
-			if t.RowidCol >= 0 {
-				name = t.Columns[t.RowidCol].Name
-			}
-			return 0, constraintErr("UNIQUE constraint failed: %s.%s", t.Name, name)
+			return 0, t.rowidViolated()
 		}
 	}
-	for _, ix := range t.indexes {
-		if !ix.Unique || ix.pred == nil && bytes.Equal(ix.fullKey(old), ix.fullKey(newRow)) {
+	for _, ix := range t.uniques {
+		if ix.pred == nil && bytes.Equal(ix.fullKey(old), ix.fullKey(newRow)) {
 			continue
 		}
 		if err := x.checkUnique(t, ix, newRow, oldID); err != nil {
@@ -1134,10 +1166,10 @@ func (x *execCtx) applyUpdate(t *Table, oldID int64, old []any, newID int64, new
 	}
 	x.closureUpdated(t, old, newRow)
 	x.noteRowid(t, newID)
-	if err := x.parentUpdated(t, old, newRow); err != nil {
+	if err := x.recordSequence(t, newID); err != nil {
 		return err
 	}
-	return x.recordSequence(t, newID)
+	return x.parentUpdated(t, old, newRow)
 }
 
 // writeRow stores a row and its index entries without constraint checks.

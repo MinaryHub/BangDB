@@ -387,7 +387,6 @@ func (p *parser) parseCreate() (Stmt, error) {
 					return nil, err
 				}
 			}
-			conflict := false
 			if p.acceptKw("PRIMARY", "KEY") {
 				if ct.PrimaryKey != nil {
 					return nil, p.errf("more than one PRIMARY KEY constraint")
@@ -396,20 +395,30 @@ func (p *parser) parseCreate() (Stmt, error) {
 				if err != nil {
 					return nil, err
 				}
-				ct.PrimaryKey, conflict = cols, true
+				ct.PrimaryKey, ct.PrimaryKeyAt = cols, len(ct.Uniques)
+				if ct.PrimaryKeyOr, err = p.parseConflictClause(); err != nil {
+					return nil, err
+				}
 			} else if p.isKw("UNIQUE") && p.peekAt(1).kind == tOp && p.peekAt(1).text == "(" {
 				p.next()
 				cols, err := p.parseColumnList()
 				if err != nil {
 					return nil, err
 				}
-				ct.Uniques, conflict = append(ct.Uniques, cols), true
+				or, err := p.parseConflictClause()
+				if err != nil {
+					return nil, err
+				}
+				ct.Uniques, ct.UniquesOr = append(ct.Uniques, cols), append(ct.UniquesOr, or)
 			} else if p.acceptKw("CHECK") {
 				e, err := p.parseParenExpr()
 				if err != nil {
 					return nil, err
 				}
-				ct.Checks, conflict = append(ct.Checks, e), true
+				ct.Checks = append(ct.Checks, e)
+				if _, err := p.parseConflictClause(); err != nil { // without effect, as in SQLite
+					return nil, err
+				}
 			} else if p.acceptKw("FOREIGN", "KEY") {
 				cols, err := p.parseColumnList()
 				if err != nil {
@@ -430,11 +439,6 @@ func (p *parser) parseCreate() (Stmt, error) {
 					return nil, err
 				}
 				ct.Columns = append(ct.Columns, cd)
-			}
-			if conflict {
-				if err := p.parseConflictClause(); err != nil {
-					return nil, err
-				}
 			}
 			if !p.acceptOp(",") {
 				break
@@ -518,12 +522,20 @@ func (p *parser) parseCreate() (Stmt, error) {
 }
 
 // parseConflictClause parses the optional ON CONFLICT clause of a constraint.
-// ABORT, the default, is the only supported algorithm.
-func (p *parser) parseConflictClause() error {
-	if p.acceptKw("ON", "CONFLICT") && !p.acceptKw("ABORT") {
-		return p.errf("only ON CONFLICT ABORT is supported in a constraint (use INSERT OR %s)", strings.ToUpper(p.peek().text))
+func (p *parser) parseConflictClause() (string, error) {
+	if !p.acceptKw("ON", "CONFLICT") {
+		return "", nil
 	}
-	return nil
+	return p.parseConflictAction()
+}
+
+func (p *parser) parseConflictAction() (string, error) {
+	for _, action := range []string{"IGNORE", "REPLACE", "ABORT", "FAIL", "ROLLBACK"} {
+		if p.acceptKw(action) {
+			return action, nil
+		}
+	}
+	return "", p.errf("expected ROLLBACK, ABORT, FAIL, IGNORE or REPLACE")
 }
 
 // parseColumnList parses "(a [ASC|DESC], b, ...)". Sort directions are
@@ -620,15 +632,12 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 				return cd, err
 			}
 		}
-		if err := p.parseConflictClause(); err != nil {
-			return cd, err
-		}
 		switch {
 		case p.acceptKw("PRIMARY", "KEY"):
 			cd.PrimaryKey = true
 			p.acceptKw("ASC")
 			p.acceptKw("DESC")
-			if err := p.parseConflictClause(); err != nil {
+			if cd.PrimaryKeyOr, err = p.parseConflictClause(); err != nil {
 				return cd, err
 			}
 			if p.acceptKw("AUTOINCREMENT") || p.acceptKw("AUTO_INCREMENT") {
@@ -638,9 +647,18 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 			cd.AutoIncrement = true
 		case p.acceptKw("NOT", "NULL"):
 			cd.NotNull = true
+			if cd.NotNullOr, err = p.parseConflictClause(); err != nil {
+				return cd, err
+			}
 		case p.acceptKw("NULL"):
+			if _, err := p.parseConflictClause(); err != nil {
+				return cd, err
+			}
 		case p.acceptKw("UNIQUE"):
 			cd.Unique = true
+			if cd.UniqueOr, err = p.parseConflictClause(); err != nil {
+				return cd, err
+			}
 		case p.acceptKw("COLLATE"):
 			name, err := p.collationName()
 			if err != nil {
@@ -929,9 +947,6 @@ func (p *parser) parseInsert() (Stmt, error) {
 		return nil, p.errf("expected VALUES, SELECT or DEFAULT VALUES")
 	}
 	for next := &ins.OnConflict; p.acceptKw("ON", "CONFLICT"); next = &(*next).Next {
-		if ins.Or != "" {
-			return nil, p.errf("INSERT OR %s cannot be combined with ON CONFLICT", ins.Or)
-		}
 		if *next, err = p.parseOnConflict(); err != nil {
 			return nil, err
 		}
@@ -943,21 +958,12 @@ func (p *parser) parseInsert() (Stmt, error) {
 	return ins, err
 }
 
-// parseOrClause parses OR IGNORE, OR REPLACE or OR ABORT (the default) of
-// INSERT and UPDATE.
+// parseOrClause parses OR IGNORE, OR REPLACE etc. of INSERT and UPDATE.
 func (p *parser) parseOrClause() (string, error) {
 	if !p.acceptKw("OR") {
 		return "", nil
 	}
-	switch {
-	case p.acceptKw("IGNORE"):
-		return "IGNORE", nil
-	case p.acceptKw("REPLACE"):
-		return "REPLACE", nil
-	case p.acceptKw("ABORT"):
-		return "", nil
-	}
-	return "", p.errf("expected IGNORE, REPLACE or ABORT")
+	return p.parseConflictAction()
 }
 
 // parseOnConflict parses the rest of an ON CONFLICT clause.

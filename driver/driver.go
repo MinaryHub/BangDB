@@ -80,6 +80,16 @@ var _ io.Closer = (*connector)(nil)
 type conn struct {
 	c     *engine.Conn
 	owned *engine.DB
+	inTx  bool // between BeginTx and Commit or Rollback
+}
+
+// check fails if the transaction has ended early (INSERT OR ROLLBACK): the
+// statements after it must not run, and commit, on their own.
+func (c *conn) check() error {
+	if c.inTx && !c.c.InTx() {
+		return engine.ErrTxDone
+	}
+	return nil
 }
 
 func (c *conn) Prepare(query string) (driver.Stmt, error) { return &stmt{c: c, query: query}, nil }
@@ -100,12 +110,16 @@ func (c *conn) BeginTx(ctx context.Context, _ driver.TxOptions) (driver.Tx, erro
 	if _, err := c.c.ExecContext(ctx, "BEGIN"); err != nil {
 		return nil, err
 	}
+	c.inTx = true
 	return &tx{c: c}, nil
 }
 
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	vals, err := values(args)
 	if err != nil {
+		return nil, err
+	}
+	if err := c.check(); err != nil {
 		return nil, err
 	}
 	r, err := c.c.ExecContext(ctx, query, vals...)
@@ -118,6 +132,9 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	vals, err := values(args)
 	if err != nil {
+		return nil, err
+	}
+	if err := c.check(); err != nil {
 		return nil, err
 	}
 	r, err := c.c.QueryRows(ctx, query, vals...)
@@ -150,7 +167,12 @@ func values(args []driver.NamedValue) ([]any, error) {
 type tx struct{ c *conn }
 
 func (t *tx) Commit() error {
-	_, err := t.c.c.Exec("COMMIT")
+	err := t.c.check()
+	t.c.inTx = false
+	if err != nil {
+		return err
+	}
+	_, err = t.c.c.Exec("COMMIT")
 	if err != nil && t.c.c.InTx() {
 		// A deferred foreign key does not hold. database/sql regards the
 		// transaction as finished either way.
@@ -160,6 +182,11 @@ func (t *tx) Commit() error {
 }
 
 func (t *tx) Rollback() error {
+	ended := t.c.check() != nil
+	t.c.inTx = false
+	if ended {
+		return nil
+	}
 	_, err := t.c.c.Exec("ROLLBACK")
 	return err
 }

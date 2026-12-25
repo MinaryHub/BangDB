@@ -162,6 +162,7 @@ type session struct {
 	r      *bufio.Reader
 	w      *bufio.Writer
 	conn   *engine.Conn
+	inTx   bool                               // the state of the transaction last told to the client
 	cancel atomic.Pointer[context.CancelFunc] // of the running statement
 	msgs   chan message
 	done   chan struct{}
@@ -414,7 +415,7 @@ func (ss *session) writeDone(affected, lastID int64) error {
 	b := binary.AppendVarint(nil, affected)
 	b = binary.AppendVarint(b, lastID)
 	inTx := byte(0)
-	if ss.conn.InTx() {
+	if ss.inTx = ss.conn.InTx(); ss.inTx {
 		inTx = 1
 	}
 	return wire.WriteMsg(ss.w, wire.Done, append(b, inTx))
@@ -435,6 +436,10 @@ func (ss *session) writeErr(err error) error {
 		code = wire.CodeInterrupted
 	case errors.Is(err, auth.ErrForbidden):
 		code = wire.CodeForbidden
+	}
+	if inTx := ss.conn.InTx(); inTx != ss.inTx {
+		ss.inTx = inTx
+		code |= wire.CodeTxChanged
 	}
 	return wire.WriteMsg(ss.w, wire.Error, append([]byte{code}, err.Error()...))
 }

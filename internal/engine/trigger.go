@@ -17,7 +17,7 @@ import (
 // UPSERT's update) changes, inside the statement: a failing trigger fails
 // the statement. NEW.col and OLD.col name the row after and before the
 // change (NEW for INSERT and UPDATE, OLD for UPDATE and DELETE).
-// RAISE(ABORT|FAIL|ROLLBACK, 'message') fails the statement;
+// RAISE(ABORT|FAIL|ROLLBACK, 'message') fails the statement (see haltError);
 // RAISE(IGNORE) in a BEFORE trigger skips the row. Rows changed by foreign
 // key actions (CASCADE, SET NULL, SET DEFAULT) fire the triggers of their
 // table, rows removed by OR REPLACE do not.
@@ -150,7 +150,8 @@ var errIgnoreRow = errors.New("bangdb: RAISE(IGNORE) outside a trigger")
 // raiseError is RAISE(ABORT|FAIL|ROLLBACK, message).
 type raiseError struct{ msg string }
 
-func (e *raiseError) Error() string { return "bangdb: " + e.msg }
+func (e *raiseError) Error() string        { return "bangdb: " + e.msg }
+func (e *raiseError) Is(target error) bool { return target == ErrConstraint }
 
 const maxTriggerDepth = 32
 
@@ -305,7 +306,7 @@ func (c *compiler) compileRaise(f *sql.Func) (evalFn, error) {
 			if err != nil {
 				return nil, err
 			}
-			return nil, &raiseError{value.ToString(m)}
+			return nil, halt(kind, &raiseError{value.ToString(m)})
 		}, nil
 	}
 	return nil, errors.New("bangdb: RAISE needs IGNORE, ABORT, FAIL or ROLLBACK")
