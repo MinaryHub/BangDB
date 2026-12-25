@@ -2,8 +2,10 @@ package engine
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,6 +37,7 @@ type selectPlan struct {
 	bare     int // the MIN or MAX whose row gives the columns outside of aggregates, or -1
 	wins     []*winSpec
 	groupBy  []evalFn
+	groups   *grouping // set if there are several groupings
 	having   evalFn
 	ordered  bool // the scan already delivers rows in ORDER BY order
 }
@@ -65,18 +68,8 @@ func (x *execCtx) planSelect(st *sql.Select) (*selectPlan, error) {
 		return nil, err
 	}
 
-	p.agg = len(st.GroupBy) > 0 || st.Having != nil
-	for _, it := range st.Items {
-		if !it.Star && x.hasAggregate(it.Expr) {
-			p.agg = true
-		}
-	}
-	for _, o := range st.OrderBy {
-		if x.hasAggregate(o.Expr) {
-			p.agg = true
-		}
-	}
-	c := &compiler{x: x, sc: p.sc, allowAgg: p.agg, aggs: &p.aggs, wins: &p.wins}
+	p.agg = len(st.GroupBy) > 0 || st.GroupSets != nil || st.Having != nil
+	c := &compiler{x: x, sc: p.sc, aggs: &p.aggs, wins: &p.wins}
 
 	// Projection.
 	var exprs []sql.Expr
@@ -112,6 +105,17 @@ func (x *execCtx) planSelect(st *sql.Select) (*selectPlan, error) {
 		p.outTypes = append(p.outTypes, c.typeOf(e))
 		p.colls = append(p.colls, c.collationOf(e))
 	}
+	aliases = map[string]sql.Expr{}
+	for _, it := range st.Items {
+		if it.Alias != "" {
+			aliases[strings.ToLower(it.Alias)] = it.Expr
+		}
+	}
+	if p.agg {
+		if err := x.planGroupBy(p, c, st, aliases); err != nil {
+			return nil, err
+		}
+	}
 	for _, e := range exprs {
 		f, err := c.compile(e)
 		if err != nil {
@@ -120,12 +124,7 @@ func (x *execCtx) planSelect(st *sql.Select) (*selectPlan, error) {
 		p.items = append(p.items, f)
 	}
 
-	c.aliases = map[string]sql.Expr{}
-	for _, it := range st.Items {
-		if it.Alias != "" {
-			c.aliases[strings.ToLower(it.Alias)] = it.Expr
-		}
-	}
+	c.aliases = aliases
 	// ORDER BY: output ordinal, output alias, or an expression.
 	for _, o := range st.OrderBy {
 		of := orderFn{outIdx: -1}
@@ -162,27 +161,12 @@ func (x *execCtx) planSelect(st *sql.Select) (*selectPlan, error) {
 		p.orderBy = append(p.orderBy, of)
 	}
 
+	p.agg = p.agg || len(p.aggs) > 0
 	if !p.agg && !st.Distinct && len(st.OrderBy) > 0 && len(p.levels) > 0 && len(p.wins) == 0 {
 		p.ordered = p.useScanOrder(st)
 	}
 	defer p.coveringIndexes() // once every expression is compiled
 	if p.agg {
-		gc := &compiler{x: x, sc: p.sc, aliases: c.aliases} // GROUP BY may name a select alias
-		for _, g := range st.GroupBy {
-			if i, err := ordinal(g, len(exprs), "GROUP BY"); err != nil {
-				return nil, err
-			} else if i >= 0 {
-				g = exprs[i]
-			}
-			if x.hasAggregate(g) {
-				return nil, errors.New("bangdb: aggregate functions are not allowed in GROUP BY")
-			}
-			f, err := gc.compile(g)
-			if err != nil {
-				return nil, err
-			}
-			p.groupBy = append(p.groupBy, withCollation(f, gc.collationOf(g)))
-		}
 		if st.Having != nil {
 			hc := *c
 			hc.wins = nil
@@ -198,6 +182,37 @@ func (x *execCtx) planSelect(st *sql.Select) (*selectPlan, error) {
 		}
 	}
 	return p, nil
+}
+
+// planGroupBy plans the GROUP BY clause of st. Its terms may be columns,
+// aliases, ordinals of the result or other expressions.
+func (x *execCtx) planGroupBy(p *selectPlan, c *compiler, st *sql.Select, aliases map[string]sql.Expr) error {
+	gc := &compiler{x: x, sc: p.sc, aliases: aliases}
+	terms := make([]sql.Expr, len(st.GroupBy))
+	for k, g := range st.GroupBy {
+		if i, err := ordinal(g, len(p.exprs), "GROUP BY"); err != nil {
+			return err
+		} else if i >= 0 {
+			g = p.exprs[i]
+		}
+		if x.hasAggregate(g) {
+			return errors.New("bangdb: aggregate functions are not allowed in GROUP BY")
+		}
+		f, err := gc.compile(g)
+		if err != nil {
+			return err
+		}
+		p.groupBy = append(p.groupBy, withCollation(f, gc.collationOf(g)))
+		terms[k] = expandAliases(g, p.sc, aliases)
+	}
+	if len(terms) == 0 && st.GroupSets == nil {
+		return nil
+	}
+	var err error
+	if c.group, err = newGrouping(gc, terms, st.GroupSets); err == nil && st.GroupSets != nil {
+		p.groups = c.group
+	}
+	return err
 }
 
 func countStars(items []sql.SelectItem) int {
@@ -426,10 +441,11 @@ func (r *selectRun) small() bool {
 	case accRowidEq:
 		return true
 	case accRowidIn:
-		return len(acc.eq) <= 256
+		n, ok := acc.in.size()
+		return ok && n <= 256
 	case accIndex:
 		return acc.ix.Unique && len(acc.prefix) == len(acc.ix.cols) ||
-			acc.ix.Unique && len(acc.prefix) == len(acc.ix.cols)-1 && acc.in != nil && len(acc.in) <= 256
+			acc.ix.Unique && len(acc.prefix) == len(acc.ix.cols)-1 && acc.in != nil && acc.in.sub == nil && len(acc.in.list) <= 256
 	}
 	return false
 }
@@ -627,7 +643,7 @@ func (x *execCtx) runSelect(r *selectRun, sink func(vals []any) (bool, error)) e
 			return err
 		}
 		for i, r := range winRows {
-			e.row, e.aggs, e.wins = r.row, r.aggs, vals[i]
+			e.row, e.aggs, e.group, e.wins = r.row, r.aggs, r.group, vals[i]
 			if err := project(); err != nil {
 				return err
 			}
@@ -744,6 +760,7 @@ func (s *streamState) emit() (bool, error) {
 type group struct {
 	row    []any
 	states []*aggState
+	keys   *groupKeys // nil if there is just one grouping
 }
 
 // runGrouped aggregates in a hash table. When the groups outgrow the sort
@@ -752,12 +769,15 @@ type group struct {
 func (x *execCtx) runGrouped(p *selectPlan, e *env, project func() error) error {
 	groups := map[string]*group{}
 	var order []*group
-	newGroup := func() *group {
-		g := &group{row: append([]any(nil), e.row...)}
+	newGroup := func(set int) (g *group, err error) {
+		g = &group{row: append([]any(nil), e.row...)}
 		for _, s := range p.aggs {
 			g.states = append(g.states, newAggState(s))
 		}
-		return g
+		if p.groups != nil {
+			g.keys, err = p.groups.start(set, e)
+		}
+		return g, err
 	}
 	step := func(g *group) error {
 		for i, st := range g.states {
@@ -777,6 +797,23 @@ func (x *execCtx) runGrouped(p *selectPlan, e *env, project func() error) error 
 	spill := newSorter(cfg, func(a, b []any) bool { return bytes.Compare(a[0].([]byte), b[0].([]byte)) < 0 })
 	defer spill.Close()
 	spilling := false
+	add := func(set int, key []byte) error {
+		g := groups[string(key)]
+		if g == nil {
+			if spilling {
+				return spill.Add(append([]any{key}, e.row...))
+			}
+			var err error
+			if g, err = newGroup(set); err != nil {
+				return err
+			}
+			groups[string(key)] = g
+			order = append(order, g)
+			used += 2*len(key) + rowBytes(g.row) + 160*len(g.states) + 160 // map entry, group, states
+			spilling = cfg.limit > 0 && used > cfg.limit/2
+		}
+		return step(g)
+	}
 	emit := func() (bool, error) {
 		var key []byte
 		for _, f := range p.groupBy {
@@ -786,18 +823,30 @@ func (x *execCtx) runGrouped(p *selectPlan, e *env, project func() error) error 
 			}
 			key = value.AppendEqualKey(key, v)
 		}
-		g := groups[string(key)]
-		if g == nil {
-			if spilling {
-				return true, spill.Add(append([]any{key}, e.row...))
+		return true, add(0, key)
+	}
+	if p.groups != nil {
+		// The keys of the groupings start with the number of the grouping.
+		parts := make([][]byte, len(p.groupBy))
+		emit = func() (bool, error) {
+			for i, f := range p.groupBy {
+				v, err := f(e)
+				if err != nil {
+					return false, err
+				}
+				parts[i] = value.AppendEqualKey(parts[i][:0], v)
 			}
-			g = newGroup()
-			groups[string(key)] = g
-			order = append(order, g)
-			used += 2*len(key) + rowBytes(g.row) + 160*len(g.states) + 160 // map entry, group, states
-			spilling = cfg.limit > 0 && used > cfg.limit/2
+			for set, terms := range p.groups.sets {
+				key := binary.BigEndian.AppendUint16(nil, uint16(set))
+				for _, i := range terms {
+					key = append(key, parts[i]...)
+				}
+				if err := add(set, key); err != nil {
+					return false, err
+				}
+			}
+			return true, nil
 		}
-		return true, step(g)
 	}
 	if len(p.levels) == 0 {
 		if ok, err := passes(p.final, e); err != nil {
@@ -810,15 +859,35 @@ func (x *execCtx) runGrouped(p *selectPlan, e *env, project func() error) error 
 	} else if err := x.runJoin(p.levels, p.final, e, emit); err != nil {
 		return err
 	}
-	// An aggregate query without GROUP BY always yields one row.
-	if len(order) == 0 && len(p.groupBy) == 0 {
+	// An aggregate query without GROUP BY always yields one row, and so does
+	// a grouping by nothing.
+	if len(order) == 0 {
 		for i := range e.row {
 			e.row[i] = nil
 		}
-		order = append(order, newGroup())
+		sets := [][]int{nil}
+		if p.groups != nil {
+			sets = p.groups.sets
+		} else if len(p.groupBy) > 0 {
+			sets = nil
+		}
+		for set, terms := range sets {
+			if len(terms) == 0 {
+				g, err := newGroup(set)
+				if err != nil {
+					return err
+				}
+				order = append(order, g)
+			}
+		}
+	} else if p.groups != nil {
+		slices.SortStableFunc(order, func(a, b *group) int { return a.keys.set - b.keys.set })
 	}
 	finish := func(g *group) error {
-		e.row = g.row
+		e.row, e.group = g.row, g.keys
+		if p.groups != nil {
+			p.groups.clear(g.keys.set, g.row)
+		}
 		e.aggs = make([]any, len(g.states))
 		for i, st := range g.states {
 			v, err := st.result()
@@ -871,7 +940,14 @@ func (x *execCtx) runGrouped(p *selectPlan, e *env, project func() error) error 
 		copy(row, rec[1:])
 		e.row = row
 		if cur == nil {
-			cur, curKey = newGroup(), rec[0].([]byte)
+			curKey = rec[0].([]byte)
+			set := 0
+			if p.groups != nil {
+				set = int(binary.BigEndian.Uint16(curKey))
+			}
+			if cur, err = newGroup(set); err != nil {
+				return err
+			}
 		}
 		if err := step(cur); err != nil {
 			return err
@@ -1130,7 +1206,7 @@ func (p *selectPlan) useScanOrder(st *sql.Select) bool {
 	if len(cols) == 1 && cols[0] == -1 {
 		desc := dirs[0]
 		switch acc.kind {
-		case accFull, accRowidRange, accTimeRange:
+		case accFull, accRowidRange, accTimeRange, accRowidIn:
 			acc.reverse = desc
 			if l.t.timeColumn() >= 0 {
 				acc.desc += " (ordered by time)"

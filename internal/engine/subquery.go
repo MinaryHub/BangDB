@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/knoxxr/bangdb/internal/sql"
 	"github.com/knoxxr/bangdb/internal/value"
@@ -15,6 +16,7 @@ type subplan struct {
 	run        *selectRun
 	oc         *outerCtx
 	correlated bool
+	level      int // the last level of the query around it that it uses, or -1
 
 	cached bool
 	rows   [][]any
@@ -47,14 +49,18 @@ func (c *compiler) subplan(sel *sql.Select) (*subplan, error) {
 	if sc == nil {
 		sc = &scope{outer: c.x.outer}
 	}
-	oc := &outerCtx{sc: sc}
+	oc := &outerCtx{sc: sc, c: c}
 	inner := *c.x
 	inner.outer = oc
-	run, err := inner.prepareSelect(sel)
+	var run *selectRun
+	level, err := sc.levelUsed(func() (err error) {
+		run, err = inner.prepareSelect(sel)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return &subplan{x: &inner, run: run, oc: oc, correlated: oc.used}, nil
+	return &subplan{x: &inner, run: run, oc: oc, correlated: oc.used, level: level}, nil
 }
 
 // rows runs the subquery for the outer row e and returns up to limit rows
@@ -76,6 +82,13 @@ func (sp *subplan) results(e *env, limit int) ([][]any, error) {
 		sp.cached, sp.rows = true, out
 	}
 	return out, nil
+}
+
+// each runs the subquery for the outer row e and passes its rows to visit,
+// which returns false to stop.
+func (sp *subplan) each(e *env, visit func(row []any) (bool, error)) error {
+	sp.oc.cur = e
+	return sp.x.runSelect(sp.run, visit)
 }
 
 func (sp *subplan) columns() int { return len(sp.run.p.cols) }
@@ -144,7 +157,10 @@ func (c *compiler) compileExists(x *sql.Exists) (evalFn, error) {
 // compileInSubquery: x [NOT] IN (SELECT y ...), with SQL's NULL rules; x may
 // be a row value.
 func (c *compiler) compileInSubquery(x *sql.In) (evalFn, error) {
-	sp, err := c.subplan(x.Sub)
+	if x.Op != "" {
+		return c.compileQuantified(x)
+	}
+	sp, err := c.sharedSubplan(x.Sub, true) // see lookupIn
 	if err != nil {
 		return nil, err
 	}
@@ -279,6 +295,173 @@ func (c *compiler) compileInSubquery(x *sql.In) (evalFn, error) {
 		}
 		return boolVal(not), nil
 	}, nil
+}
+
+// compileQuantified: x op ANY (SELECT y ...) and x op ALL (SELECT y ...).
+// The smallest and the largest value of the subquery decide it: if the
+// comparison holds for any value, it does for one of these; if it fails for
+// any, likewise.
+func (c *compiler) compileQuantified(x *sql.In) (evalFn, error) {
+	word := "ANY"
+	if x.All {
+		word = "ALL"
+	}
+	if _, ok := x.X.(*sql.Row); ok {
+		return nil, fmt.Errorf("bangdb: row values can only be used with = ANY and != ALL, not with %s %s", x.Op, word)
+	}
+	sp, err := c.subplan(x.Sub)
+	if err != nil {
+		return nil, err
+	}
+	if sp.columns() != 1 {
+		return nil, fmt.Errorf("bangdb: subquery in %s returns %d columns, expected 1", word, sp.columns())
+	}
+	lhs, err := c.compile(x.X)
+	if err != nil {
+		return nil, err
+	}
+	cl, cr := affinityConv(c.affinityOf(x.X), sp.run.affinity(0))
+	coll := c.collationOf(x.X)
+	if coll == "" {
+		coll = sp.run.collation(0)
+	}
+	fold := collationConv(coll)
+	lhs, cr = cl.then(fold).apply(x.X, lhs), cr.then(fold)
+	op, all := x.Op, x.All
+	var rows [][]any // that lo, hi and sawNull are of
+	var lo, hi any
+	var sawNull, known bool
+	return func(e *env) (any, error) {
+		v, err := lhs(e)
+		if err != nil {
+			return nil, err
+		}
+		if !known || !sp.cached {
+			if rows, err = sp.results(e, 0); err != nil {
+				return nil, err
+			}
+			lo, hi, sawNull, known = nil, nil, false, true
+			for _, r := range rows {
+				y := cr.of(r[0])
+				if y == nil {
+					sawNull = true
+					continue
+				}
+				if lo == nil || value.Compare(y, lo) < 0 {
+					lo = y
+				}
+				if hi == nil || value.Compare(y, hi) > 0 {
+					hi = y
+				}
+			}
+		}
+		if len(rows) == 0 {
+			return boolVal(all), nil
+		}
+		if v == nil {
+			return nil, nil
+		}
+		if lo != nil {
+			a, b := satisfies(op, value.Compare(v, lo)), satisfies(op, value.Compare(v, hi))
+			if all && !(a && b) || !all && (a || b) {
+				return boolVal(!all), nil
+			}
+		}
+		if sawNull {
+			return nil, nil
+		}
+		return boolVal(all), nil
+	}, nil
+}
+
+// lookupIn reports whether cj, a condition of level lvl, is of the form
+// x IN (SELECT ...) and the subquery only depends on the levels before, so
+// that its values may be looked up in an index on x.
+func (x *execCtx) lookupIn(c *compiler, cj sql.Expr, lvl int) bool {
+	in, ok := cj.(*sql.In)
+	if !ok || in.Sub == nil || in.Not || in.Op != "" || containsSubquery(in.X) {
+		return false
+	}
+	if _, ok := in.X.(*sql.Row); ok {
+		return false
+	}
+	sp, err := c.sharedSubplan(in.Sub, true)
+	return err == nil && sp.level < lvl
+}
+
+// inSubquery returns the search for x IN (SELECT y ...), given that x is
+// the key column (or expression) col of level l, or nil if the comparison
+// converts x.
+func (c *compiler) inSubquery(x *sql.In, l *level, col int) (*candidate, error) {
+	sp, err := c.sharedSubplan(x.Sub, true)
+	if err != nil || sp.columns() != 1 {
+		return nil, err
+	}
+	aff := sp.run.affinity(0)
+	convX, conv := affinityConv(c.affinityOf(x.X), aff)
+	if convX != nil && !l.keepsValue(col, aff) {
+		return nil, nil
+	}
+	coll := c.collationOf(x.X)
+	if coll == "" {
+		coll = sp.run.collation(0)
+	}
+	return &candidate{col: col, op: "IN", sub: sp, conv: conv, coll: indexCollation(coll)}, nil
+}
+
+// inValues are the values searched for by an IN condition.
+type inValues struct {
+	list []evalFn
+	sub  *subplan
+	conv conv
+	vals []any // of sub, if it does not depend on the row
+}
+
+// of returns the values, each once and in ascending order, without NULL.
+func (in *inValues) of(e *env) ([]any, error) {
+	if in.vals != nil {
+		return in.vals, nil
+	}
+	var vals []any
+	if in.sub != nil {
+		rows, err := in.sub.results(e, 0)
+		if err != nil {
+			return nil, err
+		}
+		vals = make([]any, 0, len(rows))
+		for _, r := range rows {
+			if v := in.conv.of(r[0]); v != nil {
+				vals = append(vals, v)
+			}
+		}
+	} else {
+		vals = make([]any, 0, len(in.list))
+		for _, f := range in.list {
+			v, err := f(e)
+			if err != nil {
+				return nil, err
+			}
+			if v != nil {
+				vals = append(vals, v)
+			}
+		}
+	}
+	slices.SortFunc(vals, value.Compare)
+	vals = slices.CompactFunc(vals, func(a, b any) bool { return value.Compare(a, b) == 0 })
+	if in.sub != nil && in.sub.cached {
+		in.vals = vals
+	}
+	return vals, nil
+}
+
+// size is the number of values, if known.
+func (in *inValues) size() (int, bool) { return len(in.list), in.sub == nil }
+
+func (in *inValues) String() string {
+	if in.sub != nil {
+		return "SELECT ..."
+	}
+	return fmt.Sprintf("%d values", len(in.list))
 }
 
 // numKey is a key under which values that compare equal collide.

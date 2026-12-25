@@ -160,6 +160,14 @@ func formatExpr(sb *fmtBuf, e Expr) {
 		not(x.Not, " "+strings.ToUpper(strconv.FormatBool(x.Want)))
 	case *In:
 		formatOperand(sb, x.X)
+		if x.Op != "" {
+			q := " ANY (SELECT ...)"
+			if x.All {
+				q = " ALL (SELECT ...)"
+			}
+			sb.WriteString(" " + x.Op + q)
+			break
+		}
 		not(x.Not, " IN (")
 		if x.Sub != nil {
 			sb.WriteString("SELECT ...")

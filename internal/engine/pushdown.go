@@ -190,7 +190,7 @@ func pushIntoPart(p *sql.Select, k int, f derivedFilter) (*sql.Select, bool) {
 	if k >= len(p.Items) {
 		return nil, false
 	}
-	grouped := len(p.GroupBy) > 0
+	grouped := len(p.GroupBy) > 0 || p.GroupSets != nil
 	for i, it := range p.Items {
 		if it.Star || hasWindow(it.Expr) {
 			return nil, false
@@ -419,10 +419,11 @@ func (x *execCtx) filteredCTE(def *cteDef, filters []derivedFilter) (*cteDef, []
 	}
 	var sel *sql.Select
 	var pushed []derivedFilter
-	if def.recursive && selectRefersTo(def.sel, def.name) {
-		sel, pushed = x.pushIntoRecursive(def, filters)
-	} else {
+	switch len(def.cycle()) {
+	case 0:
 		sel, pushed = pushIntoSelect(def.sel, outputNames(def.sel, def.columns), filters)
+	case 1:
+		sel, pushed = x.pushIntoRecursive(def, filters)
 	}
 	if sel == nil {
 		return nil, nil, nil

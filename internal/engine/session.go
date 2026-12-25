@@ -129,7 +129,7 @@ func isBuiltinFunc(name string) bool {
 	_, scalar := scalarFuncs[name]
 	_, context := contextFuncs[name]
 	_, window := windowArgs[name]
-	return scalar || context || window || isAggregateName(name) || name == "CAST" || name == "RAISE"
+	return scalar || context || window || isAggregateName(name) || name == "CAST" || name == "RAISE" || name == "GROUPING"
 }
 
 // functionList returns the rows of PRAGMA function_list: name, type (s, w or

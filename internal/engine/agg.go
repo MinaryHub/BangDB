@@ -185,10 +185,74 @@ func (c *compiler) aggregateSpec(f *sql.Func) (*aggSpec, error) {
 	return spec, nil
 }
 
+// aggregateOwner returns the enclosing query that the aggregate call f
+// belongs to, or nil if it is that of c. As in SQLite and the standard, it is
+// the innermost query with a table that the arguments use, or the one with
+// the call if they use none.
+func (c *compiler) aggregateOwner(f *sql.Func) *outerCtx {
+	if c.sc == nil || c.sc.outer == nil || c.sc.outer.sc == nil || c.sc.outer.c == nil {
+		return nil
+	}
+	// Compile it to see which columns are used.
+	var used [][]bool
+	each := func(fn func(sc *scope, o *outerCtx)) {
+		fn(c.sc, nil)
+		for o := c.sc.outer; o != nil && o.sc != nil; o = o.sc.outer {
+			fn(o.sc, o)
+		}
+	}
+	each(func(sc *scope, _ *outerCtx) { used, sc.used = append(used, sc.used), nil })
+	(&compiler{x: c.x, sc: c.sc, aliases: c.aliases}).aggregateSpec(f) // an error will come up again
+	var owner *outerCtx
+	found, i := false, 0
+	each(func(sc *scope, o *outerCtx) {
+		now := sc.used
+		sc.used = used[i]
+		for slot, u := range now {
+			if u {
+				sc.markUsed(slot)
+				if !found {
+					found, owner = true, o
+				}
+			}
+		}
+		i++
+	})
+	return owner
+}
+
+// hasOwnAggregate reports whether e contains an aggregate call that belongs
+// to the query of c.
+func (c *compiler) hasOwnAggregate(e sql.Expr) bool {
+	found := false
+	walk(e, func(n sql.Expr) {
+		if f, ok := n.(*sql.Func); ok && !found && f.Over == nil && c.isAggregate(f.Name) && (!isAggregateName(f.Name) || isAggregateCall(f)) {
+			found = c.aggregateOwner(f) == nil
+		}
+	})
+	return found
+}
+
 // compileAggregate compiles an aggregate call of a grouped query: its value
-// is e.aggs[i] once the group is complete.
+// is e.aggs[i] once the group is complete. In a subquery it may belong to an
+// enclosing query, which then computes it.
 func (c *compiler) compileAggregate(f *sql.Func) (evalFn, error) {
-	if !c.allowAgg || c.aggs == nil {
+	if o := c.aggregateOwner(f); o != nil {
+		fn := o.aggs[f]
+		if fn == nil {
+			var err error
+			if fn, err = o.c.compileAggregate(f); err != nil {
+				return nil, err
+			}
+			if o.aggs == nil {
+				o.aggs = map[*sql.Func]evalFn{}
+			}
+			o.aggs[f] = fn
+		}
+		c.sc.markOuter(o)
+		return o.eval(fn), nil
+	}
+	if c.aggs == nil {
 		return nil, fmt.Errorf("bangdb: misuse of aggregate function %s()", f.Name)
 	}
 	spec, err := (&compiler{x: c.x, sc: c.sc, aliases: c.aliases}).aggregateSpec(f)

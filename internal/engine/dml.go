@@ -20,14 +20,14 @@ import (
 func tableScope(t *Table, alias string, level int, qualifiedOnly bool) []scopeCol {
 	alias = strings.ToLower(alias)
 	var cols []scopeCol
-	for _, c := range t.Columns {
+	for i, c := range t.Columns {
 		typ := c.Type
 		if c.outType != "" {
 			typ = c.outType
 		}
-		cols = append(cols, scopeCol{table: alias, name: strings.ToLower(c.Name), level: level, hidden: qualifiedOnly, coll: c.Collate, typ: typ})
+		cols = append(cols, scopeCol{table: alias, name: strings.ToLower(c.Name), level: level, hidden: qualifiedOnly, coll: c.Collate, typ: typ, rowid: i == t.RowidCol})
 	}
-	return append(cols, scopeCol{table: alias, name: "rowid", level: level, hidden: true, typ: value.Integer})
+	return append(cols, scopeCol{table: alias, name: "rowid", level: level, hidden: true, typ: value.Integer, rowid: true})
 }
 
 // dmlTable finds the table that an INSERT, UPDATE or DELETE changes. view is
@@ -492,6 +492,7 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 
 	before := !view && len(x.withTemp().tableTriggers(t, "BEFORE", "INSERT")) > 0
 	res = ret.result()
+	x.changing = true
 	for _, vals := range src {
 		if err := x.tick(); err != nil {
 			return fail(err)
@@ -753,6 +754,7 @@ func (x *execCtx) collect(q changeQuery) ([]target, error) {
 			return nil, err
 		}
 	}
+	x.changing = true
 	n := len(q.t.Columns)
 	kept := func(i int) bool { return i < collectRowsKept || levels[0].virtual != nil } // rows of a view exist only here
 	e := x.newEnv(len(sc.cols))

@@ -76,6 +76,7 @@ type source struct {
 	virtual [][]any
 	lazy    func() ([][]any, error)
 	fn      *tableFunc
+	lateral *subplan
 	rec     *cteDef // the recursive WITH table being computed that it reads
 	pushed  []derivedFilter
 	nested  *scope // columns of a parenthesised join
@@ -111,14 +112,26 @@ func notNil(rows [][]any) [][]any {
 	return rows
 }
 
-// source finds the table that items[i] names, computing derived tables.
-func (x *execCtx) source(items []fromItem, i int, where sql.Expr) (source, error) {
+// source finds the table that items[i] names, computing derived tables. sc
+// has the columns of the tables before it.
+func (x *execCtx) source(sc *scope, items []fromItem, i int, where sql.Expr) (source, error) {
 	ref := items[i].ref
 	s := source{alias: ref.Alias}
 	if s.alias == "" {
 		s.alias = ref.Name
 	}
 	filters := func() []derivedFilter { return x.derivedFilters(items, i, where, s.alias) }
+	if ref.Lateral {
+		sp, err := (&compiler{x: x, sc: sc}).subplan(ref.Sub)
+		if err != nil {
+			return s, err
+		}
+		if sp.level >= 0 { // otherwise it is like any derived table
+			p := sp.run.p
+			s.lateral, s.t, s.virtual = sp, virtualTable(s.alias, p.cols, p.outTypes, p.colls), [][]any{}
+			return s, nil
+		}
+	}
 	switch {
 	case ref.Func:
 		fn, err := x.tableFunc(ref.Name, len(ref.Args))
@@ -245,12 +258,12 @@ func (x *execCtx) buildLevels(items []fromItem, where sql.Expr, aliases map[stri
 	seen := map[string]bool{}
 	lastRight := -1
 	for i, item := range items {
-		s, err := x.source(items, i, where)
+		s, err := x.source(sc, items, i, where)
 		if err != nil {
 			return fail(err)
 		}
 		l := &level{t: s.t, alias: s.alias, offset: len(sc.cols), left: item.left, right: item.right,
-			virtual: s.virtual, lazy: s.lazy, fn: s.fn, pushed: pushedDesc(s.pushed), hint: item.ref.Index, noIndex: item.ref.NotIndexed}
+			virtual: s.virtual, lazy: s.lazy, fn: s.fn, lateral: s.lateral, pushed: pushedDesc(s.pushed), hint: item.ref.Index, noIndex: item.ref.NotIndexed}
 		if item.right {
 			lastRight = i
 		}
@@ -308,26 +321,26 @@ func (x *execCtx) buildLevels(items []fromItem, where sql.Expr, aliases map[stri
 			items[i].on = and(item.on, on)
 		}
 	}
-	c := &compiler{x: x, sc: sc}
+	c := &compiler{x: x, sc: sc, aliases: aliases}
 	for i, l := range levels {
+		if l.lateral != nil && i <= lastRight {
+			return fail(fmt.Errorf("bangdb: the LATERAL subquery %s cannot be used with a RIGHT or FULL JOIN after it", l.alias))
+		}
 		if l.fn == nil {
 			continue
 		}
 		// The arguments are evaluated for each row of the tables before.
 		for _, a := range items[i].ref.Args {
-			if containsSubquery(a) || x.hasAggregate(a) {
-				return fail(fmt.Errorf("bangdb: subqueries and aggregate functions are not allowed in the arguments of %s()", l.fn.name))
-			}
-			lvl, err := maxLevel(a, sc)
+			var f evalFn
+			lvl, err := sc.levelUsed(func() (err error) {
+				f, err = c.compile(a)
+				return err
+			})
 			if err != nil {
 				return fail(err)
 			}
 			if lvl >= i || lvl >= 0 && i <= lastRight {
 				return fail(fmt.Errorf("bangdb: the arguments of %s() may only use tables to its left", l.fn.name))
-			}
-			f, err := c.compile(a)
-			if err != nil {
-				return fail(err)
 			}
 			l.fnArgs = append(l.fnArgs, f)
 		}
@@ -352,36 +365,46 @@ func (x *execCtx) buildLevels(items []fromItem, where sql.Expr, aliases map[stri
 		}
 	}
 	accessConds := make([][]sql.Expr, len(levels))
+	// compile returns the level where the condition cj can be checked.
+	compile := func(cj sql.Expr) (f evalFn, lvl int, err error) {
+		lvl, err = sc.levelUsed(func() error {
+			f, err = c.compile(cj)
+			return err
+		})
+		return f, lvl, err
+	}
+	// Conditions with subqueries are checked after the others of a level.
+	subFilters := make([][]evalFn, len(levels))
+	addFilter := func(lvl int, cj sql.Expr, f evalFn) {
+		if containsSubquery(cj) {
+			subFilters[lvl] = append(subFilters[lvl], f)
+			if !x.lookupIn(c, cj, lvl) {
+				return
+			}
+		} else {
+			levels[lvl].filters = append(levels[lvl].filters, f)
+		}
+		accessConds[lvl] = append(accessConds[lvl], cj)
+	}
 	var final []evalFn
 	// ON conditions belong to their join level.
 	for i, item := range items {
 		for _, cj := range conjuncts(item.on) {
-			lvl, err := maxLevel(cj, sc)
+			f, lvl, err := compile(cj)
 			if err != nil {
 				return fail(err)
 			}
 			if lvl > i {
 				return fail(errors.New("bangdb: an ON clause refers to a table to its right"))
 			}
-			f, err := c.compile(cj)
-			if err != nil {
-				return fail(err)
-			}
-			levels[i].filters = append(levels[i].filters, f)
-			if !containsSubquery(cj) {
-				accessConds[i] = append(accessConds[i], cj)
-			}
+			addFilter(i, cj, f)
 		}
 	}
 	for _, cj := range conjuncts(where) {
-		if x.hasAggregate(cj) {
+		if c.hasOwnAggregate(cj) {
 			return fail(fmt.Errorf("bangdb: misuse of aggregate function in WHERE"))
 		}
-		lvl, err := maxLevel(cj, sc)
-		if err != nil {
-			return fail(err)
-		}
-		f, err := c.compile(cj)
+		f, lvl, err := compile(cj)
 		if err != nil {
 			return fail(err)
 		}
@@ -389,13 +412,14 @@ func (x *execCtx) buildLevels(items []fromItem, where sql.Expr, aliases map[stri
 		// A WHERE condition on an outer-joined table must see the
 		// NULL-extended row, so it is evaluated after the join. Without
 		// any table (SELECT ... WHERE ...) everything is a final filter.
-		// Conditions with subqueries may reference any table; they run last.
-		if len(levels) == 0 || levels[lvl].left || lvl <= lastRight || containsSubquery(cj) {
+		if len(levels) == 0 || levels[lvl].left || lvl <= lastRight {
 			final = append(final, f)
 			continue
 		}
-		levels[lvl].filters = append(levels[lvl].filters, f)
-		accessConds[lvl] = append(accessConds[lvl], cj)
+		addFilter(lvl, cj, f)
+	}
+	for i, l := range levels {
+		l.filters = append(l.filters, subFilters[i]...)
 	}
 	for i, l := range levels {
 		if l.hint != "" || l.noIndex {
@@ -412,6 +436,10 @@ func (x *execCtx) buildLevels(items []fromItem, where sql.Expr, aliases map[stri
 		}
 		if l.virtual != nil {
 			l.acc = &access{kind: accFull, desc: "SCAN SUBQUERY " + l.alias + l.pushed}
+			if l.lateral != nil {
+				l.acc.desc = "SCAN LATERAL SUBQUERY " + l.alias
+				continue
+			}
 			if a, err := hashAccess(sc, l, i, accessConds[i], c); err != nil {
 				return fail(err)
 			} else if a != nil {

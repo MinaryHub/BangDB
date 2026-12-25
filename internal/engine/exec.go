@@ -48,6 +48,7 @@ type execCtx struct {
 	or           string  // conflict handling of the statement that fired the trigger
 	actionDepth  int     // nesting of foreign key actions
 
+	changing     bool                   // INSERT, UPDATE or DELETE got as far as visiting rows
 	closureWrite bool                   // closure maintenance: may write closure tables
 	graphs       map[string]*graphEdges // edge sets read by graph_walk/graph_path in this statement
 
@@ -184,7 +185,7 @@ func (x *execCtx) afterDML(res Result, err error) (Result, error) {
 	if !kept {
 		res = Result{}
 	}
-	if x.session != nil && (kept || errors.Is(err, ErrConstraint)) {
+	if x.session != nil && (kept || x.changing) { // else it did not compile
 		x.session.changes.Store(res.RowsAffected)
 	}
 	if err != nil {

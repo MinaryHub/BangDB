@@ -43,9 +43,9 @@ type access struct {
 	ix       *Index
 	prefix   []evalFn
 	prefTyp  []value.Type
-	prefColl []string // collations of the prefix columns (search values are folded)
-	coll     string   // collation of the IN/range column
-	in       []evalFn
+	prefColl []string  // collations of the prefix columns (search values are folded)
+	coll     string    // collation of the IN/range column
+	in       *inValues // accRowidIn, accIndex: the values of the (next) column
 	desc     string
 
 	reverse bool // visit rows in descending key order (for ORDER BY ... DESC)
@@ -137,6 +137,9 @@ type level struct {
 	// are computed from fnArgs for every row of the levels before it.
 	fn     *tableFunc
 	fnArgs []evalFn
+	// lateral is a derived table computed for every row of the levels before
+	// it (virtual is then empty, not nil).
+	lateral *subplan
 
 	pushed string // EXPLAIN: conditions pushed into the derived table's body
 }
@@ -229,8 +232,9 @@ type candidate struct {
 	op    string
 	other sql.Expr
 	list  []sql.Expr
-	conv  conv   // conversion of the other side (see compare.go)
-	coll  string // collation of the comparison ("" for BINARY)
+	sub   *subplan // IN (SELECT ...)
+	conv  conv     // conversion of the other side (see compare.go)
+	coll  string   // collation of the comparison ("" for BINARY)
 }
 
 func indexCollation(coll string) string {
@@ -317,10 +321,20 @@ func chooseAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*
 				byCol[col] = append(byCol[col], candidate{col: col, op: op, other: x.L, conv: convL, coll: coll})
 			}
 		case *sql.In:
-			if x.Not || x.Sub != nil {
+			if x.Not || x.Op != "" {
 				continue
 			}
 			if col, ok := keyPartOf(x.X, sc, l, li); ok {
+				if x.Sub != nil { // see lookupIn
+					cd, err := c.inSubquery(x, l, col)
+					if err != nil {
+						return nil, err
+					}
+					if cd != nil {
+						byCol[col] = append(byCol[col], *cd)
+					}
+					continue
+				}
 				all := true
 				for _, a := range x.List {
 					all = all && refsBelow(a, sc, li)
@@ -342,14 +356,14 @@ func chooseAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*
 		}
 		return nil
 	}
-	compileList := func(cd *candidate) ([]evalFn, error) {
-		out := []evalFn{}
+	compileIn := func(cd *candidate) (*inValues, error) {
+		out := &inValues{sub: cd.sub, conv: cd.conv}
 		for _, e := range cd.list {
 			f, err := c.compile(e)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, cd.conv.apply(e, f))
+			out.list = append(out.list, cd.conv.apply(e, f))
 		}
 		return out, nil
 	}
@@ -442,16 +456,23 @@ func chooseAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*
 			best = p
 		}
 	}
+	if best != nil && best.score == 70 && best.in.sub != nil || best == nil && find(-1, "", "IN") != nil && find(-1, "", "IN").sub != nil {
+		// Looking up all values for each row of the tables before would cost
+		// more than joining by hash.
+		if a, err := hashAccess(sc, l, li, conds, c); a != nil || err != nil {
+			return a, err
+		}
+	}
 	rowidIn, rowidRange := find(-1, "", "IN"), find(-1, "", "<", "<=", ">", ">=") != nil
 	switch {
 	case best != nil && best.score >= 100:
 	case rowidIn != nil:
-		fns, err := compileList(rowidIn)
+		in, err := compileIn(rowidIn)
 		if err != nil {
 			return nil, err
 		}
-		return &access{kind: accRowidIn, eq: fns, colTyp: value.Integer,
-			desc: fmt.Sprintf("SEARCH %s USING ROWID (rowid IN (%d values))", name, len(fns))}, nil
+		return &access{kind: accRowidIn, in: in, colTyp: value.Integer,
+			desc: fmt.Sprintf("SEARCH %s USING ROWID (rowid IN (%v))", name, in)}, nil
 	case best != nil && best.score >= 70:
 	case rowidRange:
 		a := &access{kind: accRowidRange, colTyp: value.Integer}
@@ -490,12 +511,12 @@ func chooseAccess(sc *scope, l *level, li int, conds []sql.Expr, c *compiler) (*
 		a.coll = ix.colls[best.eqN]
 		colName := ix.Columns[best.eqN]
 		if best.in != nil {
-			fns, err := compileList(best.in)
+			in, err := compileIn(best.in)
 			if err != nil {
 				return nil, err
 			}
-			a.in = fns
-			parts = append(parts, fmt.Sprintf("%s IN (%d values)", colName, len(fns)))
+			a.in = in
+			parts = append(parts, fmt.Sprintf("%s IN (%v)", colName, in))
 		} else if best.rng {
 			rp, err := setRange(a, byCol[next], a.coll, colName, c)
 			if err != nil {
@@ -807,21 +828,20 @@ func (x *execCtx) scan(t *Table, acc *access, e *env, visit func(rowid int64, ro
 		_, err = visit(k.(int64), row)
 		return err
 	case accRowidIn:
-		var seen map[int64]bool // IN lists may repeat values
-		if len(acc.eq) > 1 {
-			seen = map[int64]bool{}
+		vals, err := acc.in.of(e)
+		if err != nil {
+			return err
 		}
-		for _, f := range acc.eq {
-			v, err := f(e)
-			if err != nil {
-				return err
+		if x.scanInstead(t, acc, len(vals)) {
+			break
+		}
+		for i := range vals {
+			if acc.reverse {
+				i = len(vals) - 1 - i
 			}
-			k, ok := keyValue(v, value.Integer)
-			if !ok || seen[k.(int64)] {
-				continue // NULL or incomparable type: cannot be equal
-			}
-			if seen != nil {
-				seen[k.(int64)] = true
+			k, ok := keyValue(vals[i], value.Integer)
+			if !ok {
+				continue // of another type: cannot be equal
 			}
 			if cont, err := emit(k.(int64)); err != nil || !cont {
 				return err
@@ -829,6 +849,20 @@ func (x *execCtx) scan(t *Table, acc *access, e *env, visit func(rowid int64, ro
 		}
 		return nil
 	case accIndex:
+		if acc.in != nil && acc.in.sub != nil {
+			vals, err := acc.in.of(e)
+			if err != nil {
+				return err
+			}
+			if x.scanInstead(t, acc, len(vals)) {
+				if len(acc.prefix) == 0 {
+					break
+				}
+				all := *acc // the entries with the prefix
+				all.in = nil
+				acc = &all
+			}
+		}
 		if !acc.covering {
 			return x.scanIndex(acc, e, emit)
 		}
@@ -914,6 +948,25 @@ func (x *execCtx) scan(t *Table, acc *access, e *env, visit func(rowid int64, ro
 		return x.scanCols(t, lo, hi, acc.reverse, acc.cols, e, visit)
 	}
 	return x.scanCols(t, store.MinRowid, store.MaxRowid, acc.reverse, acc.cols, e, visit)
+}
+
+// scanInstead reports whether looking up n values of an IN condition costs
+// more than reading all the rows that it would choose from.
+func (x *execCtx) scanInstead(t *Table, acc *access, n int) bool {
+	if n < 100 {
+		return false
+	}
+	size, err := x.rows(t).EstimateRows()
+	if err != nil {
+		return false
+	}
+	rows, cost := float64(size), 4*float64(n)
+	if k := len(acc.prefix); k > 0 && k <= len(acc.ix.Stats) {
+		rows = acc.ix.Stats[k-1]
+	} else if k > 0 {
+		rows /= math.Pow(10, float64(k))
+	}
+	return cost > rows
 }
 
 // getCols returns the columns cols of a row, stored in e.
@@ -1065,6 +1118,13 @@ func (x *execCtx) scanLevel(l *level, e *env, visit func(rowid int64, row []any)
 		}
 		return l.fn.rows(args, emit)
 	}
+	if l.lateral != nil {
+		n := int64(0)
+		return l.lateral.each(e, func(row []any) (bool, error) {
+			n++
+			return visit(n, row)
+		})
+	}
 	if l.virtual == nil {
 		return x.scan(l.t, l.acc, e, visit)
 	}
@@ -1139,12 +1199,12 @@ func (x *execCtx) scanIndex(acc *access, e *env, emit func(int64) (bool, error))
 	}
 
 	if acc.in != nil {
+		vals, err := acc.in.of(e)
+		if err != nil {
+			return err
+		}
 		seen := map[string]bool{}
-		for _, f := range acc.in {
-			v, err := f(e)
-			if err != nil {
-				return err
-			}
+		for _, v := range vals {
 			k, ok := keyValue(v, acc.colTyp)
 			if !ok {
 				continue
@@ -1383,6 +1443,9 @@ func impliesIndexWhere(ix *Index, conds []sql.Expr, sc *scope, l *level, li int)
 				sides = []sql.Expr{x.L, x.R}
 			}
 		case *sql.In:
+			if x.Sub != nil || x.Not && len(x.List) == 0 {
+				continue // true for NULL if there is nothing to compare with
+			}
 			sides = []sql.Expr{x.X}
 		case *sql.Like:
 			sides = []sql.Expr{x.X}

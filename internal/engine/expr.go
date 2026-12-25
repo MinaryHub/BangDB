@@ -18,10 +18,12 @@ import (
 type env struct {
 	row  []any // combined row of all tables in scope
 	aggs []any // aggregate results for the current group
-	wins []any // window function results for the current row
-	args []any // bound parameters
-	x    *execCtx
-	buf  [8]any
+	// group holds the key values of a group of ROLLUP, CUBE or GROUPING SETS.
+	group *groupKeys
+	wins  []any // window function results for the current row
+	args  []any // bound parameters
+	x     *execCtx
+	buf   [8]any
 }
 
 // now is the time of the statement: the same for all of its rows.
@@ -56,6 +58,7 @@ type scopeCol struct {
 	hidden bool       // only found if no other column has the name (rowid)
 	merged bool       // the right column of USING: only found with its table's name
 	coll   string     // collation of the column (NOCASE, RTRIM or "")
+	rowid  bool       // the row id or its INTEGER PRIMARY KEY column
 	typ    value.Type // its type, which decides how comparisons convert the other side
 }
 
@@ -85,6 +88,24 @@ func (s *scope) markUsed(slots ...int) {
 	for _, i := range slots {
 		s.used[i] = true
 	}
+}
+
+// levelUsed runs fn and returns the last level with a column that the
+// expressions it compiles refer to, in subqueries too, or -1.
+func (s *scope) levelUsed(fn func() error) (int, error) {
+	before := s.used
+	s.used = nil
+	err := fn()
+	used := s.used
+	s.used = before
+	lvl := -1
+	for slot, u := range used {
+		if u {
+			s.markUsed(slot)
+			lvl = max(lvl, s.cols[slot].level)
+		}
+	}
+	return lvl, err
 }
 
 // slotRef refers to columns by their positions, for the conditions of USING:
@@ -151,35 +172,66 @@ type outerCtx struct {
 	sc   *scope
 	cur  *env
 	used bool // the subquery references this scope (it is correlated)
+	// c compiles expressions at the place of the subquery (nil: a trigger).
+	c    *compiler
+	aggs map[*sql.Func]evalFn // aggregates of this query inside the subquery
+}
+
+// mark notes that a subquery of scope s refers to the enclosing query o.
+func (s *scope) markOuter(o *outerCtx) {
+	for q := s.outer; q != nil; q = q.sc.outer {
+		q.used = true
+		if q == o {
+			return
+		}
+	}
 }
 
 // resolveOuter finds a column in the enclosing queries and returns an
 // evaluator reading it from the outer row being processed.
 func (s *scope) resolveOuter(tbl, name string) (evalFn, bool) {
-	var chain []*outerCtx
 	for o := s.outer; o != nil && o.sc != nil; o = o.sc.outer {
 		o := o
-		chain = append(chain, o)
 		f, err := o.sc.read(tbl, name, func(*env) ([]any, error) {
 			if o.cur == nil {
 				return nil, errOuterRow
 			}
 			return o.cur.row, nil
 		})
-		if err == nil {
-			for _, c := range chain {
-				c.used = true
+		if err != nil && tbl == "" && o.c != nil {
+			if alias, ok := o.c.aliases[strings.ToLower(name)]; ok {
+				at := *o.c
+				at.aliases = nil
+				if f, err = at.compile(alias); err == nil {
+					f = o.eval(f)
+				}
 			}
+		}
+		if err == nil {
+			s.markOuter(o)
 			return f, true
 		}
 	}
 	return nil, false
 }
 
+// eval evaluates f, compiled in the enclosing query, for its current row.
+func (o *outerCtx) eval(f evalFn) evalFn {
+	return func(*env) (any, error) {
+		if o.cur == nil {
+			return nil, errOuterRow
+		}
+		return f(o.cur)
+	}
+}
+
 // isOuter reports whether a column reference belongs to an enclosing query.
 func (s *scope) isOuter(tbl, name string) bool {
 	for o := s.outer; o != nil && o.sc != nil; o = o.sc.outer {
 		if _, err := o.sc.resolve(tbl, name); err == nil {
+			return true
+		}
+		if tbl == "" && o.c != nil && o.c.aliases[strings.ToLower(name)] != nil {
 			return true
 		}
 	}
@@ -230,12 +282,12 @@ func (s *scope) resolve(tbl, name string) (int, error) {
 }
 
 type compiler struct {
-	x        *execCtx // needed to plan subqueries; nil where they are not allowed
-	sc       *scope
-	allowAgg bool
-	aggs     *[]*aggSpec
-	wins     *[]*winSpec         // nil where window functions are not allowed
-	aliases  map[string]sql.Expr // SELECT aliases usable in HAVING / ORDER BY
+	x       *execCtx // needed to plan subqueries; nil where they are not allowed
+	sc      *scope
+	aggs    *[]*aggSpec         // nil where aggregate functions are not allowed
+	group   *grouping           // the GROUP BY clause, in expressions computed for its groups
+	wins    *[]*winSpec         // nil where window functions are not allowed
+	aliases map[string]sql.Expr // SELECT aliases usable in WHERE / HAVING / ORDER BY
 }
 
 // hasAggregate reports whether e contains an aggregate call.
@@ -320,6 +372,9 @@ func walk(e sql.Expr, fn func(sql.Expr)) {
 }
 
 func (c *compiler) compile(e sql.Expr) (evalFn, error) {
+	if f := c.group.key(e); f != nil {
+		return f, nil
+	}
 	switch x := e.(type) {
 	case *sql.Literal:
 		v := x.Value
@@ -764,8 +819,8 @@ func withCollation(fn evalFn, coll string) evalFn {
 
 // collationOf returns the collation that decides how an expression compares:
 // that of an explicit COLLATE in it, or of the column it refers to (BINARY
-// for one without a COLLATE). It is "" for other expressions, which leave
-// the choice to what they are compared with.
+// for one without a COLLATE). It is "" for row ids and other expressions,
+// which leave the choice to what they are compared with.
 func (c *compiler) collationOf(e sql.Expr) string {
 	if coll := explicitCollation(e); coll != "" {
 		return coll
@@ -773,11 +828,16 @@ func (c *compiler) collationOf(e sql.Expr) string {
 	for {
 		switch x := e.(type) {
 		case *sql.ColumnRef:
-			if col := c.lookup(x); col != nil {
+			if col := c.lookup(x); col != nil && !col.rowid {
 				if col.coll == "" {
 					return "BINARY"
 				}
 				return col.coll
+			}
+		case *sql.Unary:
+			if x.Op == "+" {
+				e = x.X
+				continue
 			}
 		case *sql.Func:
 			if x.Name == "CAST" {
@@ -822,6 +882,13 @@ func (c *compiler) lookup(ref *sql.ColumnRef) *scopeCol {
 		}
 		if sc.outer == nil || sc.outer.sc == nil {
 			return nil
+		}
+		if q := sc.outer.c; q != nil && ref.Table == "" {
+			if _, err := sc.outer.sc.resolve("", ref.Name); err != nil {
+				if col, ok := q.aliases[strings.ToLower(ref.Name)].(*sql.ColumnRef); ok {
+					return (&compiler{sc: q.sc}).lookup(col)
+				}
+			}
 		}
 	}
 }
@@ -900,6 +967,9 @@ func (c *compiler) compileCase(x *sql.Case) (evalFn, error) {
 }
 
 func (c *compiler) compileFunc(f *sql.Func) (evalFn, error) {
+	if f.Name == "GROUPING" && f.Over == nil {
+		return c.compileGrouping(f)
+	}
 	if f.Name == "RAISE" {
 		return c.compileRaise(f)
 	}

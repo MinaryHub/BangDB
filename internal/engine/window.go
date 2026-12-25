@@ -43,6 +43,7 @@ type winFrame struct {
 // winRow is a collected row: its environment and the window inputs.
 type winRow struct {
 	row, aggs []any
+	group     *groupKeys
 	args      [][]any  // per window: argument values
 	part      [][]byte // per window: partition key
 	ord       [][]any  // per window: order values
@@ -135,7 +136,7 @@ func (c *compiler) compileWindow(f *sql.Func) (evalFn, error) {
 
 // collect returns the window inputs of the current row.
 func collectWindowRow(specs []*winSpec, e *env) (winRow, error) {
-	r := winRow{row: append([]any(nil), e.row...), aggs: append([]any(nil), e.aggs...),
+	r := winRow{row: append([]any(nil), e.row...), aggs: append([]any(nil), e.aggs...), group: e.group,
 		args: make([][]any, len(specs)), part: make([][]byte, len(specs)), ord: make([][]any, len(specs))}
 	for i, s := range specs {
 		args := make([]any, len(s.args))

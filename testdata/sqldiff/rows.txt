@@ -210,3 +210,52 @@ error
 > SELECT * FROM log
 '9 NULL'
 'NULL NULL'
+# Row ids have no collation: the next SELECT or argument decides.
+# new database
+> CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE, n INT)
+> CREATE TABLE u (n INT, b TEXT COLLATE NOCASE)
+> INSERT INTO t VALUES (1, 'a', 1), (2, 'A', 2), (3, 'b', 3)
+>~ SELECT id FROM t WHERE id < 0 UNION SELECT b FROM t
+'a'
+'b'
+>~ SELECT n FROM t WHERE id < 0 UNION SELECT b FROM t
+'A'
+'a'
+'b'
+>~ SELECT rowid FROM t WHERE id < 0 UNION SELECT b FROM t
+'a'
+'b'
+>~ SELECT rowid FROM u WHERE n < 0 UNION SELECT b FROM t
+'a'
+'b'
+>~ SELECT +id FROM t WHERE id < 0 UNION SELECT b FROM t
+'a'
+'b'
+> SELECT max(id) FROM t WHERE id < 0 UNION SELECT b FROM t
+NULL
+'a'
+'b'
+>~ SELECT x FROM (SELECT id AS x FROM t WHERE id < 0) UNION SELECT b FROM t
+'A'
+'a'
+'b'
+>~ SELECT x FROM (SELECT id AS x FROM t WHERE id < 0 LIMIT 5) UNION SELECT b FROM t
+'A'
+'a'
+'b'
+>~ WITH c AS MATERIALIZED (SELECT id AS x FROM t WHERE id < 0) SELECT x FROM c UNION SELECT b FROM t
+'A'
+'a'
+'b'
+> SELECT max(id, b), max(n, b) FROM t
+'a' | 'a'
+'A' | 'A'
+'b' | 'b'
+> SELECT max(n, 'A', 'a', b), max(id, 'A', 'a', b) FROM t
+'a' | 'A'
+'a' | 'A'
+'b' | 'b'
+> SELECT CAST(id AS TEXT) = b, id = b, n = b FROM t
+0 | 0 | 0
+0 | 0 | 0
+0 | 0 | 0

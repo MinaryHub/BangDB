@@ -257,7 +257,8 @@ func estimateRows(acc *access, l *level, size float64) float64 {
 	case accRowidEq:
 		return 1
 	case accRowidIn:
-		return float64(len(acc.eq))
+		n, _ := acc.in.size()
+		return float64(n)
 	case accRowidRange, accTimeRange:
 		return rangeShare(acc, size)
 	case accHash:
@@ -281,7 +282,8 @@ func estimateRows(acc *access, l *level, size float64) float64 {
 		}
 		switch {
 		case acc.in != nil:
-			return perKey(eqN+1) * float64(len(acc.in))
+			n, _ := acc.in.size()
+			return perKey(eqN+1) * float64(n)
 		case acc.lo != nil || acc.hi != nil:
 			return max(perKey(eqN)/4, 1)
 		}
@@ -311,8 +313,8 @@ func (x *execCtx) reorderJoin(sc *scope, levels []*level, items []fromItem, wher
 		}
 	}
 	for _, l := range levels {
-		if l.fn != nil {
-			return nil // its arguments use the tables before it
+		if l.fn != nil || l.lateral != nil {
+			return nil // it uses the tables before it
 		}
 	}
 	var conds []sql.Expr

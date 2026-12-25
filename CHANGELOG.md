@@ -11,6 +11,9 @@
 - **조인**: `RIGHT`/`FULL [OUTER] JOIN`, `NATURAL`, `USING (…)`, 괄호 조인
 - **집계**: `FILTER (WHERE …)`, 인수 뒤 `ORDER BY`(`group_concat(x, ',' ORDER BY y)`), `string_agg`, `median`, `percentile*`, `stddev*`, `var*`, `bit_and/or/xor`, `bool_and/or`, `every`
 - **윈도우**: 이름 있는 윈도(`WINDOW w AS (…)`), 숫자 오프셋 `RANGE`, `GROUPS`, `EXCLUDE`
+- **소계**: `GROUP BY ROLLUP`/`CUBE`/`GROUPING SETS`, `WITH ROLLUP`/`WITH CUBE`, `GROUPING()`
+- **서브쿼리**: `x > ANY (SELECT …)`·`ALL`·`SOME`, `LATERAL (SELECT …)`, 테이블 값 함수의 인수에 서브쿼리(`json_each((SELECT …))`), 바깥 질의의 컬럼만 쓰는 집계를 바깥 질의에서 계산
+- **CTE**: 서로를 참조하는 상호 재귀, 같은 `WITH`의 뒤에 있는 이름 참조, `RECURSIVE`를 쓰지 않은 재귀(SQLite와 같음)
 - **함수** 약 60개: 수학, 문자열(`concat`, `lpad`, `split_part`, `format` …), 정규식, 해시, UUID, JSON(`json_pretty`, `json_array_insert`, `json_error_position`), `timediff`. 날짜 수식어는 SQLite 전체(`'+HH:MM'`, `'ceiling'`, `'subsec'`, `'auto'` 등)
 - **문장**: `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`, `VALUES`, `CREATE TABLE … AS SELECT`, `UPDATE … FROM`, `UPDATE (a, b) = (…)`, `UPDATE`/`DELETE … ORDER BY … LIMIT`, `UPDATE OR IGNORE/REPLACE`, `INSERT … DEFAULT VALUES`, 여러 `ON CONFLICT` 절과 식 대상(`ON CONFLICT (lower(email))`), `CREATE OR REPLACE VIEW`, `REINDEX`
 - **충돌 처리**: `INSERT`/`UPDATE OR FAIL`·`OR ROLLBACK`·`OR ABORT`, 제약에 붙이는 `ON CONFLICT`(`UNIQUE ON CONFLICT REPLACE`, `NOT NULL ON CONFLICT IGNORE`, 기본 키 포함), `RAISE(FAIL)`·`RAISE(ROLLBACK)`. 우선순위와 여러 제약을 함께 어길 때의 순서도 SQLite와 같음
@@ -25,7 +28,13 @@
 바뀐 동작 (업그레이드할 때 확인하세요)
 
 - 비교와 정렬이 SQLite의 타입 친화도·collation 규칙을 따름. 예: TEXT 컬럼과 숫자의 비교, `COLLATE`가 없을 때 쓰는 규칙의 우선순위
+- `GROUP BY 1`은 첫 번째 결과 컬럼으로 묶음(지금까지는 상수 1로 묶어 한 행을 냄)
+- 스칼라 함수의 세부 규칙이 SQLite와 같아짐: `substr`의 0·음수 위치와 음수 길이, `CAST('12abc' AS INT)`(0이 아니라 12), `CAST(3.0 AS NUMERIC)`(정수 3), 날짜 함수에 준 숫자(율리우스일로 읽음. 유닉스 초는 `datetime(n, 'unixepoch')`), 빈 서브쿼리에 대한 `NULL IN (…)`(`NULL`이 아니라 0)
 - REAL을 문자열로 바꾸면 `1`이 아니라 `1.0`(`CAST(x AS TEXT)`, `||`, 문자열 함수). `Scan`과 셸의 표시는 그대로
+- 서브쿼리 안의 집계가 바깥 질의의 컬럼만 쓰면 바깥 질의의 집계임. `SELECT (SELECT max(o.x) FROM t) FROM o`는 `o`의 행마다가 아니라 한 행을 냄
+- `WITH a AS (SELECT … FROM b), b AS (…)`에서 `b`는 같은 이름의 테이블이 있어도 뒤의 CTE를 가리킴
+- `ORDER BY` 없는 `id IN (3, 1, 2)`는 쓴 순서가 아니라 행 번호 순서로 결과를 냄
+- 실행 중에 실패한 문장 뒤의 `changes()`는 오류의 종류와 상관없이 0
 - 외래 키는 행마다가 아니라 **문장이 끝날 때** 검사. `CASCADE` 등으로 바뀐 행도 트리거를 실행
 - **트리거는 기본적으로 자기 자신을 다시 부르지 않음**(SQLite의 기본값). `AFTER UPDATE … BEGIN UPDATE 같은 테이블 …`(수정 시각 기록 등)이 "too many levels" 오류 없이 동작함. 트리거의 재귀에 기대던 스키마는 연결마다 `PRAGMA recursive_triggers = on`을 실행해야 함
 - `BEFORE` 트리거는 `NOT NULL`·`CHECK` 검사보다 먼저 실행되고, 저장될 타입으로 바뀐 값을 봄. `INSERT OR IGNORE`처럼 문장에 쓴 충돌 처리는 그 문장이 부른 트리거 안의 문장에도 적용
@@ -44,12 +53,14 @@
 
 - **적용되지 않던 `UNIQUE`**: `a INT UNIQUE … PRIMARY KEY (a, b)`처럼 복합 기본 키의 첫 컬럼에 붙은 `UNIQUE`(기본 키가 아닌 컬럼도 인덱스 이름이 겹치면 해당. 예: `UNIQUE (a, b)`와 컬럼 `a_b`)가 오류 없이 무시되었음. 이전 버전에서 만든 테이블은 `PRAGMA integrity_check`가 알려 주고, `REINDEX 테이블`이 제약을 살림(중복된 값이 있으면 먼저 정리해야 함)
 - **부모 없는 외래 키**: `SET DEFAULT`의 기본값이 지금 지우거나 바꾸는 키와 같으면 부모가 없는 참조가 남았음. 이제 문장이 실패함. 이전 데이터는 `PRAGMA foreign_key_check`로 확인
+- `WHERE x IS NOT NULL` 부분 인덱스가 있고 `x NOT IN (SELECT …)`의 서브쿼리가 비었을 때, `x`가 `NULL`인 행이 결과에서 빠지던 문제
 - `ROLLBACK TO`나 실패한 `ALTER TABLE … RENAME` 뒤에 지연 외래 키 검사가 빠질 수 있던 문제
 - 테이블이 지워진 뷰가 있는 덤프를 가져올 수 없던 문제(그 뷰는 건너뛰고 `Skipped`에 표시), `UPDATE OF`나 `NEW`/`OLD`로 트리거가 쓰는 컬럼을 지울 수 있던 문제
 
 성능 (5만 행 테이블, 이 단계 이전과 비교)
 
 - 질의가 쓰는 컬럼만 저장된 행에서 읽음: 전체 스캔과 필터 1.2~2.5배, `UPDATE`·UPSERT 약 2배 빠름
+- `x IN (SELECT …)`이 값마다 인덱스나 행 번호를 찾음(지금까지는 전체 스캔). 서브쿼리가 있는 조건도 필요한 테이블을 읽은 직후에 평가함(지금까지는 조인이 끝난 뒤)
 - 정렬을 병합 정렬로 바꾸고(`ORDER BY` 1.5배), 윈도우 함수는 파티션을 해시로 나눔(2배), 해시 조인 테이블의 할당을 줄임(1.6배). `strftime` 등 날짜 함수 3.5배
 
 검증

@@ -123,6 +123,12 @@ func (p *parser) parseEquality() (Expr, error) {
 	for {
 		if t := p.peek(); t.kind == tOp && (t.text == "=" || t.text == "!=") {
 			p.next()
+			if q, err := p.parseQuantified(l, t.text); err != nil {
+				return nil, err
+			} else if q != nil {
+				l = q
+				continue
+			}
 			r, err := p.parseRelational()
 			if err != nil {
 				return nil, err
@@ -262,6 +268,30 @@ func (p *parser) parseIn(l Expr, not bool) (Expr, error) {
 	return in, p.expectOp(")")
 }
 
+// parseQuantified parses the rest of "l op ANY (SELECT ...)", also written
+// SOME, or "l op ALL (SELECT ...)". It returns nil if there is none.
+func (p *parser) parseQuantified(l Expr, op string) (Expr, error) {
+	all := p.isKw("ALL")
+	if !all && !p.isKw("ANY") && !p.isKw("SOME") {
+		return nil, nil
+	}
+	start := p.pos
+	p.next()
+	if !p.acceptOp("(") || !p.isSelectStart() {
+		p.pos = start // a function or a column
+		return nil, nil
+	}
+	sub, err := p.parseSelect()
+	if err != nil {
+		return nil, err
+	}
+	in := &In{X: l, Sub: sub, Op: op, All: all}
+	if op == "=" && !all || op == "!=" && all {
+		in = &In{X: l, Sub: sub, Not: all}
+	}
+	return in, p.expectOp(")")
+}
+
 // binaryLevel parses a left-associative level of binary operators.
 func (p *parser) binaryLevel(sub func() (Expr, error), ops ...string) (Expr, error) {
 	l, err := sub()
@@ -274,6 +304,14 @@ next:
 			for _, op := range ops {
 				if t.text == op {
 					p.next()
+					if op[0] == '<' && op != "<<" || op[0] == '>' && op != ">>" {
+						if q, err := p.parseQuantified(l, op); err != nil {
+							return nil, err
+						} else if q != nil {
+							l = q
+							continue next
+						}
+					}
 					r, err := sub()
 					if err != nil {
 						return nil, err

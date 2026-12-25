@@ -232,6 +232,8 @@ type TableRef struct {
 	Schema string
 	Alias  string
 	Sub    *Select // derived table: FROM (SELECT ...) AS alias
+	// Lateral allows Sub to use the columns of the tables to its left.
+	Lateral bool
 	// Base marks a name that must be a stored table (the target of UPDATE
 	// or DELETE), never a common table expression.
 	Base bool
@@ -283,7 +285,10 @@ type Select struct {
 	Joins    []Join
 	Where    Expr
 	GroupBy  []Expr
-	Having   Expr
+	// GroupSets is not nil for ROLLUP, CUBE and GROUPING SETS: the terms of
+	// GroupBy (by position) of each grouping.
+	GroupSets [][]int
+	Having    Expr
 	// Compound holds further SELECTs combined with UNION [ALL] / INTERSECT /
 	// EXCEPT. When present, OrderBy/Limit/Offset apply to the combined result.
 	Compound []SetOp
@@ -449,6 +454,10 @@ type In struct {
 	List []Expr
 	Sub  *Select // x IN (SELECT ...)
 	Not  bool
+	// Op makes it x Op ANY (SELECT ...), or with All x Op ALL (SELECT ...).
+	// "= ANY" and "!= ALL" are IN and NOT IN.
+	Op  string
+	All bool
 }
 
 // Collate is "x COLLATE name".

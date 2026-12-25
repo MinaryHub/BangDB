@@ -17,7 +17,8 @@
 | 이전 파일 | 키 계산 규칙이 바뀐 식 인덱스는 카탈로그의 `sem` 번호로 구별해, 조회에 쓰지 않고 첫 쓰기 때 다시 만듦(`internal/engine/reindex.go`). 0.7이 만든 파일을 픽스처로 추가 |
 | 검증 | SQLite가 기대값을 채운 SQL 파일(`testdata/sqldiff`, 고정 질의와 무작위 질의 약 1,100개), 무작위 질의 2만여 개와 무작위 시나리오(트랜잭션·외래 키·트리거·스키마 변경) 3천여 개의 일회성 비교, 퍼저 시드 추가, 메모리 저장 방식·경합 검사·크래시 토처·32비트로도 실행 |
 
-- **남긴 것:** 상호 재귀 CTE, `ROLLUP`/`CUBE`, `ANY`/`ALL (서브쿼리)`, `LATERAL`, 임시 테이블, 식 인덱스의 covering 사용, 계산만 하는 `VIRTUAL` 생성 컬럼, 테이블 값 함수가 있는 조인의 재배치, 바깥 컬럼만 쓰는 집계를 바깥 질의에서 계산하기. SQLite와 다른 점은 README의 "현재 제약 사항"에 정리.
+- **이어서 추가:** 제약마다의 충돌 처리(`ON CONFLICT`)와 `OR FAIL`/`ROLLBACK`, TEMP 테이블·뷰·트리거, JSONB, `VACUUM INTO`, 상호 재귀 CTE, `ROLLUP`/`CUBE`/`GROUPING SETS`, `ANY`/`ALL (서브쿼리)`, `LATERAL`, 바깥 질의의 집계, `IN (SELECT …)`의 인덱스 조회, 쓰는 컬럼만 읽기.
+- **남긴 것:** 식 인덱스의 covering 사용, 계산만 하는 `VIRTUAL` 생성 컬럼, 테이블 값 함수가 있는 조인의 재배치, `ATTACH`. SQLite와 다른 점은 README의 "현재 제약 사항"에 정리.
 
 ## 9. 온톨로지·그래프 (완료)
 
@@ -45,7 +46,7 @@
 | CLI 셸 | 표준 라이브러리만으로 raw 모드 줄 편집기(히스토리·자동 완성), 출력 형식, 원격 `.tables`/`.schema` |
 | 검증 | 기능별 테스트(`cte_test.go`, `exprindex_test.go`, `tablefunc_test.go`, `cmd/bangdb/shell_test.go`), 덤프·재오픈 왕복, 퍼저 시드 추가, 메모리 저장 방식으로도 실행 |
 
-- **남긴 것:** CTE·뷰의 조건 push-down(→ 9단계에서 상수 조건 구현), 상호 재귀, 식 인덱스의 covering 사용, 계산만 하는 `VIRTUAL` 생성 컬럼, 테이블 값 함수가 있는 조인의 재배치. (`ON CONFLICT (식)`과 이름 있는 윈도는 10단계에서 추가)
+- **남긴 것:** CTE·뷰의 조건 push-down(→ 9단계에서 상수 조건 구현), 상호 재귀(→ 10단계에서 구현), 식 인덱스의 covering 사용, 계산만 하는 `VIRTUAL` 생성 컬럼, 테이블 값 함수가 있는 조인의 재배치. (`ON CONFLICT (식)`과 이름 있는 윈도는 10단계에서 추가)
 
 ## 7. 실 프로젝트 적용을 위한 보완 (완료)
 

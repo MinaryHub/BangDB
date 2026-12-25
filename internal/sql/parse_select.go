@@ -286,7 +286,7 @@ func (p *parser) parseSelectCore() (*Select, map[string]*Window, error) {
 		}
 	}
 	if p.acceptKw("GROUP", "BY") {
-		if s.GroupBy, err = p.parseExprList(); err != nil {
+		if s.GroupBy, s.GroupSets, err = p.parseGroupBy(); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -476,8 +476,15 @@ func (p *parser) parseFromItem() (*TableRef, []Join, error) {
 	defer p.leave()
 	tr := &TableRef{}
 	var err error
+	if p.isKw("LATERAL") && (p.isOpAt(1, "(") || p.peekAt(1).kind != tOp && p.isOpAt(2, "(")) {
+		p.next()
+		tr.Lateral = p.isOpAt(0, "(") // functions always are
+	}
 	if p.acceptOp("(") {
 		if !p.isSelectStart() {
+			if tr.Lateral {
+				return nil, nil, p.errf("expected a SELECT after LATERAL (")
+			}
 			from, joins, err := p.parseFrom()
 			if err != nil {
 				return nil, nil, err

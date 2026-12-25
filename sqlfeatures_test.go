@@ -234,15 +234,15 @@ func TestUnsupportedSQL(t *testing.T) {
 	exec(t, db, `CREATE TABLE a (id INTEGER PRIMARY KEY, x INT)`)
 	// What does not work says so instead of doing something else.
 	for q, want := range map[string]string{
-		`ATTACH DATABASE 'x' AS y`:            "unknown statement",
-		`INSERT OR SKIP INTO a VALUES (1, 2)`: "expected ROLLBACK, ABORT, FAIL, IGNORE or REPLACE",
-		`PRAGMA foreign_keys = off`:           "cannot be turned off",
-		`PRAGMA nosuchpragma`:                 "pragma",
-		`CREATE TABLE sqlite_x (a)`:           "reserved",
-		`SELECT x FROM a GROUP BY ROLLUP (x)`: "no such function",
-		`SELECT 'abc' + 1`:                    "arithmetic",
-		`SELECT (SELECT 1, 2)`:                "2 columns, expected 1",
-		`SELECT (1, 2)`:                       "",
+		`ATTACH DATABASE 'x' AS y`:                       "unknown statement",
+		`INSERT OR SKIP INTO a VALUES (1, 2)`:            "expected ROLLBACK, ABORT, FAIL, IGNORE or REPLACE",
+		`PRAGMA foreign_keys = off`:                      "cannot be turned off",
+		`PRAGMA nosuchpragma`:                            "pragma",
+		`CREATE TABLE sqlite_x (a)`:                      "reserved",
+		`SELECT x FROM a GROUP BY CUBE (x, ROLLUP (id))`: "can only contain expressions",
+		`SELECT 'abc' + 1`:                               "arithmetic",
+		`SELECT (SELECT 1, 2)`:                           "2 columns, expected 1",
+		`SELECT (1, 2)`:                                  "",
 	} {
 		mustFail(t, db, q, want)
 	}

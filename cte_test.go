@@ -70,9 +70,9 @@ func TestCTE(t *testing.T) {
 		`WITH c AS (SELECT 1) SELECT * FROM d`,
 		`WITH c (a, b) AS (SELECT 1) SELECT * FROM c`,
 		`WITH c AS (SELECT 1), c AS (SELECT 2) SELECT * FROM c`,
-		`WITH c AS (SELECT * FROM c) SELECT * FROM c`, // not RECURSIVE: no table c
+		`WITH c AS (SELECT * FROM c) SELECT * FROM c`,
 		`WITH c AS (SELECT 1) CREATE TABLE z (a INT)`,
-		`WITH a AS (SELECT * FROM b), b AS (SELECT 1) SELECT * FROM a`, // no forward references
+		`WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) SELECT * FROM a`,
 	} {
 		if _, err := db.Exec(q); err == nil {
 			t.Errorf("%s: expected error", q)

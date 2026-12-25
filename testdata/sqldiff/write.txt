@@ -198,3 +198,66 @@ error
 1 | 11
 2 | 12
 8 | 18
+# changes() is 0 after a statement that failed while it ran.
+# new database
+> CREATE TABLE t (id INTEGER PRIMARY KEY, a INT NOT NULL)
+> INSERT INTO t VALUES (3, 3), (1, 4), (7, 5)
+> INSERT INTO t VALUES (9, 9), (7, 1)
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (13, 3), (11, 4), (17, 5)
+> INSERT INTO t VALUES (7, 1)
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (23, 3), (21, 4), (27, 5)
+> INSERT INTO t VALUES (7, 1) RETURNING id
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (33, 3), (31, 4), (37, 5)
+> INSERT INTO t VALUES (7, 1) ON CONFLICT DO UPDATE SET id = NULL
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (43, 3), (41, 4), (47, 5)
+> INSERT INTO t VALUES (7, 1) ON CONFLICT DO UPDATE SET a = NULL
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (53, 3), (51, 4), (57, 5)
+> UPDATE t SET id = NULL
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (63, 3), (61, 4), (67, 5)
+> UPDATE t SET id = NULL WHERE id = 3
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (73, 3), (71, 4), (77, 5)
+> INSERT INTO t (id) VALUES ('x')
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (83, 3), (81, 4), (87, 5)
+> INSERT INTO t (id, a) VALUES ('x', 2)
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (93, 3), (91, 4), (97, 5)
+> INSERT INTO t (id, a) VALUES (100, 2), ('x', 2)
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (103, 3), (101, 4), (107, 5)
+> INSERT OR FAIL INTO t (id, a) VALUES (110, 2), ('x', 2)
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (113, 3), (111, 4), (117, 5)
+> SELECT changes()
+3
+> SELECT changes()
+3
