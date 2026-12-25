@@ -102,8 +102,8 @@ type Access int
 
 const (
 	AccessRead  Access = iota // SELECT, EXPLAIN, PRAGMA reads
-	AccessWrite               // INSERT, UPDATE, DELETE and transaction control
-	AccessAdmin               // schema changes, VACUUM, ANALYZE, PRAGMA settings
+	AccessWrite               // INSERT, UPDATE, DELETE, transaction control and TEMP objects
+	AccessAdmin               // schema changes (but for temp.x), VACUUM, ANALYZE, PRAGMA settings
 	AccessLocal               // VACUUM INTO: writes a file, not for clients of a server
 )
 
@@ -138,7 +138,32 @@ func stmtAccess(s sql.Stmt) Access {
 		if st.Into != nil {
 			return AccessLocal
 		}
+	case *sql.CreateTable:
+		return schemaAccess(st.Temp, st.Schema)
+	case *sql.CreateView:
+		return schemaAccess(st.Temp, st.Schema)
+	case *sql.CreateTrigger:
+		return schemaAccess(st.Temp, st.Schema)
+	case *sql.CreateIndex:
+		return schemaAccess(false, st.Schema)
+	case *sql.DropTable:
+		return schemaAccess(false, st.Schema)
+	case *sql.DropView:
+		return schemaAccess(false, st.Schema)
+	case *sql.DropTrigger:
+		return schemaAccess(false, st.Schema)
+	case *sql.DropIndex:
+		return schemaAccess(false, st.Schema)
 	case *sql.Insert, *sql.Update, *sql.Delete, *sql.Begin, *sql.Commit, *sql.Rollback, *sql.Savepoint, *sql.Release:
+		return AccessWrite
+	}
+	return AccessAdmin
+}
+
+// schemaAccess is the privilege to create or drop something: TEMP objects
+// belong to the session.
+func schemaAccess(temp bool, sch string) Access {
+	if temp || sch == "temp" {
 		return AccessWrite
 	}
 	return AccessAdmin

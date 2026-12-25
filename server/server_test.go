@@ -335,6 +335,21 @@ func TestServerUserRoles(t *testing.T) {
 	if res := mustExec(t, r, "SELECT count(*) FROM t"); res.Rows[0][0] != int64(1) {
 		t.Fatalf("reader query: %v", res.Rows)
 	}
+	// TEMP objects belong to the connection: a writer may have them.
+	mustExec(t, w, "CREATE TEMP TABLE t (x INT); INSERT INTO t VALUES (7), (8); CREATE TEMP VIEW v AS SELECT sum(x) FROM t")
+	if res := mustExec(t, w, "SELECT * FROM v, main.t"); res.Rows[0][0] != int64(15) || res.Rows[0][1] != int64(1) {
+		t.Fatalf("TEMP table: %v", res.Rows)
+	}
+	if _, err := r.Exec(context.Background(), "CREATE TEMP TABLE y (x)"); !errors.Is(err, client.ErrForbidden) {
+		t.Fatalf("reader made a TEMP table: %v", err)
+	}
+	if res := mustExec(t, dial(t, addr, &client.Options{User: "writer", Password: "w"}), "SELECT x FROM t"); res.Rows[0][0] != int64(1) {
+		t.Fatalf("another connection sees the TEMP table: %v", res.Rows)
+	}
+	mustExec(t, w, "DROP TABLE temp.t")
+	if res := mustExec(t, w, "SELECT x FROM t"); res.Rows[0][0] != int64(1) {
+		t.Fatalf("after DROP TABLE temp.t: %v", res.Rows)
+	}
 	// Nobody writes files on the server.
 	_, _, addr = start(t, server.Options{})
 	file := filepath.Join(t.TempDir(), "x.db")

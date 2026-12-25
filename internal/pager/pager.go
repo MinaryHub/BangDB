@@ -1373,6 +1373,13 @@ func (v *View) PageCount() uint32 { return v.hdr.PageCount }
 // Dirty returns the number of modified pages in the view.
 func (v *View) Dirty() int { return len(v.dirty) + v.Spilled() }
 
+// Changed reports whether the view has something to commit. Writer-side.
+func (p *Pager) Changed(v *View) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return v.Dirty() > 0 || v.hdr != p.prepHdr || len(v.dirtyObjs) > 0
+}
+
 // Savepoint marks the current view state. Only the most recent savepoint
 // can be restored; taking a new one releases the previous one. The cost is
 // proportional to the pages modified after the savepoint, not to the size of

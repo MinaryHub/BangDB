@@ -179,17 +179,24 @@ func (p *parser) ident() (string, error) {
 	return "", p.errf("expected identifier")
 }
 
-// tableName parses the name of a table, view or index, optionally qualified
-// with the only schema, "main".
-func (p *parser) tableName() (string, error) {
-	p.acceptSchema()
+// tableName parses the name of a table, view, index or trigger, optionally
+// qualified with "main." or "temp.", which is stored in schema.
+func (p *parser) tableName(schema *string) (string, error) {
+	*schema = p.schema()
 	return p.ident()
 }
 
-func (p *parser) acceptSchema() {
-	if t := p.peek(); (t.kind == tIdent || t.kind == tQuotedIdent) && strings.EqualFold(t.text, "main") && p.isOpAt(1, ".") {
+// schema parses "main." or "temp." if it is there.
+func (p *parser) schema() string {
+	if t := p.peek(); (t.kind == tIdent || t.kind == tQuotedIdent) && isSchema(t.text) && p.isOpAt(1, ".") {
 		p.pos += 2
+		return strings.ToLower(t.text)
 	}
+	return ""
+}
+
+func isSchema(name string) bool {
+	return strings.EqualFold(name, "main") || strings.EqualFold(name, "temp")
 }
 
 // parseOptions parses "(name = value, ...)": values are identifiers,
@@ -269,15 +276,17 @@ func (p *parser) parseStmt() (Stmt, error) {
 		st := &Reindex{}
 		if t := p.peek(); t.kind == tIdent || t.kind == tQuotedIdent {
 			var err error
-			if st.Name, err = p.tableName(); err != nil {
+			if st.Name, err = p.tableName(&st.Schema); err != nil {
 				return nil, err
 			}
 		}
 		return st, nil
 	case p.acceptKw("TRUNCATE"): // DELETE without a condition
 		p.acceptKw("TABLE")
-		name, err := p.tableName()
-		return &Delete{Table: name}, err
+		st := &Delete{}
+		var err error
+		st.Table, err = p.tableName(&st.Schema)
+		return st, err
 	case p.acceptKw("COMMIT"), p.acceptKw("END"):
 		p.acceptKw("TRANSACTION")
 		return &Commit{}, nil
@@ -292,12 +301,12 @@ func (p *parser) parseStmt() (Stmt, error) {
 		}
 		return st, nil
 	case p.acceptKw("PRAGMA"):
-		p.acceptSchema()
+		schema := p.schema()
 		t := p.next()
 		if t.kind != tIdent && t.kind != tQuotedIdent {
 			return nil, &SyntaxError{t.pos, "expected a pragma name"}
 		}
-		st := &Pragma{Name: strings.ToLower(t.text)}
+		st := &Pragma{Schema: schema, Name: strings.ToLower(t.text)}
 		switch {
 		case p.acceptOp("="):
 			// A bare word (ON, OFF, WAL) is the value as text.
@@ -333,7 +342,7 @@ func (p *parser) parseStmt() (Stmt, error) {
 		st := &Analyze{}
 		if t := p.peek(); t.kind == tIdent || t.kind == tQuotedIdent {
 			var err error
-			if st.Table, err = p.tableName(); err != nil {
+			if st.Table, err = p.tableName(&st.Schema); err != nil {
 				return nil, err
 			}
 		}
@@ -354,9 +363,12 @@ func (p *parser) parseStmt() (Stmt, error) {
 }
 
 func (p *parser) parseCreate() (Stmt, error) {
-	createPos := p.toks[p.pos-1].pos
-	if p.acceptKw("TRIGGER") || p.acceptKw("TEMP", "TRIGGER") || p.acceptKw("TEMPORARY", "TRIGGER") {
-		return p.parseTrigger(createPos)
+	temp := p.acceptKw("TEMP") || p.acceptKw("TEMPORARY")
+	if p.acceptKw("TRIGGER") {
+		return p.parseTrigger(temp)
+	}
+	if temp && !p.isKw("TABLE") && !p.isKw("VIEW") {
+		return nil, p.errf("expected TABLE, VIEW or TRIGGER")
 	}
 	if p.acceptKw("CLOSURE") {
 		cc := &CreateClosure{IfNotExists: p.acceptKw("IF", "NOT", "EXISTS")}
@@ -381,10 +393,10 @@ func (p *parser) parseCreate() (Stmt, error) {
 		return cc, nil
 	}
 	if p.acceptKw("TABLE") {
-		ct := &CreateTable{}
+		ct := &CreateTable{Temp: temp}
 		ct.IfNotExists = p.acceptKw("IF", "NOT", "EXISTS")
 		var err error
-		if ct.Name, err = p.tableName(); err != nil {
+		if ct.Name, err = p.tableName(&ct.Schema); err != nil {
 			return nil, err
 		}
 		if p.acceptKw("AS") {
@@ -487,9 +499,9 @@ func (p *parser) parseCreate() (Stmt, error) {
 		return nil, p.errf("expected VIEW")
 	}
 	if p.acceptKw("VIEW") {
-		cv := &CreateView{OrReplace: replace, IfNotExists: p.acceptKw("IF", "NOT", "EXISTS")}
+		cv := &CreateView{Temp: temp, OrReplace: replace, IfNotExists: p.acceptKw("IF", "NOT", "EXISTS")}
 		var err error
-		if cv.Name, err = p.tableName(); err != nil {
+		if cv.Name, err = p.tableName(&cv.Schema); err != nil {
 			return nil, err
 		}
 		if p.peek().kind == tOp && p.peek().text == "(" {
@@ -512,13 +524,13 @@ func (p *parser) parseCreate() (Stmt, error) {
 		ci := &CreateIndex{Unique: unique}
 		ci.IfNotExists = p.acceptKw("IF", "NOT", "EXISTS")
 		var err error
-		if ci.Name, err = p.tableName(); err != nil {
+		if ci.Name, err = p.tableName(&ci.Schema); err != nil {
 			return nil, err
 		}
 		if err := p.expectKw("ON"); err != nil {
 			return nil, err
 		}
-		if ci.Table, err = p.tableName(); err != nil {
+		if ci.Table, err = p.tableName(&ci.TableSchema); err != nil {
 			return nil, err
 		}
 		if ci.Columns, ci.Exprs, err = p.parseIndexParts(); err != nil {
@@ -746,31 +758,31 @@ func (p *parser) parseDrop() (Stmt, error) {
 	if p.acceptKw("TABLE") {
 		d := &DropTable{IfExists: p.acceptKw("IF", "EXISTS")}
 		var err error
-		d.Name, err = p.tableName()
+		d.Name, err = p.tableName(&d.Schema)
 		return d, err
 	}
 	if p.acceptKw("INDEX") {
 		d := &DropIndex{IfExists: p.acceptKw("IF", "EXISTS")}
 		var err error
-		d.Name, err = p.tableName()
+		d.Name, err = p.tableName(&d.Schema)
 		return d, err
 	}
 	if p.acceptKw("VIEW") {
 		d := &DropView{IfExists: p.acceptKw("IF", "EXISTS")}
 		var err error
-		d.Name, err = p.tableName()
+		d.Name, err = p.tableName(&d.Schema)
 		return d, err
 	}
 	if p.acceptKw("TRIGGER") {
 		d := &DropTrigger{IfExists: p.acceptKw("IF", "EXISTS")}
 		var err error
-		d.Name, err = p.tableName()
+		d.Name, err = p.tableName(&d.Schema)
 		return d, err
 	}
 	if p.acceptKw("CLOSURE") {
 		d := &DropClosure{IfExists: p.acceptKw("IF", "EXISTS")}
 		var err error
-		d.Name, err = p.tableName()
+		d.Name, err = p.ident()
 		return d, err
 	}
 	return nil, p.errf("expected TABLE, INDEX, VIEW, TRIGGER or CLOSURE")
@@ -793,7 +805,8 @@ func (p *parser) parseParenExpr() (Expr, error) {
 func (p *parser) parseReferences() (*ForeignKey, error) {
 	fk := &ForeignKey{}
 	var err error
-	if fk.RefTable, err = p.tableName(); err != nil {
+	p.schema() // it is always the one of the table
+	if fk.RefTable, err = p.ident(); err != nil {
 		return nil, err
 	}
 	if p.peek().kind == tOp && p.peek().text == "(" {
@@ -860,28 +873,29 @@ func (p *parser) parseAlter() (Stmt, error) {
 	if err := p.expectKw("TABLE"); err != nil {
 		return nil, err
 	}
-	name, err := p.tableName()
+	var schema string
+	name, err := p.tableName(&schema)
 	if err != nil {
 		return nil, err
 	}
 	switch {
 	case p.acceptKw("ALTER"):
-		return p.parseAlterColumn(name)
+		return p.parseAlterColumn(schema, name)
 	case p.acceptKw("ADD"):
 		p.acceptKw("COLUMN")
 		cd, err := p.parseColumnDef()
 		if err != nil {
 			return nil, err
 		}
-		return &AlterTableAddColumn{Table: name, Column: cd}, nil
+		return &AlterTableAddColumn{Schema: schema, Table: name, Column: cd}, nil
 	case p.acceptKw("DROP"):
 		p.acceptKw("COLUMN")
 		col, err := p.ident()
-		return &AlterTableDropColumn{Table: name, Column: col}, err
+		return &AlterTableDropColumn{Schema: schema, Table: name, Column: col}, err
 	case p.acceptKw("RENAME"):
 		if p.acceptKw("TO") {
 			n, err := p.ident()
-			return &AlterTableRename{Table: name, NewName: n}, err
+			return &AlterTableRename{Schema: schema, Table: name, NewName: n}, err
 		}
 		p.acceptKw("COLUMN")
 		old, err := p.ident()
@@ -892,15 +906,15 @@ func (p *parser) parseAlter() (Stmt, error) {
 			return nil, err
 		}
 		n, err := p.ident()
-		return &AlterTableRenameColumn{Table: name, Old: old, New: n}, err
+		return &AlterTableRenameColumn{Schema: schema, Table: name, Old: old, New: n}, err
 	}
 	return nil, p.errf("expected ADD, ALTER, DROP or RENAME")
 }
 
 // parseAlterColumn parses [COLUMN] c {SET | DROP} {NOT NULL | DEFAULT}.
-func (p *parser) parseAlterColumn(table string) (Stmt, error) {
+func (p *parser) parseAlterColumn(schema, table string) (Stmt, error) {
 	p.acceptKw("COLUMN")
-	st := &AlterTableAlterColumn{Table: table}
+	st := &AlterTableAlterColumn{Schema: schema, Table: table}
 	var err error
 	if st.Column, err = p.ident(); err != nil {
 		return nil, err
@@ -932,7 +946,7 @@ func (p *parser) parseInsert() (Stmt, error) {
 	if err := p.expectKw("INTO"); err != nil {
 		return nil, err
 	}
-	if ins.Table, err = p.tableName(); err != nil {
+	if ins.Table, err = p.tableName(&ins.Schema); err != nil {
 		return nil, err
 	}
 	if p.acceptKw("AS") {
@@ -1085,7 +1099,7 @@ func (p *parser) parseUpdate() (Stmt, error) {
 	if up.Or, err = p.parseOrClause(); err != nil {
 		return nil, err
 	}
-	if up.Table, up.Alias, err = p.parseTarget(); err != nil {
+	if up.Table, up.Alias, err = p.parseTarget(&up.Schema); err != nil {
 		return nil, err
 	}
 	if err := p.expectKw("SET"); err != nil {
@@ -1109,8 +1123,8 @@ func (p *parser) parseUpdate() (Stmt, error) {
 
 // parseTarget parses the table of UPDATE and DELETE: name [[AS] alias].
 // An index hint is accepted and ignored.
-func (p *parser) parseTarget() (name, alias string, err error) {
-	if name, err = p.tableName(); err != nil {
+func (p *parser) parseTarget(schema *string) (name, alias string, err error) {
+	if name, err = p.tableName(schema); err != nil {
 		return "", "", err
 	}
 	if alias, err = p.alias(); err != nil {
@@ -1146,7 +1160,7 @@ func (p *parser) parseDelete() (Stmt, error) {
 	}
 	d := &Delete{}
 	var err error
-	if d.Table, d.Alias, err = p.parseTarget(); err != nil {
+	if d.Table, d.Alias, err = p.parseTarget(&d.Schema); err != nil {
 		return nil, err
 	}
 	if p.acceptKw("WHERE") {
@@ -1158,10 +1172,12 @@ func (p *parser) parseDelete() (Stmt, error) {
 }
 
 // parseTrigger parses the rest of CREATE TRIGGER (start: offset of CREATE).
-func (p *parser) parseTrigger(start int) (Stmt, error) {
-	ct := &CreateTrigger{IfNotExists: p.acceptKw("IF", "NOT", "EXISTS"), Timing: "BEFORE"}
+func (p *parser) parseTrigger(temp bool) (Stmt, error) {
+	ct := &CreateTrigger{Temp: temp, IfNotExists: p.acceptKw("IF", "NOT", "EXISTS"), Timing: "BEFORE"}
 	var err error
-	if ct.Name, err = p.tableName(); err != nil {
+	ct.Schema = p.schema()
+	start := p.peek().pos
+	if ct.Name, err = p.ident(); err != nil {
 		return nil, err
 	}
 	switch {
@@ -1196,7 +1212,9 @@ func (p *parser) parseTrigger(start int) (Stmt, error) {
 	if err := p.expectKw("ON"); err != nil {
 		return nil, err
 	}
-	if ct.Table, err = p.tableName(); err != nil {
+	ct.TableSchema = p.schema()
+	ct.TablePos = p.peek().pos - start + len("CREATE TRIGGER ")
+	if ct.Table, err = p.ident(); err != nil {
 		return nil, err
 	}
 	p.acceptKw("FOR", "EACH", "ROW")
@@ -1213,7 +1231,7 @@ func (p *parser) parseTrigger(start int) (Stmt, error) {
 		}
 		if p.isKw("END") {
 			end := p.next()
-			ct.SQL = strings.TrimSpace(p.src[start : end.pos+len(end.text)])
+			ct.SQL = "CREATE TRIGGER " + strings.TrimSpace(p.src[start:end.pos+len(end.text)])
 			break
 		}
 		if p.peek().kind == tEOF {

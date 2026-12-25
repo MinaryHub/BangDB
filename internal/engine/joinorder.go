@@ -3,7 +3,6 @@ package engine
 import (
 	"bytes"
 	"math"
-	"sort"
 	"strings"
 
 	"github.com/knoxxr/bangdb/internal/sql"
@@ -17,28 +16,26 @@ import (
 func (x *execCtx) analyze(st *sql.Analyze) error {
 	var tables []*Table
 	if st.Table != "" {
-		t, err := x.table(st.Table)
+		t, err := x.table(st.Schema, st.Table)
 		if err != nil {
 			return err
 		}
 		tables = append(tables, t)
 	} else {
-		names := x.cat.TableNames()
-		sort.Strings(names)
-		for _, n := range names {
-			tables = append(tables, x.cat.table(n))
+		for _, s := range x.cat.parts() {
+			tables = append(tables, s.sortedTables()...)
 		}
 	}
-	x.mutableCatalog()
 	for _, t := range tables {
-		t = x.cat.table(t.Name)
+		x.mutableCatalog(t.temp)
+		t = x.cat.part(t.temp).table(t.Name)
 		for _, ix := range t.indexes {
 			stats, err := x.indexStats(ix)
 			if err != nil {
 				return err
 			}
 			ix.Stats = stats
-			if err := saveEntry(x.v, indexKey(ix.Name), ix); err != nil {
+			if err := x.save(t.temp, indexKey(ix.Name), ix); err != nil {
 				return err
 			}
 		}
@@ -338,7 +335,7 @@ func (x *execCtx) reorderJoin(sc *scope, levels []*level, items []fromItem, wher
 }
 
 // Index returns the index with the given name, or nil.
-func (c *Catalog) Index(name string) *Index { return c.index(name) }
+func (c *schema) Index(name string) *Index { return c.index(name) }
 
 // usedCols returns the columns of l's table that the query refers to.
 func (p *selectPlan) usedCols(l *level) *usedCols {

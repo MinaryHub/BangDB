@@ -88,3 +88,15 @@ func TestIntegrityCheckFindsDamage(t *testing.T) {
 		})
 	}
 }
+
+// Older versions accepted TEMP triggers but stored them in the database, with
+// the text as written.
+func TestOldTempTriggerText(t *testing.T) {
+	tr := &Trigger{Name: "r", Table: "t", SQL: "create temp trigger if not exists main.r after insert on main.t begin select 1; end"}
+	if err := tr.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	if want := "CREATE TRIGGER r after insert on main.t begin select 1; end"; tr.SQL != want || tr.SQL[tr.def.TablePos:tr.def.TablePos+1] != "t" {
+		t.Errorf("got %s, table at %d", tr.SQL, tr.def.TablePos)
+	}
+}

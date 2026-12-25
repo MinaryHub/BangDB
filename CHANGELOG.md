@@ -13,6 +13,10 @@
 - **윈도우**: 이름 있는 윈도(`WINDOW w AS (…)`), 숫자 오프셋 `RANGE`, `GROUPS`, `EXCLUDE`
 - **함수** 약 60개: 수학, 문자열(`concat`, `lpad`, `split_part`, `format` …), 정규식, 해시, UUID, JSON(`json_pretty`, `json_array_insert`, `json_error_position`), `timediff`. 날짜 수식어는 SQLite 전체(`'+HH:MM'`, `'ceiling'`, `'subsec'`, `'auto'` 등)
 - **문장**: `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`, `VALUES`, `CREATE TABLE … AS SELECT`, `UPDATE … FROM`, `UPDATE (a, b) = (…)`, `UPDATE`/`DELETE … ORDER BY … LIMIT`, `UPDATE OR IGNORE/REPLACE`, `INSERT … DEFAULT VALUES`, 여러 `ON CONFLICT` 절과 식 대상(`ON CONFLICT (lower(email))`), `CREATE OR REPLACE VIEW`, `REINDEX`
+- **충돌 처리**: `INSERT`/`UPDATE OR FAIL`·`OR ROLLBACK`·`OR ABORT`, 제약에 붙이는 `ON CONFLICT`(`UNIQUE ON CONFLICT REPLACE`, `NOT NULL ON CONFLICT IGNORE`, 기본 키 포함), `RAISE(FAIL)`·`RAISE(ROLLBACK)`. 우선순위와 여러 제약을 함께 어길 때의 순서도 SQLite와 같음
+- **TEMP**: `CREATE TEMP TABLE/VIEW/TRIGGER`와 `main.`·`temp.` 이름. 연결마다 따로 있고 메모리에만 두며, 트랜잭션·세이브포인트에 함께 들어감. `sqlite_temp_schema`, `PRAGMA temp.…`
+- **JSONB**: `jsonb()`, `jsonb_extract/array/object/set/insert/replace/remove/patch/array_insert`, `jsonb_group_array/object`, `jsonb_each/tree`. SQLite의 바이너리 형식 그대로라 파일을 주고받을 수 있고, 모든 JSON 함수가 JSONB도 받음. `json_valid(x, 플래그)`
+- **`VACUUM INTO '파일'`**, `DB.VacuumInto`. `PRAGMA application_id`, `unistr`, `unistr_quote`, `sqlite_compileoption_used/get`
 - **스키마**: 지연 외래 키(`DEFERRABLE INITIALLY DEFERRED`, `PRAGMA defer_foreign_keys`), `ON DELETE/UPDATE SET DEFAULT`, `INSTEAD OF` 트리거, 인덱스 컬럼별 `COLLATE`, 다른 생성 컬럼을 참조하는 생성 컬럼, `ALTER TABLE ADD COLUMN`에 `CHECK`/`REFERENCES`/생성 컬럼, `ALTER COLUMN … SET/DROP DEFAULT`, `SET/DROP NOT NULL`
 - 테이블·컬럼 이름을 바꾸면 **뷰와 트리거의 SQL도 함께 바뀜**. 확실하지 않으면 오류를 내고 아무것도 바꾸지 않음. 뷰나 트리거가 쓰는 컬럼의 `DROP COLUMN`도 거부
 - 시스템 테이블 `sqlite_schema`(`sqlite_master`), `sqlite_sequence`, `pragma_*` 테이블 값 함수
@@ -27,9 +31,14 @@
 - `BEFORE` 트리거는 `NOT NULL`·`CHECK` 검사보다 먼저 실행되고, 저장될 타입으로 바뀐 값을 봄. `INSERT OR IGNORE`처럼 문장에 쓴 충돌 처리는 그 문장이 부른 트리거 안의 문장에도 적용
 - 자동으로 정하는 행 번호가 SQLite와 같아짐: 가장 큰 번호의 행을 지우면 그 번호를 다시 씀(`AUTOINCREMENT`는 다시 쓰지 않음). `UPDATE`·`DELETE`는 어떤 인덱스로 찾았든 행 번호 순서로 바꿈
 - `PRAGMA defer_foreign_keys = on`이면 `RESTRICT`도 `COMMIT`까지 미룸
+- **트랜잭션을 끝내는 오류가 생김**: `RAISE(ROLLBACK)`, `OR ROLLBACK`, `ON CONFLICT ROLLBACK`에서 실패하면 문장뿐 아니라 트랜잭션 전체가 취소됨. `RAISE(ROLLBACK)`과 `RAISE(FAIL)`은 지금까지 `ABORT`로 처리했음. `RAISE`의 오류는 이제 `ErrConstraint`에 해당함
+- `CREATE TEMP TRIGGER`는 지금까지 `TEMP`를 무시하고 파일에 저장했으나, 이제 그 연결의 트리거임. 이전 파일에 저장된 것은 그대로 동작함
+- JSON 객체의 중복된 이름을 하나로 합치지 않고 모두 유지(조회는 첫 번째). `json_group_object`는 이름이 `NULL`인 행을 건너뜀
+- `DROP TABLE IF EXISTS 뷰`와 `DROP VIEW IF EXISTS 테이블`은 조용히 넘어가지 않고 오류를 냄
+- HTTP API의 `/query`·`/exec`·`/batch`도 요청마다 따로 연결을 씀. 다른 요청의 `last_insert_rowid()`나 `PRAGMA recursive_triggers`에 영향을 받지 않음
 - 이름이 `bangdb_`·`sqlite_`·`pragma_`로 시작하는 테이블·뷰를 새로 만들 수 없음
 - 이전 버전에서 만든 식 인덱스 중 규칙이 바뀐 것은 첫 쓰기 때 자동으로 다시 만들어짐. 그때까지 조회는 그 인덱스를 쓰지 않으므로 결과는 항상 맞음
-- 카탈로그 필드 추가(`Index.colls`, `Index.sem`, `ForeignKey.deferred`, `onDelete`/`onUpdate`의 `SET DEFAULT`): 이 기능을 쓴 파일은 이전 버전에서 열 수 없음
+- 카탈로그 필드 추가(`Index.colls`, `Index.sem`, `Index.seq`, `ForeignKey.deferred`, 제약의 `ON CONFLICT`를 담는 `or` 필드, `onDelete`/`onUpdate`의 `SET DEFAULT`): 이 기능을 쓴 파일은 이전 버전에서 열 수 없음
 
 고친 결함
 
@@ -46,7 +55,7 @@
 검증
 
 - `testdata/sqldiff`: 기대값을 SQLite가 계산한 SQL 파일(`TestSQLDiff`, `scripts/sqldiff.py`). 무작위로 만든 질의 2만여 개를 SQLite와 비교하며 찾은 차이를 고침
-- 트랜잭션·세이브포인트·외래 키·트리거·스키마 변경을 섞은 무작위 시나리오 3천여 개(문장 34만여 개)를 SQLite와 한 문장씩 비교해 차이가 없음을 확인. 그중 일부는 `testdata/sqldiff/scenario.txt`에 남김
+- 트랜잭션·세이브포인트·외래 키·트리거·스키마 변경을 섞은 무작위 시나리오 1만여 개(문장 100만여 개, TEMP 객체와 충돌 처리 포함)를 SQLite와 한 문장씩 비교해 차이가 없음을 확인. 그중 일부는 `testdata/sqldiff/scenario.txt`에 남김
 
 ### 온톨로지, CTE, 셸
 

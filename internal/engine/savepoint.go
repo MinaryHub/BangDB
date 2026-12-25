@@ -29,6 +29,9 @@ func copyRowids(m map[string]int64) map[string]int64 {
 
 func (tx *Tx) savepoint(name string) {
 	tx.v.Mark()
+	if tx.tv != nil {
+		tx.tv.Mark()
+	}
 	tx.saves = append(tx.saves, savepoint{name, tx.cat, copyRowids(tx.rowids), slices.Clip(tx.fkLater)})
 }
 
@@ -47,6 +50,9 @@ func (tx *Tx) rollbackTo(name string) error {
 		return err
 	}
 	tx.v.RestoreMark(i)
+	if tx.tv != nil {
+		tx.tv.RestoreMark(i)
+	}
 	s := tx.saves[i]
 	tx.cat, tx.rowids, tx.fkLater = s.cat, copyRowids(s.rowids), s.fkLater
 	tx.saves = tx.saves[:i+1]
@@ -59,6 +65,9 @@ func (tx *Tx) release(name string) error {
 		return err
 	}
 	tx.v.ReleaseMark(i)
+	if tx.tv != nil {
+		tx.tv.ReleaseMark(i)
+	}
 	tx.saves = tx.saves[:i]
 	return nil
 }

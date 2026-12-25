@@ -348,7 +348,7 @@ func (x *execCtx) passesThrough(p *sql.Select, cte, name string, k int) bool {
 	}
 	self := ""
 	for _, r := range refs {
-		if r.Sub == nil && !r.Func && strings.EqualFold(r.Name, cte) {
+		if r.Sub == nil && !r.Func && r.Schema == "" && strings.EqualFold(r.Name, cte) {
 			self = r.Alias
 			if self == "" {
 				self = r.Name
@@ -363,13 +363,13 @@ func (x *execCtx) passesThrough(p *sql.Select, cte, name string, k int) bool {
 	}
 	// Unqualified: no other table of the SELECT may have a column of that name.
 	for _, r := range refs {
-		if r.Sub == nil && !r.Func && strings.EqualFold(r.Name, cte) {
+		if r.Sub == nil && !r.Func && r.Schema == "" && strings.EqualFold(r.Name, cte) {
 			continue
 		}
-		if r.Sub != nil || r.Func || x.cte(r.Name) != nil {
+		if r.Sub != nil || r.Func || r.Schema == "" && x.cte(r.Name) != nil {
 			return false
 		}
-		t := x.cat.table(r.Name)
+		t := x.cat.findTable(r.Schema, r.Name)
 		if t == nil {
 			return false
 		}

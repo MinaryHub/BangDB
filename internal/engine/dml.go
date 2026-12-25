@@ -33,16 +33,16 @@ func tableScope(t *Table, alias string, level int, qualifiedOnly bool) []scopeCo
 // dmlTable finds the table that an INSERT, UPDATE or DELETE changes. view is
 // set for a view with INSTEAD OF triggers for the event; t then describes
 // its columns.
-func (x *execCtx) dmlTable(name, event string) (t *Table, view bool, err error) {
-	if v := x.cat.view(name); v != nil {
+func (x *execCtx) dmlTable(sch, name, event string) (t *Table, view bool, err error) {
+	if v := x.cat.findView(sch, name); v != nil {
 		if t, err = x.viewShape(v); err != nil {
 			return nil, false, err
 		}
-		if len(x.cat.tableTriggers(t, "INSTEAD OF", event)) > 0 {
+		if len(x.withTemp().tableTriggers(t, "INSTEAD OF", event)) > 0 {
 			return t, true, nil
 		}
 	}
-	t, err = x.table(name)
+	t, err = x.table(sch, name)
 	return t, false, err
 }
 
@@ -420,7 +420,7 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 	fail := func(err error) (Result, error) {
 		if haltAction(err) == "FAIL" && t.kind != nil {
 			// The rows so far stay, but the one that failed uses up no id.
-			delete(x.tx.rowids, strings.ToLower(t.Name))
+			delete(x.tx.rowids, t.key())
 			if last, ok, e := x.rows(t).Last(); e != nil {
 				return res, e
 			} else if ok {
@@ -431,7 +431,7 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 		}
 		return res, err
 	}
-	t, view, err := x.dmlTable(st.Table, "INSERT")
+	t, view, err := x.dmlTable(st.Schema, st.Table, "INSERT")
 	if err != nil {
 		return fail(err)
 	}
@@ -490,7 +490,7 @@ func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
 		return fail(err)
 	}
 
-	before := !view && len(x.cat.tableTriggers(t, "BEFORE", "INSERT")) > 0
+	before := !view && len(x.withTemp().tableTriggers(t, "BEFORE", "INSERT")) > 0
 	res = ret.result()
 	for _, vals := range src {
 		if err := x.tick(); err != nil {
@@ -823,7 +823,7 @@ func (x *execCtx) collect(q changeQuery) ([]target, error) {
 // ---- DELETE ----
 
 func (x *execCtx) execDelete(st *sql.Delete) (Result, error) {
-	t, view, err := x.dmlTable(st.Table, "DELETE")
+	t, view, err := x.dmlTable(st.Schema, st.Table, "DELETE")
 	if err != nil {
 		return Result{}, err
 	}
@@ -920,7 +920,7 @@ func (x *execCtx) eraseRow(t *Table, or string, rowid int64, row []any, deleted 
 
 func (x *execCtx) execUpdate(st *sql.Update) (Result, error) {
 	or := cmp.Or(x.or, st.Or)
-	t, view, err := x.dmlTable(st.Table, "UPDATE")
+	t, view, err := x.dmlTable(st.Schema, st.Table, "UPDATE")
 	if err != nil {
 		return Result{}, err
 	}

@@ -497,7 +497,7 @@ func (p *parser) parseFromItem() (*TableRef, []Join, error) {
 			return nil, nil, err
 		}
 	} else {
-		if tr.Name, err = p.tableName(); err != nil {
+		if tr.Name, err = p.tableName(&tr.Schema); err != nil {
 			return nil, nil, err
 		}
 		if p.acceptOp("(") { // a table-valued function

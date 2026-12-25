@@ -12,56 +12,63 @@ import (
 //
 //	sqlite_schema, sqlite_master   type, name, tbl_name, rootpage and sql of
 //	                               every table, index, view and trigger
+//	sqlite_temp_schema,            the same for the TEMP objects of the
+//	sqlite_temp_master             session
 //	sqlite_sequence                name and seq (the largest rowid used so
 //	                               far) of the AUTOINCREMENT tables
 //	pragma_NAME [(argument)]       the rows of PRAGMA NAME, for the pragmas
 //	                               that only read
 
-var schemaTable = &tableFunc{name: "sqlite_schema", cols: []string{"type", "name", "tbl_name", "rootpage", "sql"},
-	xrows: func(x *execCtx, _ []any, emit func([]any) (bool, error)) error {
-		for _, o := range x.schemaObjects(true) {
-			row := []any{o.typ, o.name, o.table, o.root, nil}
-			if o.sql != "" {
-				row[4] = strings.TrimSuffix(o.sql, ";")
+func schemaTable(temp bool) *tableFunc {
+	return &tableFunc{name: "sqlite_schema", cols: []string{"type", "name", "tbl_name", "rootpage", "sql"},
+		xrows: func(x *execCtx, _ []any, emit func([]any) (bool, error)) error {
+			for _, o := range x.schemaObjects(x.withTemp().part(temp), true) {
+				row := []any{o.typ, o.name, o.table, o.root, nil}
+				if o.sql != "" {
+					row[4] = strings.TrimSuffix(o.sql, ";")
+				}
+				if cont, err := emit(row); !cont || err != nil {
+					return err
+				}
 			}
-			if cont, err := emit(row); !cont || err != nil {
-				return err
-			}
-		}
-		return nil
-	}}
+			return nil
+		}}
+}
 
-var sequenceTable = &tableFunc{name: "sqlite_sequence", cols: []string{"name", "seq"},
-	xrows: func(x *execCtx, _ []any, emit func([]any) (bool, error)) error {
-		tables := x.cat.TableNames()
-		sort.Strings(tables)
-		for _, name := range tables {
-			t := x.cat.table(name)
-			if !t.autoIncrement() {
-				continue
-			}
-			seq, err := x.sequence(t)
-			if err != nil {
-				return err
-			}
-			if seq == 0 {
-				continue // nothing was inserted yet
-			}
-			if cont, err := emit([]any{t.Name, seq}); !cont || err != nil {
-				return err
-			}
+func sequenceTable(temp bool) *tableFunc {
+	return &tableFunc{name: "sqlite_sequence", cols: []string{"name", "seq"},
+		xrows: func(x *execCtx, _ []any, emit func([]any) (bool, error)) error { return x.sequences(temp, emit) }}
+}
+
+func (x *execCtx) sequences(temp bool, emit func([]any) (bool, error)) error {
+	for _, t := range x.cat.part(temp).sortedTables() {
+		if !t.autoIncrement() {
+			continue
 		}
-		return nil
-	}}
+		seq, err := x.sequence(t)
+		if err != nil {
+			return err
+		}
+		if seq == 0 {
+			continue // nothing was inserted yet
+		}
+		if cont, err := emit([]any{t.Name, seq}); !cont || err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // systemTable returns the system table called name, or nil.
-func (x *execCtx) systemTable(name string) *tableFunc {
+func (x *execCtx) systemTable(sch, name string) *tableFunc {
 	name = strings.ToLower(name)
-	if name == "sqlite_schema" || name == "sqlite_master" {
-		return schemaTable
-	}
-	if name == "sqlite_sequence" {
-		return sequenceTable
+	switch name {
+	case "sqlite_schema", "sqlite_master":
+		return schemaTable(sch == "temp")
+	case "sqlite_temp_schema", "sqlite_temp_master":
+		return schemaTable(true)
+	case "sqlite_sequence":
+		return sequenceTable(sch == "temp")
 	}
 	if fn := pragmaFunc(name); fn != nil && fn.minArgs == 0 {
 		return fn
@@ -110,12 +117,18 @@ func pragmaFunc(name string) *tableFunc {
 	if !ok || pragmaColumns[pragma] == nil {
 		return nil
 	}
-	fn := &tableFunc{name: name, cols: pragmaColumns[pragma], maxArgs: 1}
+	fn := &tableFunc{name: name, cols: pragmaColumns[pragma], maxArgs: 2}
 	if pragmaArg[pragma] {
 		fn.minArgs = 1
 	}
 	fn.xrows = func(x *execCtx, args []any, emit func([]any) (bool, error)) error {
 		st := &sql.Pragma{Name: pragma, Call: true}
+		if len(args) > 1 && args[1] != nil { // the schema
+			name, _ := args[1].(string)
+			if st.Schema = strings.ToLower(name); st.Schema != "main" && st.Schema != "temp" {
+				return fmt.Errorf("bangdb: unknown database %v", args[1])
+			}
+		}
 		if len(args) > 0 {
 			if args[0] == nil {
 				return nil
@@ -124,7 +137,7 @@ func pragmaFunc(name string) *tableFunc {
 			if strings.HasPrefix(pragma, "table_") || pragma == "index_list" || pragma == "foreign_key_list" {
 				// In a join over sqlite_schema, names without rows are
 				// just skipped.
-				if n, ok := args[0].(string); ok && x.cat.table(n) == nil && x.cat.view(n) == nil {
+				if n, ok := args[0].(string); ok && x.cat.findTable(st.Schema, n) == nil && x.cat.findView(st.Schema, n) == nil {
 					return nil
 				}
 			}
@@ -151,16 +164,14 @@ type schemaObject struct {
 // schemaObjects lists the tables, indexes, views and triggers with their
 // CREATE statements; auto includes the indexes of constraints, which have
 // none.
-func (x *execCtx) schemaObjects(auto bool) []schemaObject {
+func (x *execCtx) schemaObjects(in *schema, auto bool) []schemaObject {
 	var out []schemaObject
-	tables := x.cat.TableNames()
-	sort.Strings(tables)
-	for _, n := range tables {
-		t := x.cat.table(n)
-		cl := x.cat.closure(n)
+	for _, t := range in.sortedTables() {
+		n := t.Name
+		cl := in.closure(n)
 		o := schemaObject{"table", t.Name, t.Name, t.createSQL(), int64(t.Root)}
 		if cl != nil {
-			o.typ, o.table, o.sql = "closure", cl.Source, x.cat.DescribeClosure(n)
+			o.typ, o.table, o.sql = "closure", cl.Source, in.DescribeClosure(n)
 		}
 		out = append(out, o)
 		ixs := append([]*Index(nil), t.indexes...)
@@ -175,13 +186,11 @@ func (x *execCtx) schemaObjects(auto bool) []schemaObject {
 			out = append(out, o)
 		}
 	}
-	views := x.cat.ViewNames()
-	sort.Strings(views)
-	for _, n := range views {
-		out = append(out, schemaObject{"view", n, n, x.cat.DescribeView(n), 0})
+	for _, v := range in.sortedViews() {
+		out = append(out, schemaObject{"view", v.Name, v.Name, in.DescribeView(v.Name), 0})
 	}
-	for _, n := range x.cat.TriggerNames() {
-		out = append(out, schemaObject{"trigger", n, x.cat.trigger(n).Table, x.cat.DescribeTrigger(n), 0})
+	for _, tr := range in.sortedTriggers() {
+		out = append(out, schemaObject{"trigger", tr.Name, tr.Table, in.DescribeTrigger(tr.Name), 0})
 	}
 	return out
 }

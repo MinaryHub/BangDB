@@ -30,7 +30,14 @@ type Trigger struct {
 	Table string `json:"table"`
 	SQL   string `json:"sql"` // the CREATE TRIGGER statement
 
-	def *sql.CreateTrigger
+	def    *sql.CreateTrigger
+	temp   bool // a TEMP trigger
+	onTemp bool // its table is a TEMP one
+}
+
+// on reports whether tr is a trigger of t.
+func (tr *Trigger) on(t *Table) bool {
+	return tr.onTemp == t.temp && strings.EqualFold(tr.Table, t.Name)
 }
 
 func triggerKey(name string) []byte { return []byte("g\x00" + strings.ToLower(name)) }
@@ -47,14 +54,14 @@ func (tr *Trigger) prepare() error {
 	if !ok || len(stmts) != 1 {
 		return fmt.Errorf("bangdb: trigger %s: not a CREATE TRIGGER statement", tr.Name)
 	}
-	tr.def = def
+	tr.def, tr.SQL = def, def.SQL // older versions kept a TEMP that they ignored
 	return nil
 }
 
-func (c *Catalog) trigger(name string) *Trigger { return c.triggers[strings.ToLower(name)] }
+func (c *schema) trigger(name string) *Trigger { return c.triggers[strings.ToLower(name)] }
 
 // TriggerNames returns the names of all triggers.
-func (c *Catalog) TriggerNames() []string {
+func (c *schema) TriggerNames() []string {
 	var out []string
 	for _, tr := range c.triggers {
 		out = append(out, tr.Name)
@@ -64,38 +71,70 @@ func (c *Catalog) TriggerNames() []string {
 }
 
 // DescribeTrigger returns the CREATE TRIGGER statement of a trigger.
-func (c *Catalog) DescribeTrigger(name string) string {
+func (c *schema) DescribeTrigger(name string) string {
 	if tr := c.trigger(name); tr != nil {
 		return tr.SQL + ";"
 	}
 	return ""
 }
 
-// tableTriggers returns t's triggers for one timing and event, by name.
+// tableTriggers returns t's triggers for one timing and event, by name; TEMP
+// triggers come first.
 func (c *Catalog) tableTriggers(t *Table, timing, event string) []*Trigger {
 	var out []*Trigger
-	for _, tr := range c.triggers {
-		if strings.EqualFold(tr.Table, t.Name) && tr.def.Timing == timing && tr.def.Event == event {
-			out = append(out, tr)
+	for _, s := range c.parts() {
+		for _, tr := range s.triggers {
+			if tr.on(t) && tr.def.Timing == timing && tr.def.Event == event {
+				out = append(out, tr)
+			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.Slice(out, func(i, j int) bool {
+		if a, b := out[i], out[j]; a.temp != b.temp {
+			return a.temp
+		}
+		return out[i].Name < out[j].Name
+	})
 	return out
 }
 
+// withTemp returns the catalog with the TEMP objects of the session, which
+// x.cat does not have inside the views and triggers of the database.
+func (x *execCtx) withTemp() *Catalog {
+	if x.cat.temp == nil && x.tx != nil && x.tx.cat.temp != nil {
+		return x.tx.cat
+	}
+	return x.cat
+}
+
 func (x *execCtx) createTrigger(st *sql.CreateTrigger) error {
-	if x.cat.trigger(st.Name) != nil {
+	temp, err := isTemp(st.Temp, st.Schema)
+	if err != nil {
+		return err
+	}
+	// Without TEMP, the trigger belongs to the schema of its table, which it
+	// can only name.
+	in := st.TableSchema
+	if in == "" && !temp && st.Schema != "" {
+		in = st.Schema
+	}
+	t, v := x.cat.findTable(in, st.Table), x.cat.findView(in, st.Table)
+	if v != nil && v.temp || t != nil && t.temp {
+		if st.Schema == "main" {
+			return fmt.Errorf("bangdb: trigger %s must be in the schema of its table", st.Name)
+		}
+		temp = true
+	}
+	if x.cat.part(temp).trigger(st.Name) != nil {
 		if st.IfNotExists {
 			return nil
 		}
 		return fmt.Errorf("bangdb: trigger %s already exists", st.Name)
 	}
-	t := x.cat.table(st.Table)
-	if v := x.cat.view(st.Table); v != nil {
+	if v != nil {
 		if st.Timing != "INSTEAD OF" {
 			return fmt.Errorf("bangdb: cannot create a %s trigger on view %s (use INSTEAD OF)", st.Timing, v.Name)
 		}
-		var err error
 		if t, err = x.viewShape(v); err != nil {
 			return err
 		}
@@ -109,34 +148,39 @@ func (x *execCtx) createTrigger(st *sql.CreateTrigger) error {
 			return fmt.Errorf("bangdb: no such column: %s.%s", t.Name, c)
 		}
 	}
-	tr := &Trigger{Name: st.Name, Table: t.Name, SQL: st.SQL}
+	tr := &Trigger{Name: st.Name, Table: t.Name, SQL: st.SQL, temp: temp, onTemp: t.temp}
 	if err := tr.prepare(); err != nil {
 		return err
 	}
-	x.mutableCatalog()
-	x.cat.triggers[strings.ToLower(tr.Name)] = tr
-	return saveEntry(x.v, triggerKey(tr.Name), tr)
+	x.mutableCatalog(temp)
+	x.cat.part(temp).triggers[strings.ToLower(tr.Name)] = tr
+	return x.save(temp, triggerKey(tr.Name), tr)
 }
 
 func (x *execCtx) dropTrigger(st *sql.DropTrigger) error {
-	tr := x.cat.trigger(st.Name)
+	tr := x.cat.findTrigger(st.Schema, st.Name)
 	if tr == nil {
 		if st.IfExists {
 			return nil
 		}
 		return fmt.Errorf("bangdb: no such trigger: %s", st.Name)
 	}
-	x.mutableCatalog()
-	delete(x.cat.triggers, strings.ToLower(tr.Name))
-	return deleteEntry(x.v, triggerKey(tr.Name))
+	x.mutableCatalog(tr.temp)
+	delete(x.cat.part(tr.temp).triggers, strings.ToLower(tr.Name))
+	return x.forget(tr.temp, triggerKey(tr.Name))
 }
 
 // dropTriggersOf removes the triggers of a dropped table or view.
-func (x *execCtx) dropTriggersOf(name string) error {
-	for key, tr := range x.cat.triggers {
-		if strings.EqualFold(tr.Table, name) {
-			delete(x.cat.triggers, key)
-			if err := deleteEntry(x.v, triggerKey(tr.Name)); err != nil {
+func (x *execCtx) dropTriggersOf(temp bool, name string) error {
+	t := &Table{Name: name, temp: temp}
+	for _, s := range x.cat.parts() {
+		for key, tr := range s.triggers {
+			if !tr.on(t) {
+				continue
+			}
+			x.mutableCatalog(tr.temp)
+			delete(x.cat.part(tr.temp).triggers, key)
+			if err := x.forget(tr.temp, triggerKey(tr.Name)); err != nil {
 				return err
 			}
 		}
@@ -159,13 +203,13 @@ const maxTriggerDepth = 32
 // out. A trigger is not fired by its own body, directly or through other
 // triggers, unless PRAGMA recursive_triggers is on.
 type firing struct {
-	name  string
+	tr    *Trigger
 	outer *firing
 }
 
-func (f *firing) has(name string) bool {
+func (f *firing) has(tr *Trigger) bool {
 	for ; f != nil; f = f.outer {
-		if f.name == name {
+		if f.tr == tr {
 			return true
 		}
 	}
@@ -180,10 +224,11 @@ func (x *execCtx) recursiveTriggers() bool { return x.session != nil && x.sessio
 // when a BEFORE trigger raised IGNORE. or is the conflict handling of the
 // statement (OR IGNORE, ...), which also applies to those in the trigger.
 func (x *execCtx) fireTriggers(t *Table, timing, event, or string, oldID int64, old []any, newID int64, newRow []any, set []int) error {
-	if len(x.cat.triggers) == 0 {
+	cat := x.withTemp()
+	if len(cat.triggers) == 0 && cat.temp == nil {
 		return nil
 	}
-	triggers := x.cat.tableTriggers(t, timing, event)
+	triggers := cat.tableTriggers(t, timing, event)
 	if len(triggers) == 0 {
 		return nil
 	}
@@ -222,12 +267,15 @@ func (x *execCtx) fireTriggers(t *Table, timing, event, or string, oldID int64, 
 				continue
 			}
 		}
-		if !x.recursiveTriggers() && x.firing.has(tr.Name) {
+		if !x.recursiveTriggers() && x.firing.has(tr) {
 			continue
 		}
 		y := *x // the trigger's statements run in this statement's transaction
 		y.outer, y.triggerDepth, y.args, y.or = outer, x.triggerDepth+1, nil, or
-		y.firing = &firing{tr.Name, x.firing}
+		if y.cat = cat; !tr.temp {
+			y.cat = cat.main()
+		}
+		y.firing = &firing{tr, x.firing}
 		y.lastTable, y.plans, y.ctes, y.shared = nil, nil, nil, nil
 		if def.When != nil {
 			c := &compiler{x: &y, sc: &scope{outer: outer}}
@@ -263,9 +311,11 @@ func (x *execCtx) afterTriggers(t *Table, event, or string, oldID int64, old []a
 }
 
 func (x *execCtx) hasTriggers(t *Table) bool {
-	for _, tr := range x.cat.triggers {
-		if strings.EqualFold(tr.Table, t.Name) {
-			return true
+	for _, s := range x.withTemp().parts() {
+		for _, tr := range s.triggers {
+			if tr.on(t) {
+				return true
+			}
 		}
 	}
 	return false

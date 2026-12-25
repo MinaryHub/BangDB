@@ -234,7 +234,6 @@ func TestUnsupportedSQL(t *testing.T) {
 	exec(t, db, `CREATE TABLE a (id INTEGER PRIMARY KEY, x INT)`)
 	// What does not work says so instead of doing something else.
 	for q, want := range map[string]string{
-		`CREATE TEMP TABLE b (x)`:             "expected TABLE or INDEX",
 		`ATTACH DATABASE 'x' AS y`:            "unknown statement",
 		`INSERT OR SKIP INTO a VALUES (1, 2)`: "expected ROLLBACK, ABORT, FAIL, IGNORE or REPLACE",
 		`PRAGMA foreign_keys = off`:           "cannot be turned off",

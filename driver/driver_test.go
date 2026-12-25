@@ -272,3 +272,47 @@ func testOrRollback(t *testing.T, db *sql.DB) {
 		}
 	}
 }
+
+func TestTempTables(t *testing.T) {
+	db, err := sql.Open("bangdb", filepath.Join(t.TempDir(), "d.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(ctx, `CREATE TEMP TABLE t (x INTEGER PRIMARY KEY, y)`); err != nil {
+		t.Fatal(err)
+	}
+	ins, err := c.PrepareContext(ctx, `INSERT INTO t (y) VALUES (?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if res, err := ins.Exec(i * 10); err != nil {
+			t.Fatal(err)
+		} else if id, _ := res.LastInsertId(); id != int64(i+1) {
+			t.Errorf("id %d", id)
+		}
+	}
+	sel, err := c.PrepareContext(ctx, `SELECT sum(y) FROM t`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sum int
+	if err := sel.QueryRow().Scan(&sum); err != nil || sum != 30 {
+		t.Errorf("sum %d, %v", sum, err)
+	}
+	other, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := other.QueryRowContext(ctx, `SELECT count(*) FROM t`).Scan(&sum); err == nil {
+		t.Error("another connection sees the TEMP table")
+	}
+}

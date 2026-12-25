@@ -21,6 +21,7 @@ import (
 // execCtx carries what a single statement needs to run.
 type execCtx struct {
 	v     *pager.View
+	tv    *pager.View // of the session's TEMP database, or nil
 	cat   *Catalog
 	tx    *Tx // nil for read-only execution
 	args  []any
@@ -121,15 +122,17 @@ func (x *execCtx) exec(s sql.Stmt) (Result, error) {
 	case *sql.AlterTableAddColumn:
 		return Result{}, x.addColumn(st)
 	case *sql.AlterTableRename:
+		t := x.cat.findTable(st.Schema, st.Table)
 		if err := x.renameTable(st); err != nil {
 			return Result{}, err
 		}
-		return Result{}, x.closureRenamed(st)
+		return Result{}, x.closureRenamed(st, t)
 	case *sql.AlterTableRenameColumn:
+		t := x.cat.findTable(st.Schema, st.Table)
 		if err := x.renameColumn(st); err != nil {
 			return Result{}, err
 		}
-		return Result{}, x.closureRenamed(st)
+		return Result{}, x.closureRenamed(st, t)
 	case *sql.AlterTableDropColumn:
 		return Result{}, x.dropColumn(st)
 	case *sql.AlterTableAlterColumn:
@@ -190,10 +193,11 @@ func (x *execCtx) afterDML(res Result, err error) (Result, error) {
 	return res, nil
 }
 
-func (x *execCtx) table(name string) (*Table, error) {
-	t := x.cat.table(name)
+// table finds the table that a statement changes.
+func (x *execCtx) table(sch, name string) (*Table, error) {
+	t := x.cat.findTable(sch, name)
 	if t == nil {
-		if x.cat.view(name) != nil {
+		if x.cat.findView(sch, name) != nil {
 			return nil, fmt.Errorf("bangdb: cannot modify %s because it is a view", name)
 		}
 		return nil, fmt.Errorf("bangdb: no such table: %s", name)
@@ -290,9 +294,9 @@ func (x *execCtx) rows(t *Table) store.TableStore {
 	if x.lastTable != t || x.lastRoot != t.Root {
 		var s store.TableStore
 		if t.storeCfg != nil {
-			s = t.kind.(store.ConfigurableKind).OpenConfigured(x.v, t.Root, t.storeCfg)
+			s = t.kind.(store.ConfigurableKind).OpenConfigured(x.pages(t.temp), t.Root, t.storeCfg)
 		} else {
-			s = t.kind.Open(x.v, t.Root)
+			s = t.kind.Open(x.pages(t.temp), t.Root)
 		}
 		x.lastTable, x.lastRoot, x.lastRows = t, t.Root, s
 	}
@@ -300,7 +304,9 @@ func (x *execCtx) rows(t *Table) store.TableStore {
 }
 
 // index returns the store holding ix's entries.
-func (x *execCtx) index(ix *Index) store.IndexStore { return ix.kind.OpenIndex(x.v, ix.Root) }
+func (x *execCtx) index(ix *Index) store.IndexStore {
+	return ix.kind.OpenIndex(x.pages(ix.temp), ix.Root)
+}
 
 // timeColumn returns the column whose order is t's rowid order (a
 // time-series table's time column), or -1.
@@ -424,7 +430,7 @@ func (x *execCtx) checkUnique(t *Table, ix *Index, row []any, self int64) error 
 // more than the largest id in the table, or with AUTOINCREMENT than any id
 // the table ever gave.
 func (x *execCtx) nextRowid(t *Table) (int64, error) {
-	key := strings.ToLower(t.Name)
+	key := t.key()
 	if id, ok := x.tx.rowids[key]; ok {
 		return id, nil
 	}
@@ -491,7 +497,7 @@ func (x *execCtx) newRowid(t *Table, row []any) (id int64, free bool, err error)
 
 // recordRowids stores the ids that rows of an AUTOINCREMENT table used up.
 func (x *execCtx) recordRowids(t *Table) error {
-	if next, ok := x.tx.rowids[strings.ToLower(t.Name)]; ok && t.autoIncrement() {
+	if next, ok := x.tx.rowids[t.key()]; ok && t.autoIncrement() {
 		return x.recordSequence(t, next-1)
 	}
 	return nil
@@ -506,11 +512,11 @@ func (t *Table) autoIncrement() bool {
 }
 
 func (x *execCtx) sequence(t *Table) (int64, error) {
-	root := x.v.Meta(metaSequenceRoot)
+	root := x.pages(t.temp).Meta(metaSequenceRoot)
 	if root == 0 {
 		return 0, nil
 	}
-	b, ok, err := btree.Open(x.v, root).Get([]byte(strings.ToLower(t.Name)))
+	b, ok, err := btree.Open(x.pages(t.temp), root).Get([]byte(strings.ToLower(t.Name)))
 	if err != nil || !ok {
 		return 0, err
 	}
@@ -525,29 +531,29 @@ func (x *execCtx) recordSequence(t *Table, id int64) error {
 	if hw, err := x.sequence(t); err != nil || hw >= id {
 		return err
 	}
-	root := x.v.Meta(metaSequenceRoot)
+	root := x.pages(t.temp).Meta(metaSequenceRoot)
 	if root == 0 {
 		var err error
-		if root, err = btree.Create(x.v); err != nil {
+		if root, err = btree.Create(x.pages(t.temp)); err != nil {
 			return err
 		}
-		x.v.SetMeta(metaSequenceRoot, root)
+		x.pages(t.temp).SetMeta(metaSequenceRoot, root)
 	}
-	return btree.Open(x.v, root).Put([]byte(strings.ToLower(t.Name)), value.EncodeRowID(id))
+	return btree.Open(x.pages(t.temp), root).Put([]byte(strings.ToLower(t.Name)), value.EncodeRowID(id))
 }
 
 func (x *execCtx) dropSequence(t *Table) error {
-	root := x.v.Meta(metaSequenceRoot)
+	root := x.pages(t.temp).Meta(metaSequenceRoot)
 	if root == 0 {
 		return nil
 	}
-	_, err := btree.Open(x.v, root).Delete([]byte(strings.ToLower(t.Name)))
+	_, err := btree.Open(x.pages(t.temp), root).Delete([]byte(strings.ToLower(t.Name)))
 	return err
 }
 
 // noteRowid is called for a row that now has this id.
 func (x *execCtx) noteRowid(t *Table, id int64) {
-	key := strings.ToLower(t.Name)
+	key := t.key()
 	if next, ok := x.tx.rowids[key]; ok && id >= next && id < math.MaxInt64 {
 		x.tx.rowids[key] = id + 1
 	}
@@ -555,7 +561,7 @@ func (x *execCtx) noteRowid(t *Table, id int64) {
 
 // freeRowid is called when no row has this id any more.
 func (x *execCtx) freeRowid(t *Table, id int64) {
-	key := strings.ToLower(t.Name)
+	key := t.key()
 	if next, ok := x.tx.rowids[key]; ok && id == next-1 && !t.autoIncrement() {
 		delete(x.tx.rowids, key)
 	}
@@ -673,20 +679,19 @@ func (x *execCtx) deleteRow(t *Table, rowid int64, row []any) error {
 
 // ---- DDL ----
 
-func (x *execCtx) mutableCatalog() {
-	if x.tx != nil && x.cat == x.tx.cat {
-		x.cat = x.cat.clone()
-	}
-}
-
 func (x *execCtx) createTable(st *sql.CreateTable) error {
-	if x.cat.table(st.Name) != nil {
+	temp, err := isTemp(st.Temp, st.Schema)
+	if err != nil {
+		return err
+	}
+	in := x.cat.part(temp)
+	if in.table(st.Name) != nil {
 		if st.IfNotExists {
 			return nil
 		}
 		return fmt.Errorf("bangdb: table %s already exists", st.Name)
 	}
-	if x.cat.view(st.Name) != nil {
+	if in.view(st.Name) != nil {
 		return fmt.Errorf("bangdb: there is already a view named %s", st.Name)
 	}
 	if err := reservedName(st.Name); err != nil {
@@ -695,7 +700,7 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 	if st.As != nil {
 		return x.createTableAs(st)
 	}
-	t := &Table{Name: st.Name, RowidCol: -1}
+	t := &Table{Name: st.Name, RowidCol: -1, temp: temp}
 	var pkCols []int
 	for _, cd := range st.Columns {
 		if t.ColIndex(cd.Name) >= 0 {
@@ -857,14 +862,15 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 	if err := t.configure(); err != nil {
 		return err
 	}
-	root, err := kind.Create(x.v)
+	x.mutableCatalog(temp)
+	in = x.cat.part(temp)
+	root, err := kind.Create(x.pages(temp))
 	if err != nil {
 		return err
 	}
 	t.Root = root
-	x.mutableCatalog()
-	x.cat.tables[strings.ToLower(t.Name)] = t
-	if err := saveEntry(x.v, tableKey(t.Name), t); err != nil {
+	in.tables[strings.ToLower(t.Name)] = t
+	if err := x.save(temp, tableKey(t.Name), t); err != nil {
 		return err
 	}
 	for i, cols := range keys {
@@ -872,7 +878,7 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 			return err
 		}
 	}
-	x.cat.link()
+	in.link()
 	fks := append([]sql.ForeignKey(nil), st.ForeignKeys...)
 	for _, cd := range st.Columns {
 		if cd.References != nil {
@@ -885,10 +891,10 @@ func (x *execCtx) createTable(st *sql.CreateTable) error {
 		if err := x.buildForeignKeys(t, fks); err != nil {
 			return err
 		}
-		if err := saveEntry(x.v, tableKey(t.Name), t); err != nil {
+		if err := x.save(temp, tableKey(t.Name), t); err != nil {
 			return err
 		}
-		x.cat.link()
+		in.link()
 	}
 	return x.resolveChildren(t)
 }
@@ -915,11 +921,11 @@ func storedConflict(or string) string {
 // addAutoIndex creates the index of a UNIQUE or PRIMARY KEY constraint with
 // an ON CONFLICT clause.
 func (x *execCtx) addAutoIndex(t *Table, cols []string, or string) error {
-	return x.addIndex(&Index{Name: x.cat.autoIndexName(t, cols), Table: t.Name, Columns: cols, Unique: true, Auto: true, Or: storedConflict(or)})
+	return x.addIndex(&Index{Name: x.cat.part(t.temp).autoIndexName(t, cols), temp: t.temp, Table: t.Name, Columns: cols, Unique: true, Auto: true, Or: storedConflict(or)})
 }
 
 // autoIndexName returns a free name for the index of a key of t.
-func (c *Catalog) autoIndexName(t *Table, cols []string) string {
+func (c *schema) autoIndexName(t *Table, cols []string) string {
 	base := fmt.Sprintf("bangdb_autoindex_%s_%s", t.Name, strings.Join(cols, "_"))
 	if sameNames(cols, t.primaryKey()) {
 		base = fmt.Sprintf("bangdb_autoindex_%s_pk", t.Name)
@@ -983,7 +989,7 @@ func (x *execCtx) createTableAs(st *sql.CreateTable) error {
 	if err != nil {
 		return err
 	}
-	def := &sql.CreateTable{Name: st.Name, Using: st.Using, UsingOptions: st.UsingOptions}
+	def := &sql.CreateTable{Name: st.Name, Schema: st.Schema, Temp: st.Temp, Using: st.Using, UsingOptions: st.UsingOptions}
 	used := map[string]bool{}
 	for i, name := range res.Columns {
 		base := name
@@ -1000,7 +1006,8 @@ func (x *execCtx) createTableAs(st *sql.CreateTable) error {
 	if err := x.createTable(def); err != nil {
 		return err
 	}
-	t := x.cat.table(st.Name)
+	temp, _ := isTemp(st.Temp, st.Schema)
+	t := x.cat.part(temp).table(st.Name)
 	for _, row := range res.Rows {
 		if err := prepareRow(t, row); err != nil {
 			return err
@@ -1050,60 +1057,65 @@ func columnFromDef(cd sql.ColumnDef) (Column, error) {
 }
 
 func (x *execCtx) dropTable(st *sql.DropTable) error {
-	t := x.cat.table(st.Name)
+	t := x.cat.findTable(st.Schema, st.Name)
 	if t == nil {
+		if x.cat.findView(st.Schema, st.Name) != nil {
+			return fmt.Errorf("bangdb: %s is a view (use DROP VIEW)", st.Name)
+		}
 		if st.IfExists {
 			return nil
-		}
-		if x.cat.view(st.Name) != nil {
-			return fmt.Errorf("bangdb: %s is a view (use DROP VIEW)", st.Name)
 		}
 		return fmt.Errorf("bangdb: no such table: %s", st.Name)
 	}
 	if refs := x.cat.referencingTables(t); len(refs) > 0 {
 		return fmt.Errorf("bangdb: cannot drop table %s: it is referenced by a foreign key of %s", t.Name, strings.Join(refs, ", "))
 	}
-	x.mutableCatalog()
-	t = x.cat.table(st.Name)
-	if err := x.dropTriggersOf(t.Name); err != nil {
+	x.mutableCatalog(t.temp)
+	in := x.cat.part(t.temp)
+	t = in.table(t.Name)
+	if err := x.dropTriggersOf(t.temp, t.Name); err != nil {
 		return err
 	}
 	for _, ix := range t.indexes {
-		if err := ix.kind.DropIndex(x.v, ix.Root); err != nil {
+		if err := ix.kind.DropIndex(x.pages(t.temp), ix.Root); err != nil {
 			return err
 		}
-		if err := deleteEntry(x.v, indexKey(ix.Name)); err != nil {
+		if err := x.forget(t.temp, indexKey(ix.Name)); err != nil {
 			return err
 		}
-		delete(x.cat.indexes, strings.ToLower(ix.Name))
+		delete(in.indexes, strings.ToLower(ix.Name))
 	}
-	if err := t.kind.Drop(x.v, t.Root); err != nil {
+	if err := t.kind.Drop(x.pages(t.temp), t.Root); err != nil {
 		return err
 	}
-	if err := deleteEntry(x.v, tableKey(t.Name)); err != nil {
+	if err := x.forget(t.temp, tableKey(t.Name)); err != nil {
 		return err
 	}
-	delete(x.cat.tables, strings.ToLower(t.Name))
-	delete(x.tx.rowids, strings.ToLower(t.Name))
+	delete(in.tables, strings.ToLower(t.Name))
+	delete(x.tx.rowids, t.key())
 	if err := x.dropSequence(t); err != nil {
 		return err
 	}
-	x.cat.link()
+	in.link()
 	return nil
 }
 
 func (x *execCtx) createIndex(st *sql.CreateIndex) error {
-	if x.cat.index(st.Name) != nil {
+	// The index belongs to the schema of its table.
+	t, err := x.table(cmp.Or(st.TableSchema, st.Schema), st.Table)
+	if err != nil {
+		return err
+	}
+	if st.Schema != "" && t.temp != (st.Schema == "temp") {
+		return fmt.Errorf("bangdb: index %s must be in the schema of its table", st.Name)
+	}
+	if x.cat.part(t.temp).index(st.Name) != nil {
 		if st.IfNotExists {
 			return nil
 		}
 		return fmt.Errorf("bangdb: index %s already exists", st.Name)
 	}
 	if err := reservedName(st.Name); err != nil {
-		return err
-	}
-	t, err := x.table(st.Table)
-	if err != nil {
 		return err
 	}
 	n := len(st.Columns)
@@ -1158,23 +1170,24 @@ func (x *execCtx) createIndex(st *sql.CreateIndex) error {
 			return fmt.Errorf("bangdb: WHERE of index %s: %w", st.Name, err)
 		}
 	}
-	x.mutableCatalog()
-	if err := x.addIndex(&Index{Name: st.Name, Table: t.Name, Columns: cols, Exprs: exprs, Colls: colls, Unique: st.Unique, Where: where}); err != nil {
+	x.mutableCatalog(t.temp)
+	if err := x.addIndex(&Index{Name: st.Name, temp: t.temp, Table: t.Name, Columns: cols, Exprs: exprs, Colls: colls, Unique: st.Unique, Where: where}); err != nil {
 		return err
 	}
-	x.cat.link()
+	x.cat.part(t.temp).link()
 	return nil
 }
 
 // addIndex creates the index tree, fills it from existing rows and stores it
 // in the catalog. The catalog must already be mutable.
 func (x *execCtx) addIndex(ix *Index) error {
-	t := x.cat.table(ix.Table)
+	in := x.cat.part(ix.temp)
+	t := in.table(ix.Table)
 	if ix.dependsOnRules() {
 		ix.Sem = indexSem
 	}
 	ix.resolve(t)
-	root, err := t.kind.CreateIndex(x.v)
+	root, err := t.kind.CreateIndex(x.pages(ix.temp))
 	if err != nil {
 		return err
 	}
@@ -1198,18 +1211,18 @@ func (x *execCtx) addIndex(ix *Index) error {
 	}
 	if ix.Seq == 0 { // else it is rebuilt
 		ix.Seq = 1
-		for _, other := range x.cat.indexes {
+		for _, other := range in.indexes {
 			if strings.EqualFold(other.Table, ix.Table) {
 				ix.Seq = max(ix.Seq, other.Seq+1)
 			}
 		}
 	}
-	x.cat.indexes[strings.ToLower(ix.Name)] = ix
-	return saveEntry(x.v, indexKey(ix.Name), ix)
+	in.indexes[strings.ToLower(ix.Name)] = ix
+	return x.save(ix.temp, indexKey(ix.Name), ix)
 }
 
 func (x *execCtx) dropIndex(st *sql.DropIndex) error {
-	ix := x.cat.index(st.Name)
+	ix, _ := x.cat.findIndex(st.Schema, st.Name)
 	if ix == nil {
 		if st.IfExists {
 			return nil
@@ -1219,11 +1232,12 @@ func (x *execCtx) dropIndex(st *sql.DropIndex) error {
 	if ix.Auto {
 		return fmt.Errorf("bangdb: index %s is associated with a UNIQUE or PRIMARY KEY constraint and cannot be dropped", ix.Name)
 	}
-	x.mutableCatalog()
-	if err := ix.kind.DropIndex(x.v, ix.Root); err != nil {
+	x.mutableCatalog(ix.temp)
+	if err := ix.kind.DropIndex(x.pages(ix.temp), ix.Root); err != nil {
 		return err
 	}
-	delete(x.cat.indexes, strings.ToLower(ix.Name))
-	x.cat.link()
-	return deleteEntry(x.v, indexKey(ix.Name))
+	in := x.cat.part(ix.temp)
+	delete(in.indexes, strings.ToLower(ix.Name))
+	in.link()
+	return x.forget(ix.temp, indexKey(ix.Name))
 }

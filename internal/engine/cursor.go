@@ -208,17 +208,17 @@ func (db *DB) stream(ctx context.Context, ses *session, sel *sql.Select, args []
 		stopTimeout()
 		return nil, pager.ErrClosed
 	}
-	snap, err := db.p.Snapshot()
+	v, tv, cat, releaseSnap, err := db.snapshot(ses)
 	if err != nil {
 		db.swapMu.RUnlock()
 		stopTimeout()
 		return nil, err
 	}
-	x := &execCtx{v: snap.View(), cat: snap.Meta().(*Catalog), args: args, ctx: ctx, spill: db.spill, plans: plans,
+	x := &execCtx{v: v, tv: tv, cat: cat, args: args, ctx: ctx, spill: db.spill, plans: plans,
 		funcs: &db.funcs, session: ses, clock: new(time.Time)}
 	run, err := x.prepareSelect(sel)
 	if err != nil {
-		snap.Release()
+		releaseSnap()
 		db.swapMu.RUnlock()
 		stopTimeout()
 		return nil, err
@@ -233,7 +233,7 @@ func (db *DB) stream(ctx context.Context, ses *session, sel *sql.Select, args []
 			r.static = append(r.static, vals)
 			return maxRows <= 0 || len(r.static) < maxRows, nil
 		})
-		snap.Release()
+		releaseSnap()
 		db.swapMu.RUnlock()
 		stopTimeout()
 		if err != nil {
@@ -242,7 +242,7 @@ func (db *DB) stream(ctx context.Context, ses *session, sel *sql.Select, args []
 		return r, nil
 	}
 	release := func() {
-		snap.Release()
+		releaseSnap()
 		db.swapMu.RUnlock()
 	}
 

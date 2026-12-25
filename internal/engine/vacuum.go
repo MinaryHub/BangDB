@@ -99,7 +99,7 @@ func (db *DB) rebuild(ctx context.Context, np *pager.Pager) error {
 	}
 	defer snap.Release()
 	ov := snap.View()
-	cat := snap.Meta().(*Catalog).clone()
+	cat := snap.Meta().(*Catalog).schema.clone()
 
 	nv := np.NewView()
 	copyTree := func(root uint32) (uint32, error) {

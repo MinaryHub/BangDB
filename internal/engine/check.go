@@ -35,6 +35,20 @@ func (db *DB) IntegrityCheck(ctx context.Context) ([]string, error) {
 }
 
 func (x *execCtx) integrityCheck() []string {
+	problems := x.checkPart()
+	if x.tv != nil {
+		y := *x
+		temp := x.cat.part(true)
+		y.v, y.cat, y.lastTable = x.tv, &Catalog{schema: temp, temp: temp}, nil
+		for _, p := range y.checkPart() {
+			problems = append(problems, "temp: "+p)
+		}
+	}
+	return problems
+}
+
+// checkPart checks the pages of x.v and the objects of x.cat.
+func (x *execCtx) checkPart() []string {
 	var problems []string
 	add := func(format string, args ...any) {
 		if len(problems) < 500 {

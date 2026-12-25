@@ -80,12 +80,15 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 	}
 	switch st.Name {
 	case "user_version", "application_id":
-		slot := metaUserVersion
+		slot, temp := metaUserVersion, st.Schema == "temp"
 		if st.Name == "application_id" {
 			slot = metaApplicationID
 		}
 		if !setting {
-			return one(st.Name, int64(int32(x.v.Meta(slot))))
+			if temp && x.tv == nil {
+				return one(st.Name, int64(0))
+			}
+			return one(st.Name, int64(int32(x.pages(temp).Meta(slot))))
 		}
 		v, err := arg()
 		if err != nil {
@@ -95,7 +98,10 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 		if !ok || n < -1<<31 || n >= 1<<31 {
 			return Result{}, fmt.Errorf("bangdb: %s must be a 32-bit integer", st.Name)
 		}
-		x.v.SetMeta(slot, uint32(int32(n)))
+		if temp {
+			x.mutableCatalog(true)
+		}
+		x.pages(temp).SetMeta(slot, uint32(int32(n)))
 		return Result{}, nil
 	case "foreign_keys":
 		if setting {
@@ -158,7 +164,7 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 			want, _ = v.(string)
 		}
 		res := list()
-		for _, o := range x.schemaObjects(false) {
+		for _, o := range x.schemaObjects(x.cat.part(st.Schema == "temp"), false) {
 			if want == "" || strings.EqualFold(want, o.name) || strings.EqualFold(want, o.table) {
 				res.Rows = append(res.Rows, []any{o.typ, o.name, o.table, o.sql})
 			}
@@ -169,15 +175,22 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 		return res, nil
 	case "table_list":
 		res := list()
-		for _, n := range x.cat.TableNames() {
-			t := x.cat.table(n)
-			res.Rows = append(res.Rows, []any{t.Name, "table", kindName(t.Store), int64(len(t.Columns))})
+		for _, s := range x.cat.parts() {
+			prefix := ""
+			if s.temp {
+				prefix = "temp "
+			}
+			for _, t := range s.tables {
+				res.Rows = append(res.Rows, []any{t.Name, prefix + "table", kindName(t.Store), int64(len(t.Columns))})
+			}
+			for _, v := range s.views {
+				res.Rows = append(res.Rows, []any{v.Name, prefix + "view", nil, nil})
+			}
 		}
-		for _, n := range x.cat.ViewNames() {
-			v := x.cat.view(n)
-			res.Rows = append(res.Rows, []any{v.Name, "view", nil, nil})
-		}
-		sort.Slice(res.Rows, func(i, j int) bool { return res.Rows[i][0].(string) < res.Rows[j][0].(string) })
+		sort.Slice(res.Rows, func(i, j int) bool {
+			a, b := res.Rows[i], res.Rows[j]
+			return a[0].(string) < b[0].(string) || a[0] == b[0] && a[1].(string) < b[1].(string)
+		})
 		return res, nil
 	case "table_info", "table_xinfo", "index_list", "foreign_key_list":
 		v, err := arg()
@@ -185,8 +198,8 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 			return Result{}, err
 		}
 		name, _ := v.(string)
-		t := x.cat.table(name)
-		if view := x.cat.view(name); t == nil && view != nil {
+		t := x.cat.findTable(st.Schema, name)
+		if view := x.cat.findView(st.Schema, name); t == nil && view != nil {
 			if t, err = x.viewShape(view); err != nil {
 				return Result{}, err
 			}
@@ -247,11 +260,11 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 			return Result{}, err
 		}
 		name, _ := v.(string)
-		ix := x.cat.index(name)
+		ix, _ := x.cat.findIndex(st.Schema, name)
 		if ix == nil {
 			return Result{}, fmt.Errorf("bangdb: no such index: %v", v)
 		}
-		t := x.cat.table(ix.Table)
+		t := ix.table
 		res := list()
 		for i, c := range ix.cols {
 			row := []any{int64(i), int64(-2), nil} // an expression, as SQLite reports it
@@ -272,24 +285,25 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 		}
 		return res, nil
 	case "foreign_key_check":
-		var tables []string
+		var tables []*Table
 		if st.Value != nil {
 			v, err := arg()
 			if err != nil {
 				return Result{}, err
 			}
 			name, _ := v.(string)
-			if x.cat.table(name) == nil {
+			t := x.cat.findTable(st.Schema, name)
+			if t == nil {
 				return Result{}, fmt.Errorf("bangdb: no such table: %v", v)
 			}
-			tables = []string{name}
+			tables = []*Table{t}
 		} else {
-			tables = x.cat.TableNames()
-			sort.Strings(tables)
+			for _, s := range x.cat.parts() {
+				tables = append(tables, s.sortedTables()...)
+			}
 		}
 		res := list()
-		for _, name := range tables {
-			t := x.cat.table(name)
+		for _, t := range tables {
 			if len(t.ForeignKeys) == 0 {
 				continue
 			}
@@ -320,6 +334,9 @@ func (x *execCtx) pragma(st *sql.Pragma) (Result, error) {
 	case "database_list":
 		res := list()
 		res.Rows = [][]any{{int64(0), "main", ""}}
+		if x.cat.temp != nil {
+			res.Rows = append(res.Rows, []any{int64(1), "temp", ""})
+		}
 		return res, nil
 	case "function_list":
 		res := list()

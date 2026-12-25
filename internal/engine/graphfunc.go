@@ -61,13 +61,13 @@ func (x *execCtx) graphSource(fn string, args []any) (*graphEdges, error) {
 		return g, nil
 	}
 	var g *graphEdges
-	if t := x.cat.table(name); t != nil {
+	if t := x.cat.findTable("", name); t != nil {
 		from, to := t.ColIndex(fromCol), t.ColIndex(toCol)
 		if from < 0 || to < 0 {
 			return nil, fmt.Errorf("bangdb: %s(): no such column: %s.%s", fn, t.Name, map[bool]string{true: fromCol, false: toCol}[from < 0])
 		}
 		g = &graphEdges{t: t, from: from, to: to}
-	} else if v := x.cat.view(name); v != nil {
+	} else if v := x.cat.findView("", name); v != nil {
 		vt, rows, _, err := x.viewTable(v, v.Name)
 		if err != nil {
 			return nil, err

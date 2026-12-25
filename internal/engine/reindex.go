@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/knoxxr/bangdb/internal/sql"
@@ -92,7 +93,7 @@ func (ix *Index) checkRules(t *Table) {
 // refreshIndexes rebuilds stale indexes before data changes.
 func (x *execCtx) refreshIndexes() error {
 	var stale []*Index
-	for _, ix := range x.cat.indexes {
+	for _, ix := range x.cat.indexes { // TEMP indexes never are
 		if ix.stale {
 			stale = append(stale, ix)
 		}
@@ -108,17 +109,21 @@ func (x *execCtx) refreshIndexes() error {
 
 // rebuildIndexes fills indexes again from the rows of their tables.
 func (x *execCtx) rebuildIndexes(list []*Index) error {
-	x.mutableCatalog()
 	for _, old := range list {
-		ix := x.cat.index(old.Name)
-		if err := ix.kind.DropIndex(x.v, ix.Root); err != nil {
+		x.mutableCatalog(old.temp)
+		ix := x.cat.part(old.temp).index(old.Name)
+		if err := ix.kind.DropIndex(x.pages(ix.temp), ix.Root); err != nil {
 			return err
 		}
 		if err := x.addIndex(ix); err != nil {
 			return fmt.Errorf("bangdb: index %s: %w", ix.Name, trimBangdb(err))
 		}
 	}
-	x.cat.link()
+	for _, s := range x.cat.parts() {
+		if slices.ContainsFunc(list, func(ix *Index) bool { return ix.temp == s.temp }) {
+			s.link()
+		}
+	}
 	return nil
 }
 
@@ -131,16 +136,16 @@ func (x *execCtx) addLostKeys(t *Table, all bool) (bool, error) {
 		}
 		for _, k := range u.lostKeys() {
 			if !added {
-				x.mutableCatalog()
+				x.mutableCatalog(false)
 				added = true
 			}
-			if err := x.addAutoIndex(x.cat.table(u.Name), k, ""); err != nil {
+			if err := x.addAutoIndex(x.cat.schema.table(u.Name), k, ""); err != nil {
 				return false, fmt.Errorf("bangdb: cannot enforce the constraint on (%s): %w", strings.Join(k, ", "), trimBangdb(err))
 			}
 		}
 	}
 	if added {
-		x.cat.link()
+		x.cat.schema.link()
 	}
 	return added, nil
 }
@@ -148,10 +153,15 @@ func (x *execCtx) addLostKeys(t *Table, all bool) (bool, error) {
 // reindex is REINDEX [table | index].
 func (x *execCtx) reindex(st *sql.Reindex) error {
 	var list []*Index
-	t := x.cat.table(st.Name)
-	for _, ix := range x.cat.indexes {
-		if st.Name == "" || t != nil && ix.table == t || t == nil && strings.EqualFold(ix.Name, st.Name) {
-			list = append(list, ix)
+	t := x.cat.findTable(st.Schema, st.Name)
+	for _, s := range x.cat.parts() {
+		if st.Schema != "" && s.temp != (st.Schema == "temp") {
+			continue
+		}
+		for _, ix := range s.indexes {
+			if st.Name == "" || t != nil && ix.table == t || t == nil && strings.EqualFold(ix.Name, st.Name) {
+				list = append(list, ix)
+			}
 		}
 	}
 	added, err := x.addLostKeys(t, st.Name == "")

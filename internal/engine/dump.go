@@ -169,7 +169,7 @@ type ImportResult struct {
 // Foreign keys are checked once, at the end.
 func (db *DB) ImportSQL(ctx context.Context, r io.Reader) (ImportResult, error) {
 	var res ImportResult
-	tx, err := db.BeginContext(ctx)
+	tx, err := db.begin(ctx, new(session)) // without TEMP objects
 	if err != nil {
 		return res, err
 	}
@@ -450,7 +450,7 @@ func (db *DB) ImportCSV(ctx context.Context, table string, r io.Reader, opts *CS
 	}
 	cr.FieldsPerRecord = -1
 	cr.ReuseRecord = true
-	tx, err := db.BeginContext(ctx)
+	tx, err := db.begin(ctx, new(session)) // without TEMP objects
 	if err != nil {
 		return 0, err
 	}

@@ -385,7 +385,9 @@ func (h *Handler) query(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	rows, err := h.db.QueryRows(r.Context(), st.SQL, args...)
+	conn := h.db.Conn() // a session of its own (TEMP tables)
+	defer conn.Close()
+	rows, err := conn.QueryRows(r.Context(), st.SQL, args...)
 	if err != nil {
 		return err
 	}
@@ -446,7 +448,9 @@ func (h *Handler) exec(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	res, err := h.db.ExecContext(r.Context(), st.SQL, args...)
+	conn := h.db.Conn() // a session of its own (TEMP tables)
+	defer conn.Close()
+	res, err := conn.ExecScript(r.Context(), st.SQL, args...)
 	if err != nil {
 		return err
 	}
@@ -468,7 +472,9 @@ func (h *Handler) batch(w http.ResponseWriter, r *http.Request) error {
 			return &batchError{i, err}
 		}
 	}
-	tx, err := h.db.BeginContext(r.Context())
+	conn := h.db.Conn()
+	defer conn.Close()
+	tx, err := conn.BeginContext(r.Context())
 	if err != nil {
 		return err
 	}

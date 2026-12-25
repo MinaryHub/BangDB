@@ -76,6 +76,7 @@ type Table struct {
 	hasGen       bool       // it has generated columns
 	keyOr        bool       // a key has an ON CONFLICT clause
 	genOrder     []int      // the order to compute them in
+	temp         bool       // a TEMP table (temp.go)
 }
 
 // Index is a secondary index on one or more columns. Entries are keyed by
@@ -118,6 +119,7 @@ type Index struct {
 	types []value.Type // per key part: the type its values are keyed as
 	colls []string     // collation per column: keys of collated text are folded
 	kind  store.Kind   // the table's storage kind, which also stores its indexes
+	temp  bool         // the index of a TEMP table
 }
 
 // key returns the index key part for row (without the rowid), truncated if
@@ -249,6 +251,15 @@ func (t *Table) ColIndex(name string) int {
 // Catalog is the in-memory schema. A committed catalog is immutable; write
 // transactions clone it before applying DDL.
 type Catalog struct {
+	*schema          // the objects of the database
+	temp    *schema  // the TEMP objects of the session (see temp.go), or nil
+	plain   *Catalog // the catalog without them if there are any
+}
+
+// schema holds objects by their name in lower case. They know from temp where
+// they belong.
+type schema struct {
+	temp     bool
 	tables   map[string]*Table
 	indexes  map[string]*Index
 	views    map[string]*View
@@ -256,10 +267,12 @@ type Catalog struct {
 	closures map[string]*Closure
 }
 
-func newCatalog() *Catalog {
-	return &Catalog{tables: map[string]*Table{}, indexes: map[string]*Index{}, views: map[string]*View{},
+func newSchema(temp bool) *schema {
+	return &schema{temp: temp, tables: map[string]*Table{}, indexes: map[string]*Index{}, views: map[string]*View{},
 		triggers: map[string]*Trigger{}, closures: map[string]*Closure{}}
 }
+
+func newCatalog() *Catalog { return &Catalog{schema: newSchema(false)} }
 
 // ForeignKey makes Columns of a table refer to RefColumns (a primary key or
 // UNIQUE constraint) of RefTable.
@@ -285,13 +298,14 @@ type View struct {
 	Columns []string `json:"columns,omitempty"`
 	SQL     string   `json:"sql"`
 
-	sel *sql.Select
+	sel  *sql.Select
+	temp bool
 }
 
-func (c *Catalog) view(name string) *View { return c.views[strings.ToLower(name)] }
+func (c *schema) view(name string) *View { return c.views[strings.ToLower(name)] }
 
-// ViewNames returns the view names in the catalog.
-func (c *Catalog) ViewNames() []string {
+// ViewNames returns the names of the views, without TEMP views.
+func (c *schema) ViewNames() []string {
 	var out []string
 	for _, v := range c.views {
 		out = append(out, v.Name)
@@ -314,19 +328,19 @@ func (v *View) prepare() error {
 	return nil
 }
 
-func (c *Catalog) table(name string) *Table { return c.tables[strings.ToLower(name)] }
-func (c *Catalog) index(name string) *Index { return c.indexes[strings.ToLower(name)] }
+func (c *schema) table(name string) *Table { return c.tables[strings.ToLower(name)] }
+func (c *schema) index(name string) *Index { return c.indexes[strings.ToLower(name)] }
 
 // Table returns the table called name (case-insensitive), or nil. The
-// table must not be modified.
-func (c *Catalog) Table(name string) *Table { return c.table(name) }
+// table must not be modified. TEMP tables are not found.
+func (c *schema) Table(name string) *Table { return c.table(name) }
 
 // Indexes returns the table's indexes, including those created for UNIQUE
 // and PRIMARY KEY constraints.
 func (t *Table) Indexes() []*Index { return append([]*Index(nil), t.indexes...) }
 
-// TableNames returns the table names in the catalog.
-func (c *Catalog) TableNames() []string {
+// TableNames returns the names of the tables, without TEMP tables.
+func (c *schema) TableNames() []string {
 	var out []string
 	for _, t := range c.tables {
 		out = append(out, t.Name)
@@ -334,8 +348,8 @@ func (c *Catalog) TableNames() []string {
 	return out
 }
 
-func (c *Catalog) clone() *Catalog {
-	n := newCatalog()
+func (c *schema) clone() *schema {
+	n := newSchema(c.temp)
 	for k, t := range c.tables {
 		nt := *t
 		nt.Columns = append([]Column(nil), t.Columns...)
@@ -380,7 +394,7 @@ func (c *Catalog) clone() *Catalog {
 }
 
 // link rebuilds the derived table->index pointers.
-func (c *Catalog) link() {
+func (c *schema) link() {
 	for _, t := range c.tables {
 		t.indexes = t.indexes[:0]
 		t.referencedBy = t.referencedBy[:0]
@@ -623,7 +637,7 @@ func deleteEntry(v *pager.View, key []byte) error {
 }
 
 // Describe renders a table (and its user-created indexes) as SQL.
-func (c *Catalog) Describe(name string) string {
+func (c *schema) Describe(name string) string {
 	t := c.table(name)
 	if t == nil {
 		return ""

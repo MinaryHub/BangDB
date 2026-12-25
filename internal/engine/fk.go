@@ -109,10 +109,10 @@ func (x *execCtx) buildForeignKeys(t *Table, defs []sql.ForeignKey) error {
 		}
 		p := t
 		if !strings.EqualFold(d.RefTable, t.Name) {
-			p = x.cat.table(d.RefTable)
+			p = x.cat.part(t.temp).table(d.RefTable)
 		}
 		if p == nil {
-			if x.cat.view(d.RefTable) != nil {
+			if x.cat.part(t.temp).view(d.RefTable) != nil {
 				return fmt.Errorf("bangdb: foreign key of %s references %s, which is a view", t.Name, d.RefTable)
 			}
 			fk.RefColumns = d.RefColumns // resolved when the table is created
@@ -173,8 +173,7 @@ func (fk *ForeignKey) resolve(t, p *Table) error {
 // resolveChildren completes the foreign keys that were waiting for the new
 // table p.
 func (x *execCtx) resolveChildren(p *Table) error {
-	for _, name := range x.cat.TableNames() {
-		t := x.cat.table(name)
+	for _, t := range x.cat.part(p.temp).tables {
 		changed := false
 		for i := range t.ForeignKeys {
 			fk := &t.ForeignKeys[i]
@@ -187,7 +186,7 @@ func (x *execCtx) resolveChildren(p *Table) error {
 			changed = true
 		}
 		if changed {
-			if err := saveEntry(x.v, tableKey(t.Name), t); err != nil {
+			if err := x.save(t.temp, tableKey(t.Name), t); err != nil {
 				return err
 			}
 		}
@@ -229,7 +228,8 @@ func (t *Table) uniqueIndex(cols []string) *Index {
 // was removed.
 type fkCheck struct {
 	child string
-	fk    int // position in the table's ForeignKeys
+	temp  bool // child is a TEMP table
+	fk    int  // position in the table's ForeignKeys
 	rowid int64
 	vals  []any
 }
@@ -254,7 +254,7 @@ func (x *execCtx) verifyForeignKeys(checks []fkCheck) error {
 		if err := x.tick(); err != nil {
 			return err
 		}
-		t := x.cat.table(c.child)
+		t := x.cat.part(c.temp).table(c.child)
 		if t == nil || c.fk >= len(t.ForeignKeys) {
 			continue // dropped
 		}
@@ -273,7 +273,7 @@ func (x *execCtx) verifyForeignKeys(checks []fkCheck) error {
 			}
 			continue
 		}
-		if p := x.cat.table(fk.RefTable); p != nil {
+		if p := x.cat.part(t.temp).table(fk.RefTable); p != nil {
 			if ok, err := x.parentExists(p, fk.RefColumns, c.vals); err != nil {
 				return err
 			} else if ok {
@@ -310,7 +310,7 @@ func (x *execCtx) checkParents(t *Table, rowid int64, row, old []any) error {
 			return err
 		}
 		if !ok {
-			if err := x.recheck(fk, fkCheck{child: t.Name, fk: i, rowid: rowid}); err != nil {
+			if err := x.recheck(fk, fkCheck{child: t.Name, temp: t.temp, fk: i, rowid: rowid}); err != nil {
 				return err
 			}
 		}
@@ -335,7 +335,7 @@ func (x *execCtx) hasParent(t *Table, fk *ForeignKey, row []any) (bool, error) {
 	if !ok {
 		return true, nil // MATCH SIMPLE: a NULL column disables the check
 	}
-	p := x.cat.table(fk.RefTable)
+	p := x.cat.part(t.temp).table(fk.RefTable)
 	if p == nil {
 		return false, nil
 	}
@@ -498,7 +498,7 @@ func (x *execCtx) keyGone(t *Table, old, newRow []any) error {
 		// rows still refer to the key.
 		for _, ref := range t.referencedBy {
 			if vals, ok := fkValues(old, refCols(t, ref.fk)); ok {
-				if e := x.recheck(ref.fk, fkCheck{child: ref.child.Name, fk: ref.child.fkIndex(ref.fk), vals: vals}); e != nil {
+				if e := x.recheck(ref.fk, fkCheck{child: ref.child.Name, temp: t.temp, fk: ref.child.fkIndex(ref.fk), vals: vals}); e != nil {
 					return e
 				}
 			}
@@ -547,7 +547,7 @@ func (x *execCtx) keyActions(t *Table, old, newRow []any) error {
 			if x.tx != nil && x.tx.deferFK {
 				continue
 			}
-			if err := x.recheck(ref.fk, fkCheck{child: ref.child.Name, fk: ref.child.fkIndex(ref.fk), vals: vals}); err != nil {
+			if err := x.recheck(ref.fk, fkCheck{child: ref.child.Name, temp: t.temp, fk: ref.child.fkIndex(ref.fk), vals: vals}); err != nil {
 				return err
 			}
 			continue
@@ -591,7 +591,7 @@ func (x *execCtx) keyActions(t *Table, old, newRow []any) error {
 			}
 			if dv, ok := fkValues(upd, ref.fk.cols); ok && sameValues(dv, vals) {
 				// The default is the key that is gone: the row has not changed.
-				if err := x.recheck(ref.fk, fkCheck{child: ref.child.Name, fk: ref.child.fkIndex(ref.fk), vals: vals}); err != nil {
+				if err := x.recheck(ref.fk, fkCheck{child: ref.child.Name, temp: t.temp, fk: ref.child.fkIndex(ref.fk), vals: vals}); err != nil {
 					return err
 				}
 			}
@@ -642,7 +642,7 @@ func keyChanged(cols []int, old, newRow []any) bool {
 // ---- DDL helpers ----
 
 // referencingTables lists other tables with a foreign key to t.
-func (c *Catalog) referencingTables(t *Table) []string {
+func (c *schema) referencingTables(t *Table) []string {
 	var out []string
 	for _, ref := range t.referencedBy {
 		if ref.child != t {
@@ -734,13 +734,18 @@ func renameIn(names []string, old, new string) {
 // ---- views ----
 
 func (x *execCtx) createView(st *sql.CreateView) error {
-	if x.cat.view(st.Name) != nil && !st.OrReplace {
+	temp, err := isTemp(st.Temp, st.Schema)
+	if err != nil {
+		return err
+	}
+	in := x.cat.part(temp)
+	if in.view(st.Name) != nil && !st.OrReplace {
 		if st.IfNotExists {
 			return nil
 		}
 		return fmt.Errorf("bangdb: view %s already exists", st.Name)
 	}
-	if x.cat.table(st.Name) != nil {
+	if in.table(st.Name) != nil {
 		return fmt.Errorf("bangdb: there is already a table named %s", st.Name)
 	}
 	if err := reservedName(st.Name); err != nil {
@@ -751,47 +756,57 @@ func (x *execCtx) createView(st *sql.CreateView) error {
 	} else if n > 0 {
 		return errors.New("bangdb: parameters are not allowed in views")
 	}
-	v := &View{Name: st.Name, Columns: st.Columns, SQL: st.SQL}
+	v := &View{Name: st.Name, Columns: st.Columns, SQL: st.SQL, temp: temp}
 	if err := v.prepare(); err != nil {
 		return err
 	}
-	r, err := x.prepareSelect(v.sel)
+	y := *x
+	if !temp {
+		y.withoutTemp()
+	}
+	r, err := y.prepareSelect(v.sel)
 	if err != nil {
 		return err
 	}
 	if len(v.Columns) > 0 && len(v.Columns) != len(r.p.cols) {
 		return fmt.Errorf("bangdb: view %s has %d column names but the SELECT returns %d columns", v.Name, len(v.Columns), len(r.p.cols))
 	}
-	x.mutableCatalog()
-	x.cat.views[strings.ToLower(v.Name)] = v
+	x.mutableCatalog(temp)
+	x.cat.part(temp).views[strings.ToLower(v.Name)] = v
 	if st.OrReplace {
 		if _, err := x.viewShape(v); err != nil { // it might refer to itself now
 			return err
 		}
 	}
-	return saveEntry(x.v, viewKey(v.Name), v)
+	return x.save(temp, viewKey(v.Name), v)
 }
 
 func (x *execCtx) dropView(st *sql.DropView) error {
-	v := x.cat.view(st.Name)
+	v := x.cat.findView(st.Schema, st.Name)
 	if v == nil {
+		if x.cat.findTable(st.Schema, st.Name) != nil {
+			return fmt.Errorf("bangdb: %s is a table (use DROP TABLE)", st.Name)
+		}
 		if st.IfExists {
 			return nil
 		}
 		return fmt.Errorf("bangdb: no such view: %s", st.Name)
 	}
-	x.mutableCatalog()
-	if err := x.dropTriggersOf(v.Name); err != nil {
+	x.mutableCatalog(v.temp)
+	if err := x.dropTriggersOf(v.temp, v.Name); err != nil {
 		return err
 	}
-	delete(x.cat.views, strings.ToLower(v.Name))
-	return deleteEntry(x.v, viewKey(v.Name))
+	delete(x.cat.part(v.temp).views, strings.ToLower(v.Name))
+	return x.forget(v.temp, viewKey(v.Name))
 }
 
 // viewShape describes the columns of view v as a table with its name.
 func (x *execCtx) viewShape(v *View) (*Table, error) {
 	y := *x
 	y.outer, y.ctes = nil, nil
+	if !v.temp {
+		y.withoutTemp()
+	}
 	run, err := y.prepareSelect(v.sel)
 	if err != nil {
 		return nil, fmt.Errorf("bangdb: view %s: %w", v.Name, err)
@@ -800,7 +815,9 @@ func (x *execCtx) viewShape(v *View) (*Table, error) {
 	if len(v.Columns) == len(names) {
 		names = v.Columns
 	}
-	return virtualTable(v.Name, names, run.p.outTypes, run.p.colls), nil
+	t := virtualTable(v.Name, names, run.p.outTypes, run.p.colls)
+	t.temp = v.temp
+	return t, nil
 }
 
 // viewTable runs view v and returns it as a virtual table.
@@ -812,6 +829,9 @@ func (x *execCtx) viewTable(v *View, alias string, filters ...derivedFilter) (*T
 	}
 	outer, ctes := x.outer, x.ctes
 	x.outer, x.ctes = nil, nil // a view never sees the enclosing query
+	if !v.temp {
+		defer x.withoutTemp()()
+	}
 	res, pushed, err := x.execPushed(v.sel, v.Columns, filters)
 	x.outer, x.ctes = outer, ctes
 	if err != nil {
@@ -828,7 +848,7 @@ func (x *execCtx) viewTable(v *View, alias string, filters ...derivedFilter) (*T
 }
 
 // DescribeView renders a view as SQL, or "" if there is none.
-func (c *Catalog) DescribeView(name string) string {
+func (c *schema) DescribeView(name string) string {
 	v := c.view(name)
 	if v == nil {
 		return ""

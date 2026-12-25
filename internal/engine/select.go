@@ -906,7 +906,7 @@ func (x *execCtx) explain(s sql.Stmt) (Result, error) {
 		}()
 	case *sql.Update:
 		defer x.pushCTEs(st.With)()
-		items := append([]fromItem{{ref: sql.TableRef{Name: st.Table, Alias: st.Alias, Base: true}}}, fromItems(st.From, st.Joins)...)
+		items := append([]fromItem{{ref: sql.TableRef{Schema: st.Schema, Name: st.Table, Alias: st.Alias, Base: true}}}, fromItems(st.From, st.Joins)...)
 		_, lv, _, err := x.buildLevels(items, st.Where, nil)
 		if err != nil {
 			return res, err
@@ -915,7 +915,7 @@ func (x *execCtx) explain(s sql.Stmt) (Result, error) {
 		add("UPDATE " + st.Table)
 	case *sql.Delete:
 		defer x.pushCTEs(st.With)()
-		items := []fromItem{{ref: sql.TableRef{Name: st.Table, Alias: st.Alias, Base: true}}}
+		items := []fromItem{{ref: sql.TableRef{Schema: st.Schema, Name: st.Table, Alias: st.Alias, Base: true}}}
 		_, lv, _, err := x.buildLevels(items, st.Where, nil)
 		if err != nil {
 			return res, err

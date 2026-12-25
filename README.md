@@ -12,20 +12,20 @@ Go로 작성된 **경량 임베디드 관계형 데이터베이스**입니다. �
 - 순수 Go, 표준 라이브러리만 사용 (`go.mod`에 require 없음)
 - 단일 파일 + WAL(`<파일>-wal`) 기반 **원자적·내구성 있는 커밋과 크래시 복구**, 페이지 체크섬, 무결성 검사(`IntegrityCheck`)
 - `:memory:` 인메모리 모드
-- SQL (SQLite와 같은 규칙, 결과를 SQLite와 대조해 검증): `CREATE/DROP TABLE`, `CREATE TABLE … AS SELECT`, `ALTER TABLE`(컬럼 추가·이름 변경·삭제, 기본값·`NOT NULL` 변경, `RENAME TO`), `CREATE [UNIQUE] INDEX`(복합·부분 `WHERE`·식 `(lower(email))`·`COLLATE`), `CREATE TRIGGER`, `CREATE [OR REPLACE] VIEW`, `INSERT/SELECT/UPDATE/DELETE/VALUES`, `GROUP BY/HAVING`, `ORDER BY`, `LIMIT/OFFSET`, `DISTINCT`, `CASE`, `IN`, `BETWEEN`, `LIKE`/`GLOB`/`REGEXP`, 행 값 `(a, b) = (1, 2)`, `COLLATE`, `EXPLAIN`, `VACUUM`
+- SQL (SQLite와 같은 규칙, 결과를 SQLite와 대조해 검증): `CREATE/DROP TABLE`, `CREATE TABLE … AS SELECT`, `ALTER TABLE`(컬럼 추가·이름 변경·삭제, 기본값·`NOT NULL` 변경, `RENAME TO`), `CREATE [UNIQUE] INDEX`(복합·부분 `WHERE`·식 `(lower(email))`·`COLLATE`), `CREATE TRIGGER`, `CREATE [OR REPLACE] VIEW`, `CREATE TEMP TABLE/VIEW/TRIGGER`, `INSERT/SELECT/UPDATE/DELETE/VALUES`, `GROUP BY/HAVING`, `ORDER BY`, `LIMIT/OFFSET`, `DISTINCT`, `CASE`, `IN`, `BETWEEN`, `LIKE`/`GLOB`/`REGEXP`, 행 값 `(a, b) = (1, 2)`, `COLLATE`, `EXPLAIN`, `VACUUM [INTO 파일]`
   - 조인: `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`, `ON`·`USING`·`NATURAL`, 괄호 조인
   - `UPDATE … FROM`, `UPDATE`/`DELETE … ORDER BY … LIMIT`, `INSERT … DEFAULT VALUES`
   - 서브쿼리(스칼라·`EXISTS`·`IN (SELECT)`·`FROM (SELECT)`, 상관 포함), `UNION [ALL]`/`INTERSECT`/`EXCEPT`
   - CTE: `WITH name [(cols)] AS (…)`, 재귀 `WITH RECURSIVE`(트리·그래프 탐색, 수열 생성) — `SELECT`/`INSERT`/`UPDATE`/`DELETE` 앞, 서브쿼리·뷰 안
   - 테이블 값 함수: `json_each`, `json_tree`, `generate_series` — 왼쪽 테이블의 컬럼을 인수로 받음(`FROM posts p, json_each(p.tags) j`)
   - **온톨로지·그래프**: `CREATE CLOSURE`(계층의 조상·자손을 자동 유지하는 폐포 테이블, 다중 상속 지원), `graph_walk`/`graph_path`(관계를 따라 닿는 노드·최단 경로), 뷰·CTE에 조건 push-down — [docs/ONTOLOGY.md](docs/ONTOLOGY.md)
-  - UPSERT(`ON CONFLICT … DO NOTHING / DO UPDATE`, 여러 절·식 대상 가능), `INSERT`/`UPDATE OR IGNORE/REPLACE`, `INSERT … SELECT`, `RETURNING`
-  - 제약: 복합 `PRIMARY KEY`/`UNIQUE`, `NOT NULL`, `DEFAULT`, `CHECK`, `FOREIGN KEY`(`CASCADE`/`SET NULL`/`SET DEFAULT`/`RESTRICT`, `DEFERRABLE INITIALLY DEFERRED`)
+  - UPSERT(`ON CONFLICT … DO NOTHING / DO UPDATE`, 여러 절·식 대상 가능), `INSERT`/`UPDATE OR IGNORE/REPLACE/FAIL/ABORT/ROLLBACK`, `INSERT … SELECT`, `RETURNING`
+  - 제약: 복합 `PRIMARY KEY`/`UNIQUE`, `NOT NULL`, `DEFAULT`, `CHECK`, `FOREIGN KEY`(`CASCADE`/`SET NULL`/`SET DEFAULT`/`RESTRICT`, `DEFERRABLE INITIALLY DEFERRED`), 제약마다 정하는 충돌 처리(`UNIQUE ON CONFLICT IGNORE` 등)
   - 생성 컬럼: `total DECIMAL(12,2) GENERATED ALWAYS AS (price * qty) STORED`
   - 파라미터: `?`, `?N`, `:name`, `@name`, `$name`
-  - 집계의 `FILTER (WHERE …)`·`ORDER BY`, 윈도우 함수(`ROWS`/`RANGE`/`GROUPS` 프레임, `EXCLUDE`, 이름 있는 윈도 `WINDOW w AS (…)`), JSON 함수와 `->`/`->>` 연산자
+  - 집계의 `FILTER (WHERE …)`·`ORDER BY`, 윈도우 함수(`ROWS`/`RANGE`/`GROUPS` 프레임, `EXCLUDE`, 이름 있는 윈도 `WINDOW w AS (…)`), JSON·JSONB 함수와 `->`/`->>` 연산자
   - Go로 만든 함수·집계 등록: `db.CreateFunction`, `db.CreateAggregate`
-  - 트리거: `CREATE TRIGGER … BEFORE|AFTER|INSTEAD OF INSERT|UPDATE [OF cols]|DELETE ON t [WHEN cond] BEGIN … END`, `NEW`/`OLD`, `RAISE(ABORT, '메시지')`·`RAISE(IGNORE)`. `INSTEAD OF`로 뷰에 쓰기 가능. 트리거가 자기 자신을 다시 부르게 하려면 `PRAGMA recursive_triggers = on`(연결마다)
+  - 트리거: `CREATE TRIGGER … BEFORE|AFTER|INSTEAD OF INSERT|UPDATE [OF cols]|DELETE ON t [WHEN cond] BEGIN … END`, `NEW`/`OLD`, `RAISE(ABORT, '메시지')`·`FAIL`·`ROLLBACK`·`IGNORE`. `INSTEAD OF`로 뷰에 쓰기 가능. 트리거가 자기 자신을 다시 부르게 하려면 `PRAGMA recursive_triggers = on`(연결마다)
 - B+트리 기반 테이블/인덱스(삭제 시 병합, 긴 키 지원), 비용 기반 접근 경로 선택: rowid·인덱스 동등/범위/IN, OR → 인덱스 합집합, 인덱스 순서로 ORDER BY 생략, 해시 조인, covering index, `ANALYZE` 통계 기반 조인 순서
 - 디코드된 노드 캐시·플랜 캐시, 메모리 한도를 넘는 정렬·그룹핑은 임시 파일로 처리
 - 교체 가능한 저장 방식 인터페이스(`internal/store`, `CREATE TABLE … USING <kind>`) — 기본은 B+트리, **`USING memory`** 인메모리 테이블, **`USING timeseries`** 시계열 테이블
@@ -315,7 +315,7 @@ log_format      = json                   # 접속·인증 실패·요청·느린
 | 역할 | 허용 |
 |---|---|
 | `read` | SELECT, EXPLAIN, PRAGMA 조회 |
-| `write` | + INSERT/UPDATE/DELETE, 트랜잭션 |
+| `write` | + INSERT/UPDATE/DELETE, 트랜잭션, 자기 연결의 TEMP 객체(`CREATE TEMP …`, `DROP TABLE temp.t`) |
 | `admin` | + CREATE/DROP/ALTER, VACUUM, ANALYZE, PRAGMA 설정 |
 
 - 계정 파일에는 비밀번호 대신 PBKDF2-SHA256 해시만 저장됩니다. 클라이언트는 `bangdb://app:비밀번호@host:7432`, HTTP는 Basic 인증(`curl -u app:비밀번호`). `password`(토큰)는 관리자 권한으로 함께 쓸 수 있습니다.
@@ -503,7 +503,8 @@ INSERT INTO emp (dept_id, email, salary) VALUES (1, 'kim@example.com', 100)
 - **크래시 복구**: 다음 `Open` 시 WAL의 완전한 커밋만 재적용하고 잘린 커밋은 버립니다. `kill -9` 반복 테스트로 "응답한 커밋은 모두 남고, 진행 중이던 커밋은 전부 반영되거나 전혀 반영되지 않음"을 검증합니다.
 - **그룹 커밋**: 동시에 커밋하는 트랜잭션들의 WAL fsync를 한 번으로 묶습니다 (32 고루틴 동시 자동 커밋 ~1만 건/초).
 - **손상 감지**: 모든 페이지에 CRC32가 있어 디스크에서 읽을 때 검증합니다. `db.IntegrityCheck()`(CLI `.check`)는 트리 구조, 페이지 누수/중복 사용, 인덱스와 테이블 일치, 외래 키를 검사합니다.
-- **공간 회수**: 삭제로 빈 페이지는 같은 파일 안에서 재사용됩니다. `VACUUM`(또는 `db.Vacuum(ctx)`)은 파일을 새로 압축해 교체합니다 — 읽기는 계속되고 쓰기는 끝날 때까지 기다리며, 복제본은 스냅샷으로 다시 동기화됩니다.
+- **공간 회수**: 삭제로 빈 페이지는 같은 파일 안에서 재사용됩니다. `VACUUM`(또는 `db.Vacuum(ctx)`)은 파일을 새로 압축해 교체합니다 — 읽기는 계속되고 쓰기는 끝날 때까지 기다리며, 복제본은 스냅샷으로 다시 동기화됩니다. `VACUUM INTO '파일'`(또는 `db.VacuumInto(ctx, 경로)`)은 압축한 사본을 새 파일로 만듭니다(서버의 클라이언트는 쓸 수 없음).
+- **TEMP 테이블**: `CREATE TEMP TABLE/VIEW/TRIGGER`로 만든 것은 그 연결(`Conn`, 서버·드라이버의 연결 하나)에만 보이고 연결을 닫으면 없어집니다. 메모리에만 두며 파일·덤프·백업·복제본에 남지 않습니다. 트랜잭션과 세이브포인트는 함께 적용됩니다. `db.Exec`처럼 DB에서 바로 실행하는 문장은 모두 한 연결로 봅니다. HTTP API는 요청마다 새 연결입니다. 이름이 같으면 TEMP가 먼저이고 `main.t`·`temp.t`로 구별합니다. 모두 메모리에 있으므로 큰 데이터에는 일반 테이블을 쓰세요.
 - **메모리 상한**: `Options.CacheSize`(기본 32 MiB, 페이지·노드 캐시), `Options.SortMemory`(기본 64 MiB, 초과 시 `Options.TempDir`에 임시 파일), `Options.TxMemory`(기본 64 MiB: 쓰기 트랜잭션이 바꾼 페이지가 이를 넘으면 임시 파일로 옮김 — 메모리보다 큰 트랜잭션 가능, 암호화 DB는 임시 파일도 암호화).
 - **취소·타임아웃**: `ExecContext/QueryContext`의 context나 `Options.QueryTimeout`으로 실행 중인 문장을 중단하고 롤백합니다.
 - 한 파일은 한 프로세스만 열 수 있습니다 (Unix `flock`).
@@ -531,7 +532,7 @@ INSERT INTO emp (dept_id, email, salary) VALUES (1, 'kim@example.com', 100)
 
 **없는 기능** (쓰면 오류가 납니다)
 
-- `TEMP` 테이블(대신 `USING memory`), `ATTACH`, `GROUP BY ROLLUP/CUBE`, `ANY`/`ALL (서브쿼리)`, `LATERAL`, `INTERVAL`, `information_schema`(대신 `sqlite_schema`·`pragma_*`), `jsonb`, 제약에 붙이는 `ON CONFLICT`, `INSERT OR FAIL/ROLLBACK`
+- `ATTACH`, `GROUP BY ROLLUP/CUBE`, `ANY`/`ALL (서브쿼리)`, `LATERAL`, `INTERVAL`, `information_schema`(대신 `sqlite_schema`·`pragma_*`)
 - 서로를 참조하는 재귀 CTE(상호 재귀)
 - 파일 포맷 버전 1, 2(개발 중 버전)로 만든 파일은 열 수 없음(현재 포맷은 3, 암호화 파일은 4)
 
@@ -541,7 +542,8 @@ INSERT INTO emp (dept_id, email, salary) VALUES (1, 'kim@example.com', 100)
 - 외래 키는 항상 적용되고 끌 수 없음. 부모 테이블이 먼저 있어야 하며, 참조되는 부모 테이블은 `DROP`할 수 없음. 즉시 검사는 문장이 끝날 때, 지연 제약은 `COMMIT` 때. 지연 검사에 실패한 SQL의 `COMMIT`은 SQLite처럼 트랜잭션을 열어 두지만, Go API의 `Tx.Commit()`은 롤백함
 - 기본 키 컬럼은 복합 키라도 항상 `NOT NULL`(SQLite는 `INTEGER PRIMARY KEY`가 아니면 NULL을 허용)
 - `UPDATE`·`DELETE`는 행 번호 순서로 바꿈(SQLite는 고른 인덱스의 순서). 고유 키를 옮기는 `UPDATE`(`SET n = n + 1`)의 성공 여부가 인덱스 선택에 따라 달라지지 않음
-- `RAISE(FAIL)`·`RAISE(ROLLBACK)`은 `RAISE(ABORT)`와 같이 그 문장만 취소함
+- `INSERT OR FAIL`이 중간에 실패하면 실패한 행은 번호를 쓰지 않지만, 앞서 들어간 행의 `AUTOINCREMENT` 번호는 기록함(SQLite는 그 번호를 다시 쓸 수 있음)
+- 별칭 없이 `FROM main.t, temp.t`처럼 이름이 같은 테이블을 함께 쓸 수 없음(별칭을 붙이면 됨). 복제본에서는 TEMP 테이블을 만들 수 없음
 - `%`는 실수도 나머지를 계산(`7.9 % 3`은 1.9, SQLite는 1.0). `strftime`의 모르는 형식은 `NULL`이 아니라 오류
 - 바깥 질의의 컬럼만 쓰는 집계(`(SELECT max(o.x) FROM t)`)는 서브쿼리에서 계산함(SQLite는 바깥 질의에서)
 - `ALTER TABLE … RENAME`은 뷰와 트리거의 이름도 바꿈. 무엇을 가리키는지 확실하지 않으면(다른 테이블에도 같은 컬럼이 있는 경우 등) 아무것도 바꾸지 않고 오류를 냄

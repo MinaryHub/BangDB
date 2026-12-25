@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/knoxxr/bangdb/internal/sql"
@@ -42,7 +43,7 @@ func fromItems(from *sql.TableRef, joins []sql.Join) []fromItem {
 
 // baseItem is the FROM clause of a statement on one table.
 func baseItem(t *Table, alias string) fromItem {
-	return fromItem{ref: sql.TableRef{Name: t.Name, Alias: alias, Base: true}}
+	return fromItem{ref: sql.TableRef{Schema: t.schemaName(), Name: t.Name, Alias: alias, Base: true}}
 }
 
 // errOuterRow is returned by references to an enclosing query's row while
@@ -147,24 +148,24 @@ func (x *execCtx) source(items []fromItem, i int, where sql.Expr) (source, error
 		}
 		s.t, s.virtual = virtualTable(s.alias, res.Columns, res.outTypes, res.colls), notNil(res.Rows)
 	default:
-		if def := x.cte(ref.Name); def != nil && !ref.Base {
+		if def := x.cte(ref.Name); def != nil && !ref.Base && ref.Schema == "" {
 			return x.cteSource(def, s.alias, filters)
 		}
-		if t := x.cat.table(ref.Name); t != nil {
+		if t := x.cat.findTable(ref.Schema, ref.Name); t != nil {
 			s.t = t
 			return s, nil
 		}
-		if v := x.cat.view(ref.Name); v != nil {
+		if v := x.cat.findView(ref.Schema, ref.Name); v != nil {
 			var err error
 			s.t, s.virtual, s.pushed, err = x.viewTable(v, s.alias, filters()...)
 			return s, err
 		}
-		if fn := x.systemTable(ref.Name); fn != nil && !ref.Base {
+		if fn := x.systemTable(ref.Schema, ref.Name); fn != nil && !ref.Base {
 			s.fn, s.t, s.virtual = fn, fn.table(ref.Name), [][]any{}
 			return s, nil
 		}
 		var err error
-		s.t, err = x.table(ref.Name)
+		s.t, err = x.table(ref.Schema, ref.Name)
 		return s, err
 	}
 	return s, nil
@@ -401,7 +402,7 @@ func (x *execCtx) buildLevels(items []fromItem, where sql.Expr, aliases map[stri
 			if l.virtual != nil {
 				return fail(fmt.Errorf("bangdb: INDEXED BY needs a table, %s is not one", l.alias))
 			}
-			if ix := x.cat.index(l.hint); l.hint != "" && (ix == nil || ix.table != l.t) {
+			if l.hint != "" && !slices.ContainsFunc(l.t.indexes, func(ix *Index) bool { return strings.EqualFold(ix.Name, l.hint) }) {
 				return fail(fmt.Errorf("bangdb: no such index: %s", l.hint))
 			}
 		}

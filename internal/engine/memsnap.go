@@ -228,7 +228,7 @@ func (db *DB) restoreMemory(data []byte) error {
 			return errStaleMemSnap
 		}
 	}
-	tx, err := db.Begin()
+	tx, err := db.begin(context.Background(), new(session))
 	if err != nil {
 		return err
 	}

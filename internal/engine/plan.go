@@ -1332,7 +1332,7 @@ func (o *keyOrder) flush() (bool, error) {
 		}
 		return true, nil
 	}
-	t := o.x.cat.table(o.ix.Table)
+	t := o.ix.table
 	type entry struct {
 		key []byte
 		id  int64

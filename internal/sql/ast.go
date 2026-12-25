@@ -39,8 +39,14 @@ type ForeignKey struct {
 	Deferred bool
 }
 
+// Names of tables, views, indexes and triggers may be qualified with a schema:
+// Schema is "main" (the database), "temp" (the TEMP objects of the session) or
+// "" (temp goes before main). Temp marks CREATE TEMP.
+
 type CreateTable struct {
 	Name        string
+	Schema      string
+	Temp        bool
 	IfNotExists bool
 	Columns     []ColumnDef
 	PrimaryKey  []string   // table constraint PRIMARY KEY (a, b, ...)
@@ -62,6 +68,8 @@ type CreateTable struct {
 
 type CreateView struct {
 	Name        string
+	Schema      string
+	Temp        bool
 	IfNotExists bool
 	OrReplace   bool
 	Columns     []string // optional column names
@@ -74,18 +82,24 @@ type CreateView struct {
 // BEGIN stmts END.
 type CreateTrigger struct {
 	Name        string
+	Schema      string
+	Temp        bool
 	IfNotExists bool
 	Timing      string   // BEFORE, AFTER or INSTEAD OF (views)
 	Event       string   // INSERT, UPDATE or DELETE
 	Columns     []string // UPDATE OF columns
 	Table       string
+	TableSchema string
 	When        Expr
 	Body        []Stmt // INSERT, UPDATE, DELETE or SELECT statements
-	SQL         string // the whole statement's text
+	// TablePos is the position of the table's name in SQL.
+	TablePos int
+	SQL      string // the whole statement's text
 }
 
 type DropTrigger struct {
 	Name     string
+	Schema   string
 	IfExists bool
 }
 
@@ -107,46 +121,55 @@ type DropClosure struct {
 
 type DropView struct {
 	Name     string
+	Schema   string
 	IfExists bool
 }
 
 type DropTable struct {
 	Name     string
+	Schema   string
 	IfExists bool
 }
 
 type AlterTableAddColumn struct {
 	Table  string
+	Schema string
 	Column ColumnDef
 }
 
 type AlterTableRename struct {
 	Table   string
+	Schema  string
 	NewName string
 }
 
 type AlterTableRenameColumn struct {
 	Table    string
+	Schema   string
 	Old, New string
 }
 
 type AlterTableDropColumn struct {
 	Table  string
+	Schema string
 	Column string
 }
 
 // AlterTableAlterColumn is ALTER TABLE t ALTER [COLUMN] c action.
 type AlterTableAlterColumn struct {
 	Table  string
+	Schema string
 	Column string
 	Action string // SET NOT NULL, DROP NOT NULL, SET DEFAULT, DROP DEFAULT
 	Value  Expr   // SET DEFAULT
 }
 
 type CreateIndex struct {
-	Name    string
-	Table   string
-	Columns []string
+	Name        string
+	Schema      string
+	Table       string
+	TableSchema string
+	Columns     []string
 	// Exprs is nil, or has an entry per key part: the expression of a part
 	// that is not a plain column (whose Columns entry is then ""), else nil.
 	Exprs       []Expr
@@ -157,6 +180,7 @@ type CreateIndex struct {
 
 type DropIndex struct {
 	Name     string
+	Schema   string
 	IfExists bool
 }
 
@@ -177,6 +201,7 @@ type CTE struct {
 type Insert struct {
 	With    *With
 	Table   string
+	Schema  string
 	Alias   string // INSERT INTO t AS alias (used by ON CONFLICT DO UPDATE)
 	Columns []string
 	Rows    [][]Expr // VALUES rows, or
@@ -203,9 +228,10 @@ type OnConflict struct {
 }
 
 type TableRef struct {
-	Name  string
-	Alias string
-	Sub   *Select // derived table: FROM (SELECT ...) AS alias
+	Name   string
+	Schema string
+	Alias  string
+	Sub    *Select // derived table: FROM (SELECT ...) AS alias
 	// Base marks a name that must be a stored table (the target of UPDATE
 	// or DELETE), never a common table expression.
 	Base bool
@@ -281,6 +307,7 @@ type Update struct {
 	With      *With
 	Or        string // "", "IGNORE" or "REPLACE" (UPDATE OR ...)
 	Table     string
+	Schema    string
 	Alias     string
 	Sets      []Assignment
 	From      *TableRef // UPDATE ... FROM
@@ -295,6 +322,7 @@ type Update struct {
 type Delete struct {
 	With      *With
 	Table     string
+	Schema    string
 	Alias     string
 	Where     Expr
 	Returning []SelectItem
@@ -312,7 +340,7 @@ type Savepoint struct{ Name string }
 type Release struct{ Name string }
 
 // Reindex is REINDEX [table | index]: rebuilds indexes from the rows.
-type Reindex struct{ Name string }
+type Reindex struct{ Schema, Name string }
 
 // Vacuum rebuilds the database file compactly, or with Into (VACUUM INTO
 // path) writes the compact copy to another file.
@@ -321,8 +349,9 @@ type Vacuum struct{ Into Expr }
 // Pragma reads (Value == nil) or sets a database setting:
 // PRAGMA name, PRAGMA name = value, PRAGMA name(value).
 type Pragma struct {
-	Name  string // lower case
-	Value Expr
+	Name   string // lower case
+	Schema string
+	Value  Expr
 	// Call is set for the function form, whose argument is an operand
 	// (PRAGMA table_info(users)), not a new value.
 	Call bool
@@ -330,7 +359,7 @@ type Pragma struct {
 
 // Analyze collects index statistics for the query planner (all tables,
 // or one).
-type Analyze struct{ Table string }
+type Analyze struct{ Schema, Table string }
 type Commit struct{}
 
 // Rollback is ROLLBACK, or ROLLBACK TO [SAVEPOINT] To.

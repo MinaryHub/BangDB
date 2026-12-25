@@ -382,15 +382,7 @@ func (db *DB) Exec(src string, args ...any) (Result, error) {
 // ExecContext is Exec with cancellation: when ctx is done, the running
 // statement stops and is rolled back.
 func (db *DB) ExecContext(ctx context.Context, src string, args ...any) (Result, error) {
-	c := &Conn{db: db, session: &db.session}
-	res, err := c.ExecContext(ctx, src, args...)
-	if c.tx != nil {
-		c.tx.Rollback()
-		if err == nil {
-			err = errScriptTx
-		}
-	}
-	return res, err
+	return (&Conn{db: db, session: &db.session}).ExecScript(ctx, src, args...)
 }
 
 // Query is Exec; it exists for readability at call sites.
@@ -406,7 +398,9 @@ func (db *DB) QueryContext(ctx context.Context, src string, args ...any) (Result
 func (db *DB) Begin() (*Tx, error) { return db.BeginContext(context.Background()) }
 
 // BeginContext is Begin; ctx only bounds the wait for the write lock.
-func (db *DB) BeginContext(ctx context.Context) (*Tx, error) {
+func (db *DB) BeginContext(ctx context.Context) (*Tx, error) { return db.begin(ctx, &db.session) }
+
+func (db *DB) begin(ctx context.Context, ses *session) (*Tx, error) {
 	if db.isClosed() {
 		return nil, pager.ErrClosed
 	}
@@ -420,7 +414,9 @@ func (db *DB) BeginContext(ctx context.Context) (*Tx, error) {
 		db.unlockWrite()
 		return nil, pager.ErrClosed
 	}
-	return &Tx{db: db, v: db.p.NewView(), cat: db.committedCatalog(), rowids: map[string]int64{}, session: &db.session}, nil
+	tx := &Tx{db: db, v: db.p.NewView(), cat: db.committedCatalog(), rowids: map[string]int64{}, session: ses}
+	tx.startTemp()
+	return tx, nil
 }
 
 // read runs fn against a snapshot of the latest commit.
@@ -430,12 +426,12 @@ func (db *DB) read(ctx context.Context, ses *session, fn func(x *execCtx) (Resul
 	if db.isClosed() {
 		return Result{}, pager.ErrClosed
 	}
-	snap, err := db.p.Snapshot()
+	v, tv, cat, release, err := db.snapshot(ses)
 	if err != nil {
 		return Result{}, err
 	}
-	defer snap.Release()
-	x := &execCtx{v: snap.View(), cat: snap.Meta().(*Catalog), args: args, ctx: ctx, spill: db.spill, plans: &db.plans,
+	defer release()
+	x := &execCtx{v: v, tv: tv, cat: cat, args: args, ctx: ctx, spill: db.spill, plans: &db.plans,
 		funcs: &db.funcs, session: ses, clock: new(time.Time)}
 	return fn(x)
 }
@@ -498,6 +494,12 @@ type Tx struct {
 
 	session *session
 	saves   []savepoint
+
+	// The TEMP database of the session, or nil (temp.go).
+	temp     *tempDB
+	tv       *pager.View
+	tempObjs *schema         // the TEMP objects of cat when the transaction began
+	tempSP   pager.Savepoint // of tv, at the start of the statement
 	// closureDirty holds, per closure, the child nodes whose edges changed
 	// in the running statement (applied when it finishes).
 	closureDirty map[string]map[string]any
@@ -569,7 +571,7 @@ func (tx *Tx) QueryContext(ctx context.Context, src string, args ...any) (Result
 
 // newExec returns what a statement of the transaction runs with.
 func (tx *Tx) newExec(ctx context.Context, args []any) *execCtx {
-	return &execCtx{v: tx.v, cat: tx.cat, tx: tx, args: args, ctx: ctx, spill: tx.db.spill, closureWrite: tx.rawClosures,
+	return &execCtx{v: tx.v, tv: tx.tv, cat: tx.cat, tx: tx, args: args, ctx: ctx, spill: tx.db.spill, closureWrite: tx.rawClosures,
 		funcs: &tx.db.funcs, session: tx.session, clock: new(time.Time)}
 }
 
@@ -595,12 +597,18 @@ func (tx *Tx) execStmt(ctx context.Context, s sql.Stmt, args []any) (Result, err
 	ctx, cancel := tx.db.stmtContext(ctx)
 	defer cancel()
 	sp := tx.v.Savepoint()
+	if tx.tv != nil {
+		tx.tempSP = tx.tv.Savepoint()
+	}
 	cat, rowids, later := tx.cat, copyRowids(tx.rowids), slices.Clip(tx.fkLater)
 	x := tx.newExec(ctx, args)
 	res, err := x.exec(s)
 	action := haltAction(err)
 	if err != nil && action != "FAIL" {
 		tx.v.Restore(sp)
+		if tx.tv != nil {
+			tx.tv.Restore(tx.tempSP)
+		}
 		tx.cat, tx.rowids = cat, rowids
 		tx.fkNow, tx.fkLater = nil, later
 		if action == "ROLLBACK" {
@@ -628,16 +636,23 @@ func (tx *Tx) Commit() error {
 	defer func() { tx.db.counters.commitNanos.Add(int64(time.Since(start))) }()
 	tx.db.counters.commits.Add(1)
 	p := tx.db.p // stays valid after unlocking (VACUUM may swap db.p)
-	c, err := p.PrepareCommit(tx.v, tx.cat)
+	c, err := p.PrepareCommit(tx.v, tx.cat.main())
+	publish := func() {}
+	if err == nil {
+		publish, err = tx.commitTemp()
+	}
 	if err != nil || c == nil {
 		tx.db.unlockWrite()
+		publish()
 		return err
 	}
-	tx.db.prepared(tx.cat)
+	tx.db.prepared(tx.cat.main())
 	// Group commit: release the write lock before waiting for the fsync, so
 	// the next writer can prepare and share it.
 	tx.db.unlockWrite()
-	if err := p.Flush(c); err != nil {
+	err = p.Flush(c)
+	publish()
+	if err != nil {
 		return err
 	}
 	tx.db.maybeCheckpoint()
@@ -655,6 +670,9 @@ func (tx *Tx) Rollback() error {
 	tx.done = true
 	tx.db.counters.rollbacks.Add(1)
 	tx.v.Discard()
+	if tx.tv != nil {
+		tx.tv.Discard()
+	}
 	tx.db.unlockWrite()
 	return nil
 }
@@ -676,8 +694,10 @@ func (db *DB) Conn() *Conn { return &Conn{db: db, session: new(session)} }
 // InTx reports whether the session has an open transaction.
 func (c *Conn) InTx() bool { return c.tx != nil }
 
-// Close rolls back any open transaction.
+// Close rolls back any open transaction and drops the TEMP objects of the
+// session.
 func (c *Conn) Close() error {
+	defer c.session.temp.Store(nil)
 	if c.tx != nil {
 		err := c.tx.Rollback()
 		c.tx = nil
@@ -696,6 +716,20 @@ func (c *Conn) ExecContext(ctx context.Context, src string, args ...any) (Result
 	start := time.Now()
 	res, err := c.execScript(ctx, src, args)
 	c.db.finishCall(src, args, start, err)
+	return res, err
+}
+
+// ExecScript is ExecContext for a script that finishes its transactions: one
+// that it leaves open is rolled back, which is an error.
+func (c *Conn) ExecScript(ctx context.Context, src string, args ...any) (Result, error) {
+	res, err := c.ExecContext(ctx, src, args...)
+	if c.tx != nil {
+		c.tx.Rollback()
+		c.tx = nil
+		if err == nil {
+			err = errScriptTx
+		}
+	}
 	return res, err
 }
 
@@ -727,13 +761,17 @@ func (c *Conn) execParsed(ctx context.Context, pr parsed, args []any) (Result, e
 	return res, nil
 }
 
+// BeginContext starts a transaction that sees the TEMP objects of the
+// session, and is otherwise like DB.BeginContext: only the returned Tx runs
+// statements in it.
+func (c *Conn) BeginContext(ctx context.Context) (*Tx, error) { return c.db.begin(ctx, c.session) }
+
 // begin starts the session's transaction.
 func (c *Conn) begin(ctx context.Context) error {
-	tx, err := c.db.BeginContext(ctx)
+	tx, err := c.db.begin(ctx, c.session)
 	if err != nil {
 		return err
 	}
-	tx.session = c.session
 	c.tx, c.bySavepoint = tx, false
 	return nil
 }
@@ -809,11 +847,10 @@ func (c *Conn) execStmt(ctx context.Context, s sql.Stmt, args []any) (Result, er
 		defer cancel()
 		return c.db.read(ctx, c.session, func(x *execCtx) (Result, error) { return x.exec(s) }, args)
 	}
-	tx, err := c.db.BeginContext(ctx)
+	tx, err := c.db.begin(ctx, c.session)
 	if err != nil {
 		return Result{}, err
 	}
-	tx.session = c.session
 	res, err := tx.execStmt(ctx, s, args)
 	if err != nil && haltAction(err) != "FAIL" {
 		tx.Rollback()

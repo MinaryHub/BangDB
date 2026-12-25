@@ -69,7 +69,7 @@ func (x *execCtx) isEmpty(t *Table) (bool, error) {
 }
 
 func (x *execCtx) addColumn(st *sql.AlterTableAddColumn) error {
-	t, err := x.table(st.Table)
+	t, err := x.table(st.Schema, st.Table)
 	if err != nil {
 		return err
 	}
@@ -94,8 +94,9 @@ func (x *execCtx) addColumn(st *sql.AlterTableAddColumn) error {
 	if col.NotNull && !empty && !computed && col.defConst == nil {
 		return errors.New("bangdb: cannot add a NOT NULL column with default value NULL")
 	}
-	x.mutableCatalog()
-	t = x.cat.table(st.Table)
+	x.mutableCatalog(t.temp)
+	in := x.cat.part(t.temp)
+	t = in.table(t.Name)
 	i := len(t.Columns)
 	t.Columns = append(t.Columns, col)
 	if err := t.setGenerated(i, def.Generated); err != nil {
@@ -112,7 +113,7 @@ func (x *execCtx) addColumn(st *sql.AlterTableAddColumn) error {
 			return err
 		}
 	}
-	x.cat.link()
+	in.link()
 	if !empty && (computed || def.Check != nil) {
 		err := x.rewriteRows(t, func(_ int64, row []any) ([]any, error) {
 			if computed {
@@ -160,7 +161,7 @@ func (x *execCtx) addColumn(st *sql.AlterTableAddColumn) error {
 			return err
 		}
 	}
-	x.cat.link()
+	in.link()
 	if def.References != nil && !empty && (computed || col.defConst != nil) {
 		err := x.scanAll(t, func(_ int64, row []any) (bool, error) {
 			err := x.checkRowParents(t, row)
@@ -176,7 +177,7 @@ func (x *execCtx) addColumn(st *sql.AlterTableAddColumn) error {
 // alterColumn runs ALTER TABLE t ALTER COLUMN c {SET | DROP} {NOT NULL |
 // DEFAULT}.
 func (x *execCtx) alterColumn(st *sql.AlterTableAlterColumn) error {
-	t, err := x.table(st.Table)
+	t, err := x.table(st.Schema, st.Table)
 	if err != nil {
 		return err
 	}
@@ -235,65 +236,76 @@ func (x *execCtx) alterColumn(st *sql.AlterTableAlterColumn) error {
 	default:
 		return fmt.Errorf("bangdb: unsupported ALTER COLUMN %s", st.Action)
 	}
-	x.mutableCatalog()
-	t = x.cat.table(st.Table)
+	x.mutableCatalog(t.temp)
+	in := x.cat.part(t.temp)
+	t = in.table(t.Name)
 	t.Columns[i] = col
-	x.cat.link()
-	return saveEntry(x.v, tableKey(t.Name), t)
+	in.link()
+	return x.save(t.temp, tableKey(t.Name), t)
 }
 
 // saveTable rewrites the catalog entries of t and its indexes.
 func (x *execCtx) saveTable(t *Table) error {
-	if err := saveEntry(x.v, tableKey(t.Name), t); err != nil {
+	if err := x.save(t.temp, tableKey(t.Name), t); err != nil {
 		return err
 	}
 	for _, ix := range t.indexes {
-		if err := saveEntry(x.v, indexKey(ix.Name), ix); err != nil {
+		if err := x.save(t.temp, indexKey(ix.Name), ix); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// mutableAround is mutableCatalog for t and everything that can name it.
+func (x *execCtx) mutableAround(t *Table) {
+	x.mutableCatalog(t.temp)
+	if x.cat.temp != nil {
+		x.mutableCatalog(true)
+	}
+}
+
 func (x *execCtx) renameTable(st *sql.AlterTableRename) error {
-	t, err := x.table(st.Table)
+	t, err := x.table(st.Schema, st.Table)
 	if err != nil {
 		return err
 	}
-	if x.cat.table(st.NewName) != nil || x.cat.view(st.NewName) != nil {
+	in := x.cat.part(t.temp)
+	if in.table(st.NewName) != nil || in.view(st.NewName) != nil {
 		return fmt.Errorf("bangdb: there is already a table or view named %s", st.NewName)
 	}
 	if err := reservedName(st.NewName); err != nil {
 		return err
 	}
 	views := x.workingViews()
-	x.mutableCatalog()
-	t = x.cat.table(st.Table)
-	old := t.Name
-	if err := deleteEntry(x.v, tableKey(old)); err != nil {
+	x.mutableAround(t)
+	in = x.cat.part(t.temp)
+	t = in.table(t.Name)
+	old := *t
+	if err := x.forget(t.temp, tableKey(old.Name)); err != nil {
 		return err
 	}
-	delete(x.cat.tables, strings.ToLower(old))
+	delete(in.tables, strings.ToLower(old.Name))
 	t.Name = st.NewName
-	x.cat.tables[strings.ToLower(t.Name)] = t
+	in.tables[strings.ToLower(t.Name)] = t
 	for _, ix := range t.indexes {
 		ix.Table = t.Name
 		if ix.Auto {
 			// Keep automatic index names tied to the table name, so that a
 			// new table with the old name can create its own.
-			if err := deleteEntry(x.v, indexKey(ix.Name)); err != nil {
+			if err := x.forget(t.temp, indexKey(ix.Name)); err != nil {
 				return err
 			}
-			delete(x.cat.indexes, strings.ToLower(ix.Name))
-			ix.Name = x.cat.autoIndexName(t, ix.Columns)
-			x.cat.indexes[strings.ToLower(ix.Name)] = ix
+			delete(in.indexes, strings.ToLower(ix.Name))
+			ix.Name = in.autoIndexName(t, ix.Columns)
+			in.indexes[strings.ToLower(ix.Name)] = ix
 		}
 	}
 	// Move the AUTOINCREMENT high-water mark.
-	if hw, err := x.sequence(&Table{Name: old, RowidCol: t.RowidCol, Columns: t.Columns}); err != nil {
+	if hw, err := x.sequence(&old); err != nil {
 		return err
 	} else if hw > 0 {
-		if err := x.dropSequence(&Table{Name: old}); err != nil {
+		if err := x.dropSequence(&old); err != nil {
 			return err
 		}
 		if err := x.recordSequence(t, hw); err != nil {
@@ -302,32 +314,32 @@ func (x *execCtx) renameTable(st *sql.AlterTableRename) error {
 	}
 	x.tx.fkLater = slices.Clone(x.tx.fkLater) // savepoints keep the old one
 	for i := range x.tx.fkLater {
-		if c := &x.tx.fkLater[i]; strings.EqualFold(c.child, old) {
+		if c := &x.tx.fkLater[i]; c.temp == t.temp && strings.EqualFold(c.child, old.Name) {
 			c.child = t.Name
 		}
 	}
-	if id, ok := x.tx.rowids[strings.ToLower(old)]; ok {
-		delete(x.tx.rowids, strings.ToLower(old))
-		x.tx.rowids[strings.ToLower(t.Name)] = id
+	if id, ok := x.tx.rowids[old.key()]; ok {
+		delete(x.tx.rowids, old.key())
+		x.tx.rowids[t.key()] = id
 	}
 	// Foreign keys of other tables (and self references) follow the rename.
 	for _, ref := range t.referencedBy {
 		ref.fk.RefTable = t.Name
 		if ref.child != t {
-			if err := saveEntry(x.v, tableKey(ref.child.Name), ref.child); err != nil {
+			if err := x.save(t.temp, tableKey(ref.child.Name), ref.child); err != nil {
 				return err
 			}
 		}
 	}
-	x.cat.link()
+	in.link()
 	if err := x.saveTable(t); err != nil {
 		return err
 	}
-	return x.renameInSchema(rename{table: old, old: old, new: t.Name}, views)
+	return x.renameInSchema(rename{t: t, table: old.Name, old: old.Name, new: t.Name}, views)
 }
 
 func (x *execCtx) renameColumn(st *sql.AlterTableRenameColumn) error {
-	t, err := x.table(st.Table)
+	t, err := x.table(st.Schema, st.Table)
 	if err != nil {
 		return err
 	}
@@ -339,8 +351,9 @@ func (x *execCtx) renameColumn(st *sql.AlterTableRenameColumn) error {
 		return fmt.Errorf("bangdb: duplicate column name: %s", st.New)
 	}
 	views := x.workingViews()
-	x.mutableCatalog()
-	t = x.cat.table(st.Table)
+	x.mutableAround(t)
+	in := x.cat.part(t.temp)
+	t = in.table(t.Name)
 	old := t.Columns[i].Name
 	t.Columns[i].Name = st.New
 	for k, c := range t.PrimaryKey {
@@ -381,16 +394,16 @@ func (x *execCtx) renameColumn(st *sql.AlterTableRenameColumn) error {
 	for _, ref := range t.referencedBy {
 		renameIn(ref.fk.RefColumns, old, st.New)
 		if ref.child != t {
-			if err := saveEntry(x.v, tableKey(ref.child.Name), ref.child); err != nil {
+			if err := x.save(t.temp, tableKey(ref.child.Name), ref.child); err != nil {
 				return err
 			}
 		}
 	}
-	x.cat.link()
+	in.link()
 	if err := x.saveTable(t); err != nil {
 		return err
 	}
-	return x.renameInSchema(rename{table: t.Name, column: true, old: old, new: st.New}, views)
+	return x.renameInSchema(rename{t: t, table: t.Name, column: true, old: old, new: st.New}, views)
 }
 
 // namesColumn reports whether tr lists a column of its table in UPDATE OF or
@@ -410,7 +423,7 @@ func (tr *Trigger) namesColumn(name string) bool {
 }
 
 func (x *execCtx) dropColumn(st *sql.AlterTableDropColumn) error {
-	t, err := x.table(st.Table)
+	t, err := x.table(st.Schema, st.Table)
 	if err != nil {
 		return err
 	}
@@ -445,9 +458,10 @@ func (x *execCtx) dropColumn(st *sql.AlterTableDropColumn) error {
 		}
 	}
 	name := t.Columns[i].Name
-	for _, tr := range x.cat.triggers {
-		text, err := x.renameInText(rename{table: t.Name, column: true, old: name, new: "\x00"}, tr.SQL, tr.Table)
-		if err == nil && text != tr.SQL || strings.EqualFold(tr.Table, t.Name) && tr.namesColumn(name) {
+	gone := rename{t: t, table: t.Name, column: true, old: name, new: "\x00"}
+	for _, tr := range x.triggersNaming(gone) {
+		text, err := x.renameInText(gone, tr.SQL, tr, tr.temp)
+		if err == nil && text != tr.SQL || tr.on(t) && tr.namesColumn(name) {
 			return fmt.Errorf("bangdb: cannot drop column %s: trigger %s uses it (drop the trigger first)", name, tr.Name)
 		}
 	}
@@ -458,8 +472,9 @@ func (x *execCtx) dropColumn(st *sql.AlterTableDropColumn) error {
 	if err != nil {
 		return err
 	}
-	x.mutableCatalog()
-	t = x.cat.table(st.Table)
+	x.mutableCatalog(t.temp)
+	in := x.cat.part(t.temp)
+	t = in.table(t.Name)
 	t.Columns = append(t.Columns[:i:i], t.Columns[i+1:]...)
 	if t.RowidCol > i {
 		t.RowidCol--
@@ -467,7 +482,7 @@ func (x *execCtx) dropColumn(st *sql.AlterTableDropColumn) error {
 	if err := t.configure(); err != nil { // the time column may have moved
 		return err
 	}
-	x.cat.link()
+	in.link()
 	if v, err := x.brokenView(views); err != nil {
 		return fmt.Errorf("bangdb: cannot drop column %s: view %s %w (drop the view first)", name, v, err)
 	}

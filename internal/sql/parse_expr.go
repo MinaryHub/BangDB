@@ -226,11 +226,11 @@ func (p *parser) parseIs(l Expr) (Expr, error) {
 func (p *parser) parseIn(l Expr, not bool) (Expr, error) {
 	if !p.acceptOp("(") {
 		// x IN table: the table has one column.
-		name, err := p.tableName()
-		if err != nil {
+		tr := &TableRef{}
+		var err error
+		if tr.Name, err = p.tableName(&tr.Schema); err != nil {
 			return nil, err
 		}
-		tr := &TableRef{Name: name}
 		if p.acceptOp("(") {
 			tr.Func = true
 			if !p.acceptOp(")") {
@@ -607,7 +607,7 @@ func (p *parser) columnRest(first string) (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	if strings.EqualFold(first, "main") && p.acceptOp(".") { // main.table.column
+	if isSchema(first) && p.acceptOp(".") { // main.table.column
 		first = name
 		if name, err = p.ident(); err != nil {
 			return nil, err
