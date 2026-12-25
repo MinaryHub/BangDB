@@ -2,7 +2,7 @@
 
 버전은 `주.부.커밋수`입니다(`VERSION` + 커밋 수, `bangdb -version`). 호환성 약속은 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
-## 다음 릴리스 — SQL 완성도, 셸, 온톨로지
+## 0.8 — SQL 완성도, 셸, 온톨로지 (2026-12-25)
 
 ### SQL 완성도 2단계: SQLite와 대조해 검증한 SQL
 
