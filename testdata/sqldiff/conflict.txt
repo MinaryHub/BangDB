@@ -1,0 +1,262 @@
+# OR FAIL, OR ROLLBACK, OR ABORT and the ON CONFLICT clauses of constraints.
+> CREATE TABLE t (id INTEGER PRIMARY KEY, u INT UNIQUE, n INT NOT NULL DEFAULT 5, c INT CHECK (c < 10))
+> INSERT INTO t (id, u) VALUES (1, 1), (2, 2)
+# FAIL keeps the rows before the one that fails.
+> INSERT OR FAIL INTO t (u) VALUES (3), (4), (1), (5)
+error
+> SELECT changes()
+2
+> SELECT * FROM t ORDER BY id
+1 | 1 | 5 | NULL
+2 | 2 | 5 | NULL
+3 | 3 | 5 | NULL
+4 | 4 | 5 | NULL
+> INSERT OR ABORT INTO t (u) VALUES (6), (7), (1), (8)
+error
+> SELECT changes()
+0
+> SELECT count(*) FROM t
+4
+> INSERT OR FAIL INTO t (u, c) VALUES (10, 1), (11, 10), (12, 1)
+error
+> INSERT OR FAIL INTO t (u, n) VALUES (13, 1), (14, NULL), (15, 1)
+error
+> UPDATE OR FAIL t SET u = u + 1 WHERE id > 2
+error
+> SELECT * FROM t ORDER BY id
+1 | 1 | 5 | NULL
+2 | 2 | 5 | NULL
+3 | 3 | 5 | NULL
+4 | 4 | 5 | NULL
+5 | 10 | 5 | 1
+6 | 13 | 1 | NULL
+> UPDATE OR FAIL t SET u = 20 - id
+> UPDATE OR FAIL t SET u = 100 WHERE id < 5
+error
+> SELECT * FROM t ORDER BY id
+1 | 100 | 5 | NULL
+2 | 18 | 5 | NULL
+3 | 17 | 5 | NULL
+4 | 16 | 5 | NULL
+5 | 15 | 5 | 1
+6 | 14 | 1 | NULL
+# RETURNING gives nothing when the statement fails.
+> INSERT OR FAIL INTO t (id, u) VALUES (50, 50), (51, 50) RETURNING id
+error
+> SELECT id FROM t WHERE id >= 50
+50
+# ROLLBACK ends the transaction.
+> BEGIN
+> DELETE FROM t WHERE id = 2
+> INSERT OR ROLLBACK INTO t (u) VALUES (30), (100)
+error
+> SELECT count(*), max(u) FROM t
+7 | 100
+> COMMIT
+error
+> BEGIN
+> SAVEPOINT a
+> DELETE FROM t
+> UPDATE OR ROLLBACK t SET n = NULL
+> INSERT INTO t (id, u, n) VALUES (60, 60, 1)
+> UPDATE OR ROLLBACK t SET n = NULL
+error
+> RELEASE a
+error
+> SELECT count(*) FROM t
+7
+> INSERT OR ROLLBACK INTO t (id) VALUES (1)
+error
+> SELECT count(*) FROM t
+7
+# Clauses of the constraints.
+> CREATE TABLE k (id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a TEXT UNIQUE ON CONFLICT IGNORE, b INT NOT NULL ON CONFLICT REPLACE DEFAULT 9, d INT NOT NULL ON CONFLICT IGNORE DEFAULT 1, e INT UNIQUE)
+> INSERT INTO k VALUES (1, 'x', 1, 1, 1), (1, 'y', NULL, 1, 1), (2, 'y', 1, 1, 2), (3, 'z', 1, NULL, 3), (4, 'w', 2, 2, 4)
+error
+> SELECT * FROM k ORDER BY id
+# An IGNORE or ABORT elsewhere goes before the REPLACE.
+> INSERT INTO k VALUES (1, 'w', 0, 0, 0)
+> INSERT INTO k VALUES (1, 'q', 0, 0, 4)
+> SELECT * FROM k ORDER BY id
+1 | 'q' | 0 | 0 | 4
+> UPDATE k SET id = 4 WHERE id = 1
+> SELECT * FROM k ORDER BY id
+4 | 'q' | 0 | 0 | 4
+> INSERT INTO k VALUES (5, 'a', 1, 1, 5), (6, 'b', 1, 1, 6), (7, 'c', 1, 1, 7)
+> UPDATE k SET a = 'c' WHERE id > 4
+> SELECT * FROM k ORDER BY id
+4 | 'q' | 0 | 0 | 4
+5 | 'a' | 1 | 1 | 5
+6 | 'b' | 1 | 1 | 6
+7 | 'c' | 1 | 1 | 7
+> UPDATE k SET b = NULL, d = NULL WHERE id = 5
+> UPDATE k SET b = NULL WHERE id = 6
+> SELECT * FROM k ORDER BY id
+4 | 'q' | 0 | 0 | 4
+5 | 'a' | 1 | 1 | 5
+6 | 'b' | 9 | 1 | 6
+7 | 'c' | 1 | 1 | 7
+# The statement's own handling goes before that of the constraints.
+> INSERT OR ABORT INTO k VALUES (8, 'a', 1, 1, 8)
+error
+> INSERT OR REPLACE INTO k VALUES (8, 'a', 1, NULL, 8)
+> INSERT OR FAIL INTO k VALUES (9, 'i', 1, 1, 9), (10, 'i', 1, 1, 10)
+error
+> INSERT OR IGNORE INTO k VALUES (6, 'j', 1, 1, 11), (11, 'j', NULL, 1, 11), (12, 'k', 1, 1, 12)
+> SELECT * FROM k ORDER BY id
+4 | 'q' | 0 | 0 | 4
+6 | 'b' | 9 | 1 | 6
+7 | 'c' | 1 | 1 | 7
+8 | 'a' | 1 | 1 | 8
+9 | 'i' | 1 | 1 | 9
+12 | 'k' | 1 | 1 | 12
+# UPSERT goes before both, for the key it names.
+> INSERT INTO k VALUES (20, 'a', 1, 1, 20) ON CONFLICT (a) DO UPDATE SET b = 77
+> INSERT INTO k VALUES (21, 'a', 1, 1, 21) ON CONFLICT (id) DO UPDATE SET b = 78
+> INSERT OR IGNORE INTO k VALUES (22, 'v', 1, 1, 9) ON CONFLICT (a) DO UPDATE SET b = 79
+> INSERT OR REPLACE INTO k VALUES (23, 'v', 1, 1, 9) ON CONFLICT (a) DO UPDATE SET b = 80
+> INSERT OR REPLACE INTO k VALUES (24, 'v', 1, 1, 24) ON CONFLICT DO NOTHING
+> INSERT INTO k VALUES (25, 'a', 1, 1, 25) ON CONFLICT (a) DO UPDATE SET d = NULL
+error
+> SELECT * FROM k ORDER BY id
+4 | 'q' | 0 | 0 | 4
+6 | 'b' | 9 | 1 | 6
+7 | 'c' | 1 | 1 | 7
+8 | 'a' | 77 | 1 | 8
+12 | 'k' | 1 | 1 | 12
+23 | 'v' | 1 | 1 | 9
+# Table constraints; the key that was made last is checked first.
+> CREATE TABLE m (a INT, b INT, c INT, UNIQUE (a, b) ON CONFLICT REPLACE, PRIMARY KEY (b, c) ON CONFLICT IGNORE, CHECK (a <> 5) ON CONFLICT IGNORE)
+> INSERT INTO m VALUES (1, 1, 1), (2, 1, 1), (1, 1, 2), (3, 3, 3)
+> INSERT INTO m VALUES (5, 5, 5)
+error
+> SELECT * FROM m ORDER BY a
+1 | 1 | 2
+3 | 3 | 3
+> CREATE TABLE o (a INT UNIQUE ON CONFLICT FAIL, b INT UNIQUE ON CONFLICT IGNORE)
+> INSERT INTO o VALUES (1, 1), (2, 2), (1, 2), (3, 3), (1, 4), (5, 5)
+error
+> SELECT * FROM o ORDER BY a
+1 | 1
+2 | 2
+3 | 3
+> CREATE UNIQUE INDEX o_ab ON o (a + b)
+> INSERT INTO o VALUES (4, 2)
+error
+> INSERT INTO o VALUES (7, 7), (4, 2)
+error
+> SELECT * FROM o ORDER BY a
+1 | 1
+2 | 2
+3 | 3
+> CREATE TABLE r (a INT, UNIQUE (a) ON CONFLICT IGNORE, UNIQUE (a) ON CONFLICT REPLACE)
+error
+> CREATE TABLE r (a INT UNIQUE, b INT, UNIQUE (a) ON CONFLICT IGNORE)
+> INSERT INTO r VALUES (1, 1), (1, 2), (2, 3)
+> SELECT * FROM r ORDER BY a
+1 | 1
+2 | 3
+> CREATE TABLE bad (a INT UNIQUE ON CONFLICT SKIP)
+error
+# Triggers take over the statement's handling, and can fail in the same ways.
+> CREATE TABLE lg (m TEXT UNIQUE ON CONFLICT IGNORE)
+> CREATE TABLE s (id INTEGER PRIMARY KEY, x INT)
+> CREATE TRIGGER s_i AFTER INSERT ON s BEGIN
+. INSERT INTO lg VALUES ('i' || NEW.x);
+. SELECT RAISE(FAIL, 'five') WHERE NEW.x = 5;
+. SELECT RAISE(ROLLBACK, 'six') WHERE NEW.x = 6;
+. SELECT RAISE(ABORT, 'seven') WHERE NEW.x = 7;
+. END
+> INSERT INTO s (x) VALUES (1), (1), (2)
+> SELECT * FROM lg ORDER BY m
+'i1'
+'i2'
+> INSERT OR ABORT INTO s (x) VALUES (3), (1)
+error
+> INSERT OR FAIL INTO s (x) VALUES (3), (1), (4)
+error
+> SELECT * FROM lg ORDER BY m
+'i1'
+'i2'
+'i3'
+> SELECT * FROM s ORDER BY id
+1 | 1
+2 | 1
+3 | 2
+4 | 3
+5 | 1
+> INSERT INTO s (x) VALUES (4), (5), (8)
+error
+> SELECT * FROM s ORDER BY id
+1 | 1
+2 | 1
+3 | 2
+4 | 3
+5 | 1
+6 | 4
+7 | 5
+> BEGIN
+> INSERT INTO s (x) VALUES (9)
+> INSERT INTO s (x) VALUES (10), (7), (11)
+error
+> SELECT x FROM s ORDER BY id
+1
+1
+2
+3
+1
+4
+5
+9
+> INSERT INTO s (x) VALUES (10), (6), (11)
+error
+> SELECT x FROM s ORDER BY id
+1
+1
+2
+3
+1
+4
+5
+> COMMIT
+error
+# Foreign keys are checked when a statement stops with FAIL.
+> CREATE TABLE p (id INTEGER PRIMARY KEY)
+> CREATE TABLE q (id INTEGER PRIMARY KEY, p INT REFERENCES p ON DELETE CASCADE, u INT UNIQUE)
+> INSERT INTO p VALUES (1), (2)
+> INSERT OR FAIL INTO q VALUES (1, 1, 1), (2, 3, 2), (3, 1, 1)
+error
+> SELECT count(*) FROM q
+0
+> INSERT OR FAIL INTO q VALUES (1, 1, 1), (2, 1, 2), (3, 1, 1)
+error
+> SELECT * FROM q
+1 | 1 | 1
+2 | 1 | 2
+> CREATE TRIGGER q_d AFTER DELETE ON q BEGIN SELECT RAISE(FAIL, 'stop') WHERE OLD.id = 1; END
+> DELETE FROM p WHERE id = 1
+error
+> SELECT count(*) FROM q
+2
+> DELETE FROM q WHERE id = 2
+> DELETE FROM p WHERE id = 1
+error
+> SELECT count(*), (SELECT count(*) FROM p) FROM q
+0 | 1
+# UPDATE of the rowid; a view.
+> CREATE TABLE w (id INTEGER PRIMARY KEY ON CONFLICT REPLACE, x INT)
+> INSERT INTO w VALUES (1, 1), (2, 2), (3, 3)
+> UPDATE w SET id = id + 1 WHERE id = 1
+> SELECT * FROM w ORDER BY id
+2 | 1
+3 | 3
+> UPDATE OR ROLLBACK w SET id = NULL
+error
+> CREATE VIEW vw AS SELECT * FROM w
+> CREATE TRIGGER vw_i INSTEAD OF INSERT ON vw BEGIN INSERT INTO w VALUES (NEW.id, NEW.x); END
+> INSERT OR IGNORE INTO vw VALUES (2, 9), (4, 4)
+> INSERT INTO vw VALUES (3, 9)
+> SELECT * FROM w ORDER BY id
+2 | 1
+3 | 9
+4 | 4

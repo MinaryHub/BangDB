@@ -1,7 +1,6 @@
 package sql
 
 import (
-	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -39,6 +38,9 @@ func parseAll(src string) ([]Stmt, *parser, error) {
 			break
 		}
 		s, err := p.parseStmt()
+		if err == nil {
+			err = p.resolveWindows(nil)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -55,6 +57,10 @@ type parser struct {
 	toks  []token
 	pos   int
 	names []string // per argument slot: placeholder name or ""
+
+	depth   int       // nesting of expressions and subqueries (maxDepth)
+	winRefs []*Window // windows of the current SELECT that name another window
+	unnamed int       // subqueries in FROM without an alias
 }
 
 // param assigns the argument slot of a placeholder token.
@@ -173,6 +179,26 @@ func (p *parser) ident() (string, error) {
 	return "", p.errf("expected identifier")
 }
 
+// tableName parses the name of a table, view, index or trigger, optionally
+// qualified with "main." or "temp.", which is stored in schema.
+func (p *parser) tableName(schema *string) (string, error) {
+	*schema = p.schema()
+	return p.ident()
+}
+
+// schema parses "main." or "temp." if it is there.
+func (p *parser) schema() string {
+	if t := p.peek(); (t.kind == tIdent || t.kind == tQuotedIdent) && isSchema(t.text) && p.isOpAt(1, ".") {
+		p.pos += 2
+		return strings.ToLower(t.text)
+	}
+	return ""
+}
+
+func isSchema(name string) bool {
+	return strings.EqualFold(name, "main") || strings.EqualFold(name, "temp")
+}
+
 // parseOptions parses "(name = value, ...)": values are identifiers,
 // strings or numbers.
 func (p *parser) parseOptions() (map[string]string, error) {
@@ -207,16 +233,19 @@ func (p *parser) parseStmt() (Stmt, error) {
 	switch {
 	case p.acceptKw("EXPLAIN"):
 		analyze := p.acceptKw("ANALYZE")
+		if !analyze {
+			p.acceptKw("QUERY", "PLAN")
+		}
 		s, err := p.parseStmt()
 		if err != nil {
 			return nil, err
 		}
 		return &Explain{Stmt: s, Analyze: analyze}, nil
-	case p.isKw("SELECT"):
+	case p.isKw("SELECT"), p.isKw("VALUES"):
 		return p.parseSelect()
 	case p.isKw("WITH"):
 		return p.parseWithStmt()
-	case p.acceptKw("INSERT"):
+	case p.acceptKw("INSERT"), p.isKw("REPLACE"):
 		return p.parseInsert()
 	case p.acceptKw("UPDATE"):
 		return p.parseUpdate()
@@ -229,19 +258,55 @@ func (p *parser) parseStmt() (Stmt, error) {
 	case p.acceptKw("ALTER"):
 		return p.parseAlter()
 	case p.acceptKw("BEGIN"):
+		// Transactions take the write lock when they begin and do not block
+		// readers, so the kinds do not differ.
+		_ = p.acceptKw("DEFERRED") || p.acceptKw("IMMEDIATE") || p.acceptKw("EXCLUSIVE")
 		p.acceptKw("TRANSACTION")
 		return &Begin{}, nil
+	case p.acceptKw("START", "TRANSACTION"):
+		return &Begin{}, nil
+	case p.acceptKw("SAVEPOINT"):
+		name, err := p.ident()
+		return &Savepoint{Name: name}, err
+	case p.acceptKw("RELEASE"):
+		p.acceptKw("SAVEPOINT")
+		name, err := p.ident()
+		return &Release{Name: name}, err
+	case p.acceptKw("REINDEX"):
+		st := &Reindex{}
+		if t := p.peek(); t.kind == tIdent || t.kind == tQuotedIdent {
+			var err error
+			if st.Name, err = p.tableName(&st.Schema); err != nil {
+				return nil, err
+			}
+		}
+		return st, nil
+	case p.acceptKw("TRUNCATE"): // DELETE without a condition
+		p.acceptKw("TABLE")
+		st := &Delete{}
+		var err error
+		st.Table, err = p.tableName(&st.Schema)
+		return st, err
 	case p.acceptKw("COMMIT"), p.acceptKw("END"):
 		p.acceptKw("TRANSACTION")
 		return &Commit{}, nil
 	case p.acceptKw("VACUUM"):
-		return &Vacuum{}, nil
+		p.acceptKw("MAIN")
+		st := &Vacuum{}
+		if p.acceptKw("INTO") {
+			var err error
+			if st.Into, err = p.parseExpr(); err != nil {
+				return nil, err
+			}
+		}
+		return st, nil
 	case p.acceptKw("PRAGMA"):
+		schema := p.schema()
 		t := p.next()
 		if t.kind != tIdent && t.kind != tQuotedIdent {
 			return nil, &SyntaxError{t.pos, "expected a pragma name"}
 		}
-		st := &Pragma{Name: strings.ToLower(t.text)}
+		st := &Pragma{Schema: schema, Name: strings.ToLower(t.text)}
 		switch {
 		case p.acceptOp("="):
 			// A bare word (ON, OFF, WAL) is the value as text.
@@ -276,20 +341,34 @@ func (p *parser) parseStmt() (Stmt, error) {
 	case p.acceptKw("ANALYZE"):
 		st := &Analyze{}
 		if t := p.peek(); t.kind == tIdent || t.kind == tQuotedIdent {
-			st.Table = p.next().text
+			var err error
+			if st.Table, err = p.tableName(&st.Schema); err != nil {
+				return nil, err
+			}
 		}
 		return st, nil
 	case p.acceptKw("ROLLBACK"):
 		p.acceptKw("TRANSACTION")
-		return &Rollback{}, nil
+		st := &Rollback{}
+		if p.acceptKw("TO") {
+			p.acceptKw("SAVEPOINT")
+			var err error
+			if st.To, err = p.ident(); err != nil {
+				return nil, err
+			}
+		}
+		return st, nil
 	}
 	return nil, p.errf("unknown statement")
 }
 
 func (p *parser) parseCreate() (Stmt, error) {
-	createPos := p.toks[p.pos-1].pos
-	if p.acceptKw("TRIGGER") || p.acceptKw("TEMP", "TRIGGER") || p.acceptKw("TEMPORARY", "TRIGGER") {
-		return p.parseTrigger(createPos)
+	temp := p.acceptKw("TEMP") || p.acceptKw("TEMPORARY")
+	if p.acceptKw("TRIGGER") {
+		return p.parseTrigger(temp)
+	}
+	if temp && !p.isKw("TABLE") && !p.isKw("VIEW") {
+		return nil, p.errf("expected TABLE, VIEW or TRIGGER")
 	}
 	if p.acceptKw("CLOSURE") {
 		cc := &CreateClosure{IfNotExists: p.acceptKw("IF", "NOT", "EXISTS")}
@@ -314,11 +393,15 @@ func (p *parser) parseCreate() (Stmt, error) {
 		return cc, nil
 	}
 	if p.acceptKw("TABLE") {
-		ct := &CreateTable{}
+		ct := &CreateTable{Temp: temp}
 		ct.IfNotExists = p.acceptKw("IF", "NOT", "EXISTS")
 		var err error
-		if ct.Name, err = p.ident(); err != nil {
+		if ct.Name, err = p.tableName(&ct.Schema); err != nil {
 			return nil, err
+		}
+		if p.acceptKw("AS") {
+			ct.As, err = p.parseSelect()
+			return ct, err
 		}
 		if err := p.expectOp("("); err != nil {
 			return nil, err
@@ -337,20 +420,30 @@ func (p *parser) parseCreate() (Stmt, error) {
 				if err != nil {
 					return nil, err
 				}
-				ct.PrimaryKey = cols
+				ct.PrimaryKey, ct.PrimaryKeyAt = cols, len(ct.Uniques)
+				if ct.PrimaryKeyOr, err = p.parseConflictClause(); err != nil {
+					return nil, err
+				}
 			} else if p.isKw("UNIQUE") && p.peekAt(1).kind == tOp && p.peekAt(1).text == "(" {
 				p.next()
 				cols, err := p.parseColumnList()
 				if err != nil {
 					return nil, err
 				}
-				ct.Uniques = append(ct.Uniques, cols)
+				or, err := p.parseConflictClause()
+				if err != nil {
+					return nil, err
+				}
+				ct.Uniques, ct.UniquesOr = append(ct.Uniques, cols), append(ct.UniquesOr, or)
 			} else if p.acceptKw("CHECK") {
 				e, err := p.parseParenExpr()
 				if err != nil {
 					return nil, err
 				}
 				ct.Checks = append(ct.Checks, e)
+				if _, err := p.parseConflictClause(); err != nil { // without effect, as in SQLite
+					return nil, err
+				}
 			} else if p.acceptKw("FOREIGN", "KEY") {
 				cols, err := p.parseColumnList()
 				if err != nil {
@@ -379,6 +472,16 @@ func (p *parser) parseCreate() (Stmt, error) {
 		if err := p.expectOp(")"); err != nil {
 			return nil, err
 		}
+		// SQLite's options: values are always checked against the column
+		// types (STRICT), and every table is stored by rowid.
+		for p.isKw("STRICT") || p.isKw("WITHOUT") && p.isKwAt(1, "ROWID") {
+			if !p.acceptKw("STRICT") {
+				p.pos += 2
+			}
+			if !p.acceptOp(",") {
+				break
+			}
+		}
 		if p.acceptKw("USING") {
 			if ct.Using, err = p.ident(); err != nil {
 				return nil, err
@@ -391,10 +494,14 @@ func (p *parser) parseCreate() (Stmt, error) {
 		}
 		return ct, nil
 	}
+	replace := p.acceptKw("OR", "REPLACE")
+	if replace && !p.isKw("VIEW") {
+		return nil, p.errf("expected VIEW")
+	}
 	if p.acceptKw("VIEW") {
-		cv := &CreateView{IfNotExists: p.acceptKw("IF", "NOT", "EXISTS")}
+		cv := &CreateView{Temp: temp, OrReplace: replace, IfNotExists: p.acceptKw("IF", "NOT", "EXISTS")}
 		var err error
-		if cv.Name, err = p.ident(); err != nil {
+		if cv.Name, err = p.tableName(&cv.Schema); err != nil {
 			return nil, err
 		}
 		if p.peek().kind == tOp && p.peek().text == "(" {
@@ -417,13 +524,13 @@ func (p *parser) parseCreate() (Stmt, error) {
 		ci := &CreateIndex{Unique: unique}
 		ci.IfNotExists = p.acceptKw("IF", "NOT", "EXISTS")
 		var err error
-		if ci.Name, err = p.ident(); err != nil {
+		if ci.Name, err = p.tableName(&ci.Schema); err != nil {
 			return nil, err
 		}
 		if err := p.expectKw("ON"); err != nil {
 			return nil, err
 		}
-		if ci.Table, err = p.ident(); err != nil {
+		if ci.Table, err = p.tableName(&ci.TableSchema); err != nil {
 			return nil, err
 		}
 		if ci.Columns, ci.Exprs, err = p.parseIndexParts(); err != nil {
@@ -437,6 +544,23 @@ func (p *parser) parseCreate() (Stmt, error) {
 		return ci, nil
 	}
 	return nil, p.errf("expected TABLE or INDEX")
+}
+
+// parseConflictClause parses the optional ON CONFLICT clause of a constraint.
+func (p *parser) parseConflictClause() (string, error) {
+	if !p.acceptKw("ON", "CONFLICT") {
+		return "", nil
+	}
+	return p.parseConflictAction()
+}
+
+func (p *parser) parseConflictAction() (string, error) {
+	for _, action := range []string{"IGNORE", "REPLACE", "ABORT", "FAIL", "ROLLBACK"} {
+		if p.acceptKw(action) {
+			return action, nil
+		}
+	}
+	return "", p.errf("expected ROLLBACK, ABORT, FAIL, IGNORE or REPLACE")
 }
 
 // parseColumnList parses "(a [ASC|DESC], b, ...)". Sort directions are
@@ -481,8 +605,6 @@ func (p *parser) parseIndexParts() (cols []string, exprs []Expr, err error) {
 				return nil, nil, p.errf("an index column cannot be qualified with a table name")
 			}
 			cols, exprs = append(cols, x.Name), append(exprs, nil)
-		case *Collate:
-			return nil, nil, p.errf("COLLATE is not supported in an index (declare the collation on the column)")
 		default:
 			cols, exprs = append(cols, ""), append(exprs, e)
 			anyExpr = true
@@ -530,11 +652,19 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 	}
 	cd.Type = strings.ToUpper(strings.Join(typ, " ")) + size
 	for {
+		if p.acceptKw("CONSTRAINT") { // CONSTRAINT name in front of a constraint
+			if _, err := p.ident(); err != nil {
+				return cd, err
+			}
+		}
 		switch {
 		case p.acceptKw("PRIMARY", "KEY"):
 			cd.PrimaryKey = true
 			p.acceptKw("ASC")
 			p.acceptKw("DESC")
+			if cd.PrimaryKeyOr, err = p.parseConflictClause(); err != nil {
+				return cd, err
+			}
 			if p.acceptKw("AUTOINCREMENT") || p.acceptKw("AUTO_INCREMENT") {
 				cd.AutoIncrement = true
 			}
@@ -542,9 +672,18 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 			cd.AutoIncrement = true
 		case p.acceptKw("NOT", "NULL"):
 			cd.NotNull = true
+			if cd.NotNullOr, err = p.parseConflictClause(); err != nil {
+				return cd, err
+			}
 		case p.acceptKw("NULL"):
+			if _, err := p.parseConflictClause(); err != nil {
+				return cd, err
+			}
 		case p.acceptKw("UNIQUE"):
 			cd.Unique = true
+			if cd.UniqueOr, err = p.parseConflictClause(); err != nil {
+				return cd, err
+			}
 		case p.acceptKw("COLLATE"):
 			name, err := p.collationName()
 			if err != nil {
@@ -619,25 +758,25 @@ func (p *parser) parseDrop() (Stmt, error) {
 	if p.acceptKw("TABLE") {
 		d := &DropTable{IfExists: p.acceptKw("IF", "EXISTS")}
 		var err error
-		d.Name, err = p.ident()
+		d.Name, err = p.tableName(&d.Schema)
 		return d, err
 	}
 	if p.acceptKw("INDEX") {
 		d := &DropIndex{IfExists: p.acceptKw("IF", "EXISTS")}
 		var err error
-		d.Name, err = p.ident()
+		d.Name, err = p.tableName(&d.Schema)
 		return d, err
 	}
 	if p.acceptKw("VIEW") {
 		d := &DropView{IfExists: p.acceptKw("IF", "EXISTS")}
 		var err error
-		d.Name, err = p.ident()
+		d.Name, err = p.tableName(&d.Schema)
 		return d, err
 	}
 	if p.acceptKw("TRIGGER") {
 		d := &DropTrigger{IfExists: p.acceptKw("IF", "EXISTS")}
 		var err error
-		d.Name, err = p.ident()
+		d.Name, err = p.tableName(&d.Schema)
 		return d, err
 	}
 	if p.acceptKw("CLOSURE") {
@@ -666,6 +805,7 @@ func (p *parser) parseParenExpr() (Expr, error) {
 func (p *parser) parseReferences() (*ForeignKey, error) {
 	fk := &ForeignKey{}
 	var err error
+	p.schema() // it is always the one of the table
 	if fk.RefTable, err = p.ident(); err != nil {
 		return nil, err
 	}
@@ -674,7 +814,35 @@ func (p *parser) parseReferences() (*ForeignKey, error) {
 			return nil, err
 		}
 	}
-	for p.acceptKw("ON") {
+	for {
+		// NOT DEFERRABLE, DEFERRABLE and INITIALLY IMMEDIATE are the default.
+		if p.acceptKw("NOT", "DEFERRABLE") {
+			if p.acceptKw("INITIALLY") && !p.acceptKw("DEFERRED") {
+				if err := p.expectKw("IMMEDIATE"); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		if p.acceptKw("DEFERRABLE") {
+			if p.acceptKw("INITIALLY") {
+				if fk.Deferred = p.acceptKw("DEFERRED"); !fk.Deferred {
+					if err := p.expectKw("IMMEDIATE"); err != nil {
+						return nil, err
+					}
+				}
+			}
+			continue
+		}
+		if p.acceptKw("MATCH") { // accepted and ignored, as in SQLite
+			if _, err := p.ident(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if !p.acceptKw("ON") {
+			return fk, nil
+		}
 		var target *string
 		switch {
 		case p.acceptKw("DELETE"):
@@ -693,37 +861,41 @@ func (p *parser) parseReferences() (*ForeignKey, error) {
 			*target = "NO ACTION"
 		case p.acceptKw("SET", "NULL"):
 			*target = "SET NULL"
+		case p.acceptKw("SET", "DEFAULT"):
+			*target = "SET DEFAULT"
 		default:
-			return nil, p.errf("expected CASCADE, RESTRICT, NO ACTION or SET NULL")
+			return nil, p.errf("expected CASCADE, RESTRICT, NO ACTION, SET NULL or SET DEFAULT")
 		}
 	}
-	return fk, nil
 }
 
 func (p *parser) parseAlter() (Stmt, error) {
 	if err := p.expectKw("TABLE"); err != nil {
 		return nil, err
 	}
-	name, err := p.ident()
+	var schema string
+	name, err := p.tableName(&schema)
 	if err != nil {
 		return nil, err
 	}
 	switch {
+	case p.acceptKw("ALTER"):
+		return p.parseAlterColumn(schema, name)
 	case p.acceptKw("ADD"):
 		p.acceptKw("COLUMN")
 		cd, err := p.parseColumnDef()
 		if err != nil {
 			return nil, err
 		}
-		return &AlterTableAddColumn{Table: name, Column: cd}, nil
+		return &AlterTableAddColumn{Schema: schema, Table: name, Column: cd}, nil
 	case p.acceptKw("DROP"):
 		p.acceptKw("COLUMN")
 		col, err := p.ident()
-		return &AlterTableDropColumn{Table: name, Column: col}, err
+		return &AlterTableDropColumn{Schema: schema, Table: name, Column: col}, err
 	case p.acceptKw("RENAME"):
 		if p.acceptKw("TO") {
 			n, err := p.ident()
-			return &AlterTableRename{Table: name, NewName: n}, err
+			return &AlterTableRename{Schema: schema, Table: name, NewName: n}, err
 		}
 		p.acceptKw("COLUMN")
 		old, err := p.ident()
@@ -734,164 +906,200 @@ func (p *parser) parseAlter() (Stmt, error) {
 			return nil, err
 		}
 		n, err := p.ident()
-		return &AlterTableRenameColumn{Table: name, Old: old, New: n}, err
+		return &AlterTableRenameColumn{Schema: schema, Table: name, Old: old, New: n}, err
 	}
-	return nil, p.errf("expected ADD, DROP or RENAME")
+	return nil, p.errf("expected ADD, ALTER, DROP or RENAME")
+}
+
+// parseAlterColumn parses [COLUMN] c {SET | DROP} {NOT NULL | DEFAULT}.
+func (p *parser) parseAlterColumn(schema, table string) (Stmt, error) {
+	p.acceptKw("COLUMN")
+	st := &AlterTableAlterColumn{Schema: schema, Table: table}
+	var err error
+	if st.Column, err = p.ident(); err != nil {
+		return nil, err
+	}
+	switch {
+	case p.acceptKw("SET", "NOT", "NULL"):
+		st.Action = "SET NOT NULL"
+	case p.acceptKw("DROP", "NOT", "NULL"):
+		st.Action = "DROP NOT NULL"
+	case p.acceptKw("SET", "DEFAULT"):
+		st.Action = "SET DEFAULT"
+		st.Value, err = p.parseUnary()
+	case p.acceptKw("DROP", "DEFAULT"):
+		st.Action = "DROP DEFAULT"
+	default:
+		return nil, p.errf("expected SET or DROP and NOT NULL or DEFAULT")
+	}
+	return st, err
 }
 
 func (p *parser) parseInsert() (Stmt, error) {
 	ins := &Insert{}
-	if p.acceptKw("OR") {
-		switch {
-		case p.acceptKw("IGNORE"):
-			ins.Or = "IGNORE"
-		case p.acceptKw("REPLACE"):
-			ins.Or = "REPLACE"
-		default:
-			return nil, p.errf("expected IGNORE or REPLACE")
-		}
+	var err error
+	if p.acceptKw("REPLACE") { // REPLACE INTO
+		ins.Or = "REPLACE"
+	} else if ins.Or, err = p.parseOrClause(); err != nil {
+		return nil, err
 	}
 	if err := p.expectKw("INTO"); err != nil {
 		return nil, err
 	}
-	var err error
-	if ins.Table, err = p.ident(); err != nil {
+	if ins.Table, err = p.tableName(&ins.Schema); err != nil {
 		return nil, err
 	}
-	if p.peek().kind == tOp && p.peek().text == "(" {
+	if p.acceptKw("AS") {
+		if ins.Alias, err = p.ident(); err != nil {
+			return nil, err
+		}
+	}
+	if p.isOpAt(0, "(") {
 		if ins.Columns, err = p.parseColumnList(); err != nil {
 			return nil, err
 		}
 	}
-	if p.isSelectStart() {
+	switch {
+	case p.acceptKw("DEFAULT", "VALUES"):
+		ins.DefaultValues = true
+	case p.acceptKw("VALUES"):
+		if ins.Rows, err = p.parseValueRows(); err != nil {
+			return nil, err
+		}
+	case p.isSelectStart():
 		if ins.Select, err = p.parseSelect(); err != nil {
 			return nil, err
 		}
-	} else {
-		if err := p.expectKw("VALUES"); err != nil {
-			return nil, err
-		}
-		for {
-			if err := p.expectOp("("); err != nil {
-				return nil, err
-			}
-			row, err := p.parseExprList()
-			if err != nil {
-				return nil, err
-			}
-			if err := p.expectOp(")"); err != nil {
-				return nil, err
-			}
-			ins.Rows = append(ins.Rows, row)
-			if !p.acceptOp(",") {
-				break
-			}
-		}
+	default:
+		return nil, p.errf("expected VALUES, SELECT or DEFAULT VALUES")
 	}
-	if p.acceptKw("ON", "CONFLICT") {
-		if ins.Or != "" {
-			return nil, p.errf("INSERT OR %s cannot be combined with ON CONFLICT", ins.Or)
-		}
-		oc := &OnConflict{}
-		if p.peek().kind == tOp && p.peek().text == "(" {
-			if oc.Target, err = p.parseColumnList(); err != nil {
-				return nil, err
-			}
-		}
-		if err := p.expectKw("DO"); err != nil {
+	for next := &ins.OnConflict; p.acceptKw("ON", "CONFLICT"); next = &(*next).Next {
+		if *next, err = p.parseOnConflict(); err != nil {
 			return nil, err
 		}
-		if p.acceptKw("NOTHING") {
-			oc.DoNothing = true
-		} else {
-			if err := p.expectKw("UPDATE", "SET"); err != nil {
-				return nil, err
-			}
-			if oc.Sets, err = p.parseAssignments(); err != nil {
-				return nil, err
-			}
-			if p.acceptKw("WHERE") {
-				if oc.Where, err = p.parseExpr(); err != nil {
-					return nil, err
-				}
-			}
+		if (*next).Target == nil && p.isKw("ON") {
+			return nil, p.errf("only the last ON CONFLICT clause may omit the conflict target")
 		}
-		ins.OnConflict = oc
 	}
 	ins.Returning, err = p.parseReturning()
 	return ins, err
 }
 
-// parseSelectItems parses a select list (also used by RETURNING).
-func (p *parser) parseSelectItems() ([]SelectItem, error) {
-	var items []SelectItem
+// parseOrClause parses OR IGNORE, OR REPLACE etc. of INSERT and UPDATE.
+func (p *parser) parseOrClause() (string, error) {
+	if !p.acceptKw("OR") {
+		return "", nil
+	}
+	return p.parseConflictAction()
+}
+
+// parseOnConflict parses the rest of an ON CONFLICT clause.
+func (p *parser) parseOnConflict() (*OnConflict, error) {
+	oc := &OnConflict{}
+	var err error
+	if p.isOpAt(0, "(") {
+		if oc.Target, oc.TargetExprs, err = p.parseIndexParts(); err != nil {
+			return nil, err
+		}
+		if p.acceptKw("WHERE") {
+			if oc.TargetWhere, err = p.parseExpr(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := p.expectKw("DO"); err != nil {
+		return nil, err
+	}
+	if p.acceptKw("NOTHING") {
+		oc.DoNothing = true
+		return oc, nil
+	}
+	if err := p.expectKw("UPDATE", "SET"); err != nil {
+		return nil, err
+	}
+	if oc.Sets, err = p.parseAssignments(); err != nil {
+		return nil, err
+	}
+	if p.acceptKw("WHERE") {
+		oc.Where, err = p.parseExpr()
+	}
+	return oc, err
+}
+
+// parseAssignments parses "a = expr, (b, c) = (row or subquery), ...".
+func (p *parser) parseAssignments() ([]Assignment, error) {
+	var sets []Assignment
 	for {
-		var item SelectItem
-		switch {
-		case p.acceptOp("*"):
-			item.Star = true
-		case (p.peek().kind == tIdent || p.peek().kind == tQuotedIdent) && p.peekAt(1).kind == tOp && p.peekAt(1).text == "." &&
-			p.peekAt(2).kind == tOp && p.peekAt(2).text == "*":
-			item.Star, item.StarTable = true, p.next().text
-			p.pos += 2
-		default:
+		if p.isOpAt(0, "(") {
+			cols, err := p.parseColumnList()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expectOp("="); err != nil {
+				return nil, err
+			}
 			e, err := p.parseExpr()
 			if err != nil {
 				return nil, err
 			}
-			item.Expr = e
-			if p.acceptKw("AS") {
-				if item.Alias, err = p.ident(); err != nil {
-					if p.peek().kind == tString {
-						item.Alias, err = p.next().text, nil
-					} else {
-						return nil, err
-					}
-				}
-			} else if t := p.peek(); t.kind == tQuotedIdent || t.kind == tIdent && !reserved[strings.ToUpper(t.text)] {
-				item.Alias, _ = p.ident()
+			items := RowItems(e, len(cols))
+			if items == nil {
+				return nil, p.errf("%d columns need a row value of %d items", len(cols), len(cols))
 			}
+			for i, c := range cols {
+				sets = append(sets, Assignment{c, items[i]})
+			}
+		} else {
+			col, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expectOp("="); err != nil {
+				return nil, err
+			}
+			e, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			sets = append(sets, Assignment{col, e})
 		}
-		items = append(items, item)
-		if !p.acceptOp(",") {
-			return items, nil
-		}
-	}
-}
-
-// parseReturning parses an optional RETURNING clause.
-func (p *parser) parseReturning() ([]SelectItem, error) {
-	if !p.acceptKw("RETURNING") {
-		return nil, nil
-	}
-	return p.parseSelectItems()
-}
-
-func (p *parser) parseAssignments() ([]Assignment, error) {
-	var sets []Assignment
-	for {
-		col, err := p.ident()
-		if err != nil {
-			return nil, err
-		}
-		if err := p.expectOp("="); err != nil {
-			return nil, err
-		}
-		e, err := p.parseExpr()
-		if err != nil {
-			return nil, err
-		}
-		sets = append(sets, Assignment{col, e})
 		if !p.acceptOp(",") {
 			return sets, nil
 		}
 	}
 }
 
+// RowItems returns the n parts of a row value: the items of a Row, or the
+// columns of a subquery. It is nil if e is not a row value of n items.
+func RowItems(e Expr, n int) []Expr {
+	switch x := e.(type) {
+	case *Row:
+		if len(x.Items) == n {
+			return x.Items
+		}
+	case *Subquery:
+		if x.Cols > 0 {
+			break
+		}
+		items := make([]Expr, n)
+		for i := range items {
+			items[i] = &Subquery{Select: x.Select, Cols: n, Col: i}
+		}
+		return items
+	}
+	if n == 1 {
+		return []Expr{e}
+	}
+	return nil
+}
+
 func (p *parser) parseUpdate() (Stmt, error) {
 	up := &Update{}
 	var err error
-	if up.Table, err = p.ident(); err != nil {
+	if up.Or, err = p.parseOrClause(); err != nil {
+		return nil, err
+	}
+	if up.Table, up.Alias, err = p.parseTarget(&up.Schema); err != nil {
 		return nil, err
 	}
 	if err := p.expectKw("SET"); err != nil {
@@ -900,13 +1108,50 @@ func (p *parser) parseUpdate() (Stmt, error) {
 	if up.Sets, err = p.parseAssignments(); err != nil {
 		return nil, err
 	}
+	if p.acceptKw("FROM") {
+		if up.From, up.Joins, err = p.parseFrom(); err != nil {
+			return nil, err
+		}
+	}
 	if p.acceptKw("WHERE") {
 		if up.Where, err = p.parseExpr(); err != nil {
 			return nil, err
 		}
 	}
-	up.Returning, err = p.parseReturning()
-	return up, err
+	return up, p.parseDMLTail(&up.Returning, &up.OrderBy, &up.Limit, &up.Offset)
+}
+
+// parseTarget parses the table of UPDATE and DELETE: name [[AS] alias].
+// An index hint is accepted and ignored.
+func (p *parser) parseTarget(schema *string) (name, alias string, err error) {
+	if name, err = p.tableName(schema); err != nil {
+		return "", "", err
+	}
+	if alias, err = p.alias(); err != nil {
+		return "", "", err
+	}
+	var hint string
+	var not bool
+	return name, alias, p.parseIndexHint(&hint, &not)
+}
+
+// parseDMLTail parses [RETURNING ...] [ORDER BY ...] [LIMIT ...], with
+// RETURNING on either side.
+func (p *parser) parseDMLTail(ret *[]SelectItem, order *[]OrderItem, limit, offset *Expr) error {
+	var err error
+	if *ret, err = p.parseReturning(); err != nil {
+		return err
+	}
+	if err = p.parseOrderLimit(order, limit, offset); err != nil {
+		return err
+	}
+	if *order != nil && *limit == nil {
+		return p.errf("ORDER BY without LIMIT")
+	}
+	if *ret == nil {
+		*ret, err = p.parseReturning()
+	}
+	return err
 }
 
 func (p *parser) parseDelete() (Stmt, error) {
@@ -915,7 +1160,7 @@ func (p *parser) parseDelete() (Stmt, error) {
 	}
 	d := &Delete{}
 	var err error
-	if d.Table, err = p.ident(); err != nil {
+	if d.Table, d.Alias, err = p.parseTarget(&d.Schema); err != nil {
 		return nil, err
 	}
 	if p.acceptKw("WHERE") {
@@ -923,823 +1168,15 @@ func (p *parser) parseDelete() (Stmt, error) {
 			return nil, err
 		}
 	}
-	d.Returning, err = p.parseReturning()
-	return d, err
-}
-
-func (p *parser) parseTableRef() (TableRef, error) {
-	var tr TableRef
-	var err error
-	if p.peek().kind == tOp && p.peek().text == "(" {
-		p.next()
-		if tr.Sub, err = p.parseSelect(); err != nil {
-			return tr, err
-		}
-		if err := p.expectOp(")"); err != nil {
-			return tr, err
-		}
-		p.acceptKw("AS")
-		if tr.Alias, err = p.ident(); err != nil {
-			return tr, p.errf("a subquery in FROM needs an alias")
-		}
-		tr.Name = tr.Alias
-		return tr, nil
-	}
-	if tr.Name, err = p.ident(); err != nil {
-		return tr, err
-	}
-	if p.acceptOp("(") { // a table-valued function
-		tr.Func = true
-		if !p.acceptOp(")") {
-			if tr.Args, err = p.parseExprList(); err != nil {
-				return tr, err
-			}
-			if err := p.expectOp(")"); err != nil {
-				return tr, err
-			}
-		}
-	}
-	if p.acceptKw("AS") {
-		tr.Alias, err = p.ident()
-	} else if t := p.peek(); t.kind == tQuotedIdent || t.kind == tIdent && !reserved[strings.ToUpper(t.text)] {
-		tr.Alias, err = p.ident()
-	}
-	return tr, err
-}
-
-// isSelectStart reports whether a query follows: SELECT, or WITH and the
-// name of a common table expression.
-func (p *parser) isSelectStart() bool {
-	if p.isKw("SELECT") {
-		return true
-	}
-	t := p.peekAt(1)
-	return p.isKw("WITH") && (t.kind == tIdent || t.kind == tQuotedIdent)
-}
-
-// parseWith parses the rest of a WITH clause (after WITH):
-// [RECURSIVE] name [(columns)] AS (select), ...
-func (p *parser) parseWith() (*With, error) {
-	w := &With{}
-	// RECURSIVE is the keyword unless it is itself the table's name.
-	if p.isKw("RECURSIVE") && !p.isKwAt(1, "AS") && p.peekAt(1).text != "(" {
-		p.next()
-		w.Recursive = true
-	}
-	for {
-		var c CTE
-		var err error
-		if c.Name, err = p.ident(); err != nil {
-			return nil, err
-		}
-		for _, o := range w.CTEs {
-			if strings.EqualFold(o.Name, c.Name) {
-				return nil, p.errf("duplicate WITH table name %s", c.Name)
-			}
-		}
-		if p.peek().kind == tOp && p.peek().text == "(" {
-			if c.Columns, err = p.parseColumnList(); err != nil {
-				return nil, err
-			}
-		}
-		if err := p.expectKw("AS"); err != nil {
-			return nil, err
-		}
-		// Materialization hints are accepted and ignored.
-		if !p.acceptKw("MATERIALIZED") {
-			p.acceptKw("NOT", "MATERIALIZED")
-		}
-		if err := p.expectOp("("); err != nil {
-			return nil, err
-		}
-		if c.Select, err = p.parseSelect(); err != nil {
-			return nil, err
-		}
-		if err := p.expectOp(")"); err != nil {
-			return nil, err
-		}
-		w.CTEs = append(w.CTEs, c)
-		if !p.acceptOp(",") {
-			return w, nil
-		}
-	}
-}
-
-// parseWithStmt parses a statement that starts with a WITH clause: a
-// SELECT, INSERT, UPDATE or DELETE.
-func (p *parser) parseWithStmt() (Stmt, error) {
-	p.next()
-	w, err := p.parseWith()
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case p.isKw("SELECT"):
-		s, err := p.parseSelect()
-		if err != nil {
-			return nil, err
-		}
-		s.With = w
-		return s, nil
-	case p.acceptKw("INSERT"):
-		st, err := p.parseInsert()
-		if err != nil {
-			return nil, err
-		}
-		st.(*Insert).With = w
-		return st, nil
-	case p.acceptKw("UPDATE"):
-		st, err := p.parseUpdate()
-		if err != nil {
-			return nil, err
-		}
-		st.(*Update).With = w
-		return st, nil
-	case p.acceptKw("DELETE"):
-		st, err := p.parseDelete()
-		if err != nil {
-			return nil, err
-		}
-		st.(*Delete).With = w
-		return st, nil
-	}
-	return nil, p.errf("expected SELECT, INSERT, UPDATE or DELETE after WITH")
-}
-
-// parseSelect parses a full SELECT: an optional WITH clause, one or more
-// cores combined with set operators, then ORDER BY / LIMIT / OFFSET.
-func (p *parser) parseSelect() (*Select, error) {
-	var with *With
-	if p.isKw("WITH") {
-		p.next()
-		var err error
-		if with, err = p.parseWith(); err != nil {
-			return nil, err
-		}
-	}
-	s, err := p.parseSelectCore()
-	if err != nil {
-		return nil, err
-	}
-	s.With = with
-	for {
-		var op string
-		switch {
-		case p.acceptKw("UNION", "ALL"):
-			op = "UNION ALL"
-		case p.acceptKw("UNION"):
-			op = "UNION"
-		case p.acceptKw("INTERSECT"):
-			op = "INTERSECT"
-		case p.acceptKw("EXCEPT"):
-			op = "EXCEPT"
-		}
-		if op == "" {
-			break
-		}
-		next, err := p.parseSelectCore()
-		if err != nil {
-			return nil, err
-		}
-		s.Compound = append(s.Compound, SetOp{op, next})
-	}
-	return s, p.parseOrderLimit(s)
-}
-
-// parseSelectCore parses SELECT ... [FROM ...] [WHERE ...] [GROUP BY ...]
-// [HAVING ...].
-func (p *parser) parseSelectCore() (*Select, error) {
-	if err := p.expectKw("SELECT"); err != nil {
-		return nil, err
-	}
-	s := &Select{}
-	if p.acceptKw("DISTINCT") {
-		s.Distinct = true
-	} else {
-		p.acceptKw("ALL")
-	}
-	items, err := p.parseSelectItems()
-	if err != nil {
-		return nil, err
-	}
-	s.Items = items
-	if p.acceptKw("FROM") {
-		tr, err := p.parseTableRef()
-		if err != nil {
-			return nil, err
-		}
-		s.From = &tr
-		for {
-			var j Join
-			switch {
-			case p.acceptOp(","), p.acceptKw("CROSS", "JOIN"):
-			case p.acceptKw("JOIN"), p.acceptKw("INNER", "JOIN"):
-			case p.acceptKw("LEFT", "JOIN"), p.acceptKw("LEFT", "OUTER", "JOIN"):
-				j.Left = true
-			default:
-				goto doneJoins
-			}
-			if j.Table, err = p.parseTableRef(); err != nil {
-				return nil, err
-			}
-			if p.acceptKw("ON") {
-				if j.On, err = p.parseExpr(); err != nil {
-					return nil, err
-				}
-			} else if j.Left {
-				return nil, p.errf("LEFT JOIN requires ON")
-			}
-			s.Joins = append(s.Joins, j)
-		}
-	doneJoins:
-	}
-	if p.acceptKw("WHERE") {
-		if s.Where, err = p.parseExpr(); err != nil {
-			return nil, err
-		}
-	}
-	if p.acceptKw("GROUP", "BY") {
-		if s.GroupBy, err = p.parseExprList(); err != nil {
-			return nil, err
-		}
-	}
-	if p.acceptKw("HAVING") {
-		if s.Having, err = p.parseExpr(); err != nil {
-			return nil, err
-		}
-	}
-	return s, nil
-}
-
-func (p *parser) parseOrderLimit(s *Select) error {
-	var err error
-	if p.acceptKw("ORDER", "BY") {
-		for {
-			e, err := p.parseExpr()
-			if err != nil {
-				return err
-			}
-			oi := OrderItem{Expr: e}
-			if p.acceptKw("DESC") {
-				oi.Desc = true
-			} else {
-				p.acceptKw("ASC")
-			}
-			s.OrderBy = append(s.OrderBy, oi)
-			if !p.acceptOp(",") {
-				break
-			}
-		}
-	}
-	if p.acceptKw("LIMIT") {
-		if s.Limit, err = p.parseExpr(); err != nil {
-			return err
-		}
-		if p.acceptKw("OFFSET") {
-			if s.Offset, err = p.parseExpr(); err != nil {
-				return err
-			}
-		} else if p.acceptOp(",") { // LIMIT offset, count
-			s.Offset = s.Limit
-			if s.Limit, err = p.parseExpr(); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (p *parser) parseExprList() ([]Expr, error) {
-	var list []Expr
-	for {
-		e, err := p.parseExpr()
-		if err != nil {
-			return nil, err
-		}
-		list = append(list, e)
-		if !p.acceptOp(",") {
-			return list, nil
-		}
-	}
-}
-
-// Precedence (low -> high): OR, AND, NOT, comparison, + -, * / %, ||, unary.
-func (p *parser) parseExpr() (Expr, error) { return p.parseOr() }
-
-func (p *parser) parseOr() (Expr, error) {
-	l, err := p.parseAnd()
-	if err != nil {
-		return nil, err
-	}
-	for p.acceptKw("OR") {
-		r, err := p.parseAnd()
-		if err != nil {
-			return nil, err
-		}
-		l = &Binary{"OR", l, r}
-	}
-	return l, nil
-}
-
-func (p *parser) parseAnd() (Expr, error) {
-	l, err := p.parseNot()
-	if err != nil {
-		return nil, err
-	}
-	for p.acceptKw("AND") {
-		r, err := p.parseNot()
-		if err != nil {
-			return nil, err
-		}
-		l = &Binary{"AND", l, r}
-	}
-	return l, nil
-}
-
-func (p *parser) parseNot() (Expr, error) {
-	if p.acceptKw("NOT") {
-		x, err := p.parseNot()
-		if err != nil {
-			return nil, err
-		}
-		return &Unary{"NOT", x}, nil
-	}
-	return p.parseComparison()
-}
-
-func (p *parser) parseComparison() (Expr, error) {
-	l, err := p.parseAdditive()
-	if err != nil {
-		return nil, err
-	}
-	for {
-		t := p.peek()
-		if t.kind == tOp {
-			switch t.text {
-			case "=", "!=", "<", "<=", ">", ">=":
-				p.next()
-				r, err := p.parseAdditive()
-				if err != nil {
-					return nil, err
-				}
-				l = &Binary{t.text, l, r}
-				continue
-			}
-		}
-		if p.acceptKw("IS") {
-			not := p.acceptKw("NOT")
-			if err := p.expectKw("NULL"); err != nil {
-				return nil, err
-			}
-			l = &IsNull{l, not}
-			continue
-		}
-		if p.acceptKw("ISNULL") {
-			l = &IsNull{l, false}
-			continue
-		}
-		if p.acceptKw("NOTNULL") {
-			l = &IsNull{l, true}
-			continue
-		}
-		not := false
-		if p.isKw("NOT") && (p.isKwAt(1, "IN") || p.isKwAt(1, "LIKE") || p.isKwAt(1, "BETWEEN")) {
-			p.next()
-			not = true
-		}
-		switch {
-		case p.acceptKw("IN"):
-			if err := p.expectOp("("); err != nil {
-				return nil, err
-			}
-			if p.isSelectStart() {
-				sub, err := p.parseSelect()
-				if err != nil {
-					return nil, err
-				}
-				if err := p.expectOp(")"); err != nil {
-					return nil, err
-				}
-				l = &In{X: l, Sub: sub, Not: not}
-				continue
-			}
-			list, err := p.parseExprList()
-			if err != nil {
-				return nil, err
-			}
-			if err := p.expectOp(")"); err != nil {
-				return nil, err
-			}
-			l = &In{X: l, List: list, Not: not}
-		case p.acceptKw("LIKE"):
-			r, err := p.parseAdditive()
-			if err != nil {
-				return nil, err
-			}
-			l = &Like{l, r, not}
-		case p.acceptKw("BETWEEN"):
-			lo, err := p.parseAdditive()
-			if err != nil {
-				return nil, err
-			}
-			if err := p.expectKw("AND"); err != nil {
-				return nil, err
-			}
-			hi, err := p.parseAdditive()
-			if err != nil {
-				return nil, err
-			}
-			l = &Between{l, lo, hi, not}
-		default:
-			return l, nil
-		}
-	}
-}
-
-func (p *parser) parseAdditive() (Expr, error) {
-	l, err := p.parseMultiplicative()
-	if err != nil {
-		return nil, err
-	}
-	for {
-		t := p.peek()
-		if t.kind != tOp || (t.text != "+" && t.text != "-") {
-			return l, nil
-		}
-		p.next()
-		r, err := p.parseMultiplicative()
-		if err != nil {
-			return nil, err
-		}
-		l = &Binary{t.text, l, r}
-	}
-}
-
-func (p *parser) parseMultiplicative() (Expr, error) {
-	l, err := p.parseConcat()
-	if err != nil {
-		return nil, err
-	}
-	for {
-		t := p.peek()
-		if t.kind != tOp || (t.text != "*" && t.text != "/" && t.text != "%") {
-			return l, nil
-		}
-		p.next()
-		r, err := p.parseConcat()
-		if err != nil {
-			return nil, err
-		}
-		l = &Binary{t.text, l, r}
-	}
-}
-
-func (p *parser) parseConcat() (Expr, error) {
-	l, err := p.parseUnary()
-	if err != nil {
-		return nil, err
-	}
-	for {
-		var op string
-		switch {
-		case p.acceptOp("||"):
-			op = "||"
-		case p.acceptOp("->"):
-			op = "->"
-		case p.acceptOp("->>"):
-			op = "->>"
-		default:
-			return l, nil
-		}
-		r, err := p.parseUnary()
-		if err != nil {
-			return nil, err
-		}
-		l = &Binary{op, l, r}
-	}
-}
-
-func (p *parser) parseUnary() (Expr, error) {
-	if p.acceptOp("-") {
-		parse := p.parseUnary
-		if p.peek().kind == tNumber {
-			parse = p.parsePrimary
-		}
-		x, err := parse()
-		if err != nil {
-			return nil, err
-		}
-		// Fold negative numeric literals so that -9223372036854775808 works.
-		if lit, ok := x.(*Literal); ok {
-			switch v := lit.Value.(type) {
-			case int64:
-				return &Literal{-v}, nil
-			case float64:
-				return &Literal{-v}, nil
-			case uint64:
-				if v == 1<<63 {
-					return &Literal{int64(-1 << 63)}, nil
-				}
-			}
-		}
-		return &Unary{"-", x}, nil
-	}
-	if p.acceptOp("+") {
-		return p.parseUnary()
-	}
-	x, err := p.parsePrimary()
-	if err != nil {
-		return nil, err
-	}
-	if lit, ok := x.(*Literal); ok {
-		if _, big := lit.Value.(uint64); big {
-			return nil, p.errf("integer literal out of range")
-		}
-	}
-	for p.acceptKw("COLLATE") {
-		name, err := p.collationName()
-		if err != nil {
-			return nil, err
-		}
-		x = &Collate{X: x, Name: name}
-	}
-	return x, nil
-}
-
-// collationName parses a collation: NOCASE, RTRIM or BINARY.
-func (p *parser) collationName() (string, error) {
-	t := p.next()
-	name := strings.ToUpper(t.text)
-	switch name {
-	case "NOCASE", "RTRIM", "BINARY":
-		return name, nil
-	}
-	return "", &SyntaxError{t.pos, "unknown collation " + t.text + " (use NOCASE, RTRIM or BINARY)"}
-}
-
-func (p *parser) parsePrimary() (Expr, error) {
-	t := p.peek()
-	switch t.kind {
-	case tNumber:
-		p.next()
-		if !strings.ContainsAny(t.text, ".eE") {
-			if i, err := strconv.ParseInt(t.text, 10, 64); err == nil {
-				return &Literal{i}, nil
-			}
-			if u, err := strconv.ParseUint(t.text, 10, 64); err == nil && u == 1<<63 {
-				return &Literal{u}, nil // only valid after unary minus
-			}
-		}
-		f, err := strconv.ParseFloat(t.text, 64)
-		if err != nil {
-			return nil, &SyntaxError{t.pos, "invalid number " + t.text}
-		}
-		return &Literal{f}, nil
-	case tString:
-		p.next()
-		return &Literal{t.text}, nil
-	case tBlob:
-		p.next()
-		b, _ := hex.DecodeString(t.text)
-		return &Literal{b}, nil
-	case tParam:
-		p.next()
-		return p.param(t)
-	case tOp:
-		if t.text == "(" {
-			p.next()
-			if p.isSelectStart() {
-				sub, err := p.parseSelect()
-				if err != nil {
-					return nil, err
-				}
-				return &Subquery{sub}, p.expectOp(")")
-			}
-			e, err := p.parseExpr()
-			if err != nil {
-				return nil, err
-			}
-			return e, p.expectOp(")")
-		}
-	case tQuotedIdent:
-		p.next()
-		return p.columnRest(t.text)
-	case tIdent:
-		up := strings.ToUpper(t.text)
-		switch up {
-		case "NULL":
-			p.next()
-			return &Literal{nil}, nil
-		case "TRUE":
-			p.next()
-			return &Literal{int64(1)}, nil
-		case "FALSE":
-			p.next()
-			return &Literal{int64(0)}, nil
-		case "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME":
-			p.next()
-			return &Func{Name: up}, nil
-		case "CASE":
-			p.next()
-			return p.parseCase()
-		case "EXISTS":
-			p.next()
-			if err := p.expectOp("("); err != nil {
-				return nil, err
-			}
-			sub, err := p.parseSelect()
-			if err != nil {
-				return nil, err
-			}
-			return &Exists{Select: sub}, p.expectOp(")")
-		case "CAST":
-			p.next()
-			if err := p.expectOp("("); err != nil {
-				return nil, err
-			}
-			e, err := p.parseExpr()
-			if err != nil {
-				return nil, err
-			}
-			if err := p.expectKw("AS"); err != nil {
-				return nil, err
-			}
-			var typ []string
-			for p.peek().kind == tIdent {
-				typ = append(typ, p.next().text)
-			}
-			name := strings.Join(typ, " ")
-			if p.acceptOp("(") { // type arguments: DECIMAL(10,2), VARCHAR(20)
-				var args []string
-				for !p.acceptOp(")") && p.peek().kind != tEOF {
-					args = append(args, p.next().text)
-				}
-				name += "(" + strings.Join(args, "") + ")"
-			}
-			if err := p.expectOp(")"); err != nil {
-				return nil, err
-			}
-			return &Func{Name: "CAST", Args: []Expr{e, &Literal{name}}}, nil
-		}
-		if reserved[up] {
-			return nil, p.errf("unexpected keyword")
-		}
-		p.next()
-		if p.acceptOp("(") {
-			f := &Func{Name: up}
-			if p.acceptOp("*") {
-				f.Star = true
-			} else if !p.acceptOp(")") {
-				f.Distinct = p.acceptKw("DISTINCT")
-				args, err := p.parseExprList()
-				if err != nil {
-					return nil, err
-				}
-				f.Args = args
-			} else {
-				return f, p.parseOver(f)
-			}
-			if err := p.expectOp(")"); err != nil {
-				return nil, err
-			}
-			return f, p.parseOver(f)
-		}
-		return p.columnRest(t.text)
-	}
-	return nil, p.errf("expected expression")
-}
-
-// parseOver parses an optional OVER (PARTITION BY ... ORDER BY ... frame)
-// after a function call.
-func (p *parser) parseOver(f *Func) error {
-	if !p.acceptKw("OVER") {
-		return nil
-	}
-	if err := p.expectOp("("); err != nil {
-		return err
-	}
-	w := &Window{}
-	var err error
-	if p.acceptKw("PARTITION", "BY") {
-		if w.PartitionBy, err = p.parseExprList(); err != nil {
-			return err
-		}
-	}
-	if p.acceptKw("ORDER", "BY") {
-		for {
-			e, err := p.parseExpr()
-			if err != nil {
-				return err
-			}
-			oi := OrderItem{Expr: e}
-			if p.acceptKw("DESC") {
-				oi.Desc = true
-			} else {
-				p.acceptKw("ASC")
-			}
-			w.OrderBy = append(w.OrderBy, oi)
-			if !p.acceptOp(",") {
-				break
-			}
-		}
-	}
-	if rows, rng := p.isKw("ROWS"), p.isKw("RANGE"); rows || rng {
-		p.next()
-		fr := &Frame{Rows: rows}
-		if p.acceptKw("BETWEEN") {
-			if fr.Start, err = p.parseFrameBound(); err != nil {
-				return err
-			}
-			if err := p.expectKw("AND"); err != nil {
-				return err
-			}
-			if fr.End, err = p.parseFrameBound(); err != nil {
-				return err
-			}
-		} else {
-			if fr.Start, err = p.parseFrameBound(); err != nil {
-				return err
-			}
-			fr.End = FrameBound{Kind: CurrentRow}
-		}
-		if fr.Start.Kind == UnboundedFollowing || fr.End.Kind == UnboundedPreceding || fr.Start.Kind > fr.End.Kind {
-			return p.errf("invalid window frame")
-		}
-		w.Frame = fr
-	}
-	f.Over = w
-	return p.expectOp(")")
-}
-
-func (p *parser) parseFrameBound() (FrameBound, error) {
-	switch {
-	case p.acceptKw("UNBOUNDED", "PRECEDING"):
-		return FrameBound{Kind: UnboundedPreceding}, nil
-	case p.acceptKw("UNBOUNDED", "FOLLOWING"):
-		return FrameBound{Kind: UnboundedFollowing}, nil
-	case p.acceptKw("CURRENT", "ROW"):
-		return FrameBound{Kind: CurrentRow}, nil
-	}
-	n, err := p.parseAdditive()
-	if err != nil {
-		return FrameBound{}, err
-	}
-	switch {
-	case p.acceptKw("PRECEDING"):
-		return FrameBound{Kind: Preceding, N: n}, nil
-	case p.acceptKw("FOLLOWING"):
-		return FrameBound{Kind: Following, N: n}, nil
-	}
-	return FrameBound{}, p.errf("expected PRECEDING or FOLLOWING")
-}
-
-func (p *parser) columnRest(first string) (Expr, error) {
-	if p.acceptOp(".") {
-		name, err := p.ident()
-		if err != nil {
-			return nil, err
-		}
-		return &ColumnRef{Table: first, Name: name}, nil
-	}
-	return &ColumnRef{Name: first}, nil
-}
-
-func (p *parser) parseCase() (Expr, error) {
-	c := &Case{}
-	var err error
-	if !p.isKw("WHEN") {
-		if c.Operand, err = p.parseExpr(); err != nil {
-			return nil, err
-		}
-	}
-	for p.acceptKw("WHEN") {
-		var w When
-		if w.Cond, err = p.parseExpr(); err != nil {
-			return nil, err
-		}
-		if err := p.expectKw("THEN"); err != nil {
-			return nil, err
-		}
-		if w.Result, err = p.parseExpr(); err != nil {
-			return nil, err
-		}
-		c.Whens = append(c.Whens, w)
-	}
-	if len(c.Whens) == 0 {
-		return nil, p.errf("CASE requires WHEN")
-	}
-	if p.acceptKw("ELSE") {
-		if c.Else, err = p.parseExpr(); err != nil {
-			return nil, err
-		}
-	}
-	return c, p.expectKw("END")
+	return d, p.parseDMLTail(&d.Returning, &d.OrderBy, &d.Limit, &d.Offset)
 }
 
 // parseTrigger parses the rest of CREATE TRIGGER (start: offset of CREATE).
-func (p *parser) parseTrigger(start int) (Stmt, error) {
-	ct := &CreateTrigger{IfNotExists: p.acceptKw("IF", "NOT", "EXISTS"), Timing: "BEFORE"}
+func (p *parser) parseTrigger(temp bool) (Stmt, error) {
+	ct := &CreateTrigger{Temp: temp, IfNotExists: p.acceptKw("IF", "NOT", "EXISTS"), Timing: "BEFORE"}
 	var err error
+	ct.Schema = p.schema()
+	start := p.peek().pos
 	if ct.Name, err = p.ident(); err != nil {
 		return nil, err
 	}
@@ -1748,7 +1185,7 @@ func (p *parser) parseTrigger(start int) (Stmt, error) {
 	case p.acceptKw("AFTER"):
 		ct.Timing = "AFTER"
 	case p.acceptKw("INSTEAD", "OF"):
-		return nil, p.errf("INSTEAD OF triggers are not supported")
+		ct.Timing = "INSTEAD OF"
 	}
 	switch {
 	case p.acceptKw("INSERT"):
@@ -1775,6 +1212,8 @@ func (p *parser) parseTrigger(start int) (Stmt, error) {
 	if err := p.expectKw("ON"); err != nil {
 		return nil, err
 	}
+	ct.TableSchema = p.schema()
+	ct.TablePos = p.peek().pos - start + len("CREATE TRIGGER ")
 	if ct.Table, err = p.ident(); err != nil {
 		return nil, err
 	}
@@ -1792,7 +1231,7 @@ func (p *parser) parseTrigger(start int) (Stmt, error) {
 		}
 		if p.isKw("END") {
 			end := p.next()
-			ct.SQL = strings.TrimSpace(p.src[start : end.pos+len(end.text)])
+			ct.SQL = "CREATE TRIGGER " + strings.TrimSpace(p.src[start:end.pos+len(end.text)])
 			break
 		}
 		if p.peek().kind == tEOF {

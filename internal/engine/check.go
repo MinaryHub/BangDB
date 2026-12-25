@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/knoxxr/bangdb/internal/btree"
+	"github.com/knoxxr/bangdb/internal/sql"
 	"github.com/knoxxr/bangdb/internal/store"
 	"github.com/knoxxr/bangdb/internal/value"
 )
@@ -26,7 +27,7 @@ import (
 // It does not block readers or writers.
 func (db *DB) IntegrityCheck(ctx context.Context) ([]string, error) {
 	var problems []string
-	_, err := db.read(ctx, func(x *execCtx) (Result, error) {
+	_, err := db.read(ctx, nil, func(x *execCtx) (Result, error) {
 		problems = x.integrityCheck()
 		return Result{}, x.ctx.Err()
 	}, nil)
@@ -34,6 +35,20 @@ func (db *DB) IntegrityCheck(ctx context.Context) ([]string, error) {
 }
 
 func (x *execCtx) integrityCheck() []string {
+	problems := x.checkPart()
+	if x.tv != nil {
+		y := *x
+		temp := x.cat.part(true)
+		y.v, y.cat, y.lastTable = x.tv, &Catalog{schema: temp, temp: temp}, nil
+		for _, p := range y.checkPart() {
+			problems = append(problems, "temp: "+p)
+		}
+	}
+	return problems
+}
+
+// checkPart checks the pages of x.v and the objects of x.cat.
+func (x *execCtx) checkPart() []string {
 	var problems []string
 	add := func(format string, args ...any) {
 		if len(problems) < 500 {
@@ -91,6 +106,9 @@ func (x *execCtx) integrityCheck() []string {
 		}
 		if !structure("table "+t.Name, t.Root) {
 			continue // row and index checks would only repeat the damage
+		}
+		for _, k := range t.lostKeys() {
+			add("table %s: the UNIQUE or PRIMARY KEY constraint on (%s) is not enforced, because an older version made the table without its index (REINDEX %s adds it)", t.Name, strings.Join(k, ", "), sql.QuoteIdent(t.Name))
 		}
 		rows := x.checkRows(t, add)
 		for _, ix := range t.indexes {
@@ -153,7 +171,7 @@ func (x *execCtx) checkRows(t *Table, add func(string, ...any)) int {
 			add("table %s row %d: primary key column holds %v", t.Name, rowid, row[t.RowidCol])
 		}
 		if len(t.ForeignKeys) > 0 {
-			if err := x.checkParents(t, padRow(t, row), nil); err != nil {
+			if err := x.checkRowParents(t, padRow(t, row)); err != nil {
 				add("table %s row %d: %v", t.Name, rowid, err)
 			}
 		}
@@ -193,6 +211,9 @@ func (x *execCtx) checkRows(t *Table, add func(string, ...any)) int {
 
 // checkIndex verifies that ix has exactly one correct entry per row.
 func (x *execCtx) checkIndex(t *Table, ix *Index, rows int, add func(string, ...any)) {
+	if ix.stale {
+		return // its entries follow the rules of an older version
+	}
 	entries := 0
 	var prevVal []byte
 	c := x.index(ix).Seek(nil)

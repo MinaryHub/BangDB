@@ -84,11 +84,11 @@ func TestWindowErrors(t *testing.T) {
 		"SELECT team FROM s GROUP BY team HAVING rank() OVER (ORDER BY team) = 1": "misuse of window function",
 		"SELECT row_number() FROM s":                                              "requires an OVER clause",
 		"SELECT abs(pts) OVER () FROM s":                                          "not a window function",
-		"SELECT sum(pts) OVER (ORDER BY id RANGE 1 PRECEDING) FROM s":             "not supported",
+		"SELECT sum(pts) OVER (RANGE 1 PRECEDING) FROM s":                         "ORDER BY",
 		"SELECT sum(pts) OVER (ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM s":  "invalid window frame",
 		"SELECT ntile(0) OVER () FROM s":                                          "positive integer",
 		"SELECT sum(row_number() OVER ()) OVER () FROM s":                         "misuse of window function",
-		"SELECT id, first_value(name) OVER w FROM s":                              "", // named windows are not supported
+		"SELECT id, first_value(name) OVER w FROM s":                              "no such window",
 	} {
 		rows, err := db.Query(q)
 		if err == nil {

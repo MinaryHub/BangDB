@@ -122,6 +122,19 @@ func TestHTTPAPI(t *testing.T) {
 	if code != 200 || js(out["results"]) != `[{"lastInsertId":3,"rowsAffected":1},{"lastInsertId":0,"rowsAffected":2},{"columns":["COUNT(*)"],"lastInsertId":0,"rows":[[3]],"rowsAffected":0}]` {
 		t.Fatalf("batch: %d %s", code, js(out))
 	}
+	// Every request is a session of its own: its TEMP tables hide nothing
+	// from the next one.
+	code, out = call(t, srv, "POST", "/exec", "tok", `{"sql": "CREATE TEMP TABLE t AS SELECT 'temp' name; SELECT name FROM t"}`)
+	if code != 200 || js(out["rows"]) != `[["temp"]]` {
+		t.Fatalf("TEMP table: %d %s", code, js(out))
+	}
+	code, out = call(t, srv, "POST", "/batch", "tok", `{"statements": [{"sql": "CREATE TEMP TABLE t (x)"}, {"sql": "SELECT count(*) FROM t"}]}`)
+	if code != 200 || !strings.Contains(js(out), "[[0]]") {
+		t.Fatalf("TEMP table in a batch: %d %s", code, js(out))
+	}
+	if code, out = call(t, srv, "POST", "/query", "tok", `{"sql": "SELECT count(*) FROM t"}`); code != 200 || js(out["rows"]) != `[[3]]` {
+		t.Fatalf("after TEMP tables: %d %s", code, js(out))
+	}
 	if code, out := call(t, srv, "GET", "/stats", "tok", ""); code != 200 || out["TxCommits"] == nil {
 		t.Fatalf("stats: %d %v", code, out)
 	}

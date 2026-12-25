@@ -1,9 +1,10 @@
 package engine
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -17,15 +18,29 @@ import (
 type env struct {
 	row  []any // combined row of all tables in scope
 	aggs []any // aggregate results for the current group
-	wins []any // window function results for the current row
-	args []any // bound parameters
-	buf  [8]any
+	// group holds the key values of a group of ROLLUP, CUBE or GROUPING SETS.
+	group *groupKeys
+	wins  []any // window function results for the current row
+	args  []any // bound parameters
+	x     *execCtx
+	buf   [8]any
+}
+
+// now is the time of the statement: the same for all of its rows.
+func (e *env) now() time.Time {
+	if e.x == nil || e.x.clock == nil {
+		return time.Now().UTC()
+	}
+	if e.x.clock.IsZero() {
+		*e.x.clock = time.Now().UTC()
+	}
+	return *e.x.clock
 }
 
 // newEnv returns an env with a row of n slots (allocated together with it
 // when small).
-func newEnv(n int, args []any) *env {
-	e := &env{args: args}
+func (x *execCtx) newEnv(n int) *env {
+	e := &env{args: x.args, x: x}
 	if n <= len(e.buf) {
 		e.row = e.buf[:n:n]
 	} else {
@@ -39,9 +54,12 @@ type evalFn func(e *env) (any, error)
 type scopeCol struct {
 	table  string // alias (or table name), lower-case
 	name   string
-	level  int // position of the table in the FROM list
-	hidden bool
-	coll   string // collation of the column (NOCASE, RTRIM or "")
+	level  int        // position of the table in the FROM list
+	hidden bool       // only found if no other column has the name (rowid)
+	merged bool       // the right column of USING: only found with its table's name
+	coll   string     // collation of the column (NOCASE, RTRIM or "")
+	rowid  bool       // the row id or its INTEGER PRIMARY KEY column
+	typ    value.Type // its type, which decides how comparisons convert the other side
 }
 
 // scope maps column references to positions in env.row. outer links to
@@ -50,6 +68,137 @@ type scope struct {
 	cols  []scopeCol
 	outer *outerCtx
 	used  []bool // columns referenced by the query (see coveringIndexes)
+	// merged maps a USING column of RIGHT and FULL JOINs (the one that is
+	// found without a table's name) to the columns it then stands for: its
+	// value is the first that is not NULL.
+	merged map[int][]int
+}
+
+func (s *scope) merge(i int, slots []int) {
+	if s.merged == nil {
+		s.merged = map[int][]int{}
+	}
+	s.merged[i] = slots
+}
+
+// mergedSlots returns the columns that column i stands for where it is
+// named without its table.
+func (s *scope) mergedSlots(i int) []int {
+	if slots := s.merged[i]; slots != nil {
+		return slots
+	}
+	return []int{i}
+}
+
+// markUsed notes that the query refers to the columns.
+func (s *scope) markUsed(slots ...int) {
+	if len(s.used) != len(s.cols) {
+		s.used = append(s.used, make([]bool, len(s.cols)-len(s.used))...)
+	}
+	for _, i := range slots {
+		s.used[i] = true
+	}
+}
+
+// levelUsed runs fn and returns the last level with a column that the
+// expressions it compiles refer to, in subqueries too, or -1.
+func (s *scope) levelUsed(fn func() error) (int, error) {
+	before := s.used
+	s.used = nil
+	err := fn()
+	used := s.used
+	s.used = before
+	lvl := -1
+	for slot, u := range used {
+		if u {
+			s.markUsed(slot)
+			lvl = max(lvl, s.cols[slot].level)
+		}
+	}
+	return lvl, err
+}
+
+// slotRef refers to columns by their positions, for the conditions of USING:
+// their tables may have no name. The value is the first that is not NULL.
+func slotRef(slots ...int) *sql.ColumnRef {
+	b := []byte{0}
+	for _, i := range slots {
+		b = binary.AppendUvarint(b, uint64(i))
+	}
+	return &sql.ColumnRef{Name: string(b)}
+}
+
+// slotsOf returns the positions in the name of a slotRef, or nil.
+func slotsOf(name string) []int {
+	if name == "" || name[0] != 0 {
+		return nil
+	}
+	var slots []int
+	for b := []byte(name[1:]); len(b) > 0; {
+		i, n := binary.Uvarint(b)
+		slots, b = append(slots, int(i)), b[n:]
+	}
+	return slots
+}
+
+// slotsFor returns the columns whose values a reference depends on: several
+// for a USING column of RIGHT and FULL JOINs.
+func (s *scope) slotsFor(ref *sql.ColumnRef) ([]int, error) {
+	if slots := slotsOf(ref.Name); slots != nil {
+		return slots, nil
+	}
+	i, err := s.resolve(ref.Table, ref.Name)
+	if err != nil {
+		return nil, err
+	}
+	if ref.Table == "" {
+		return s.mergedSlots(i), nil
+	}
+	return []int{i}, nil
+}
+
+// column returns the column that a reference is, or -1 if it is none of the
+// query's or stands for the first value of several.
+func (s *scope) column(ref *sql.ColumnRef) int {
+	if slots, err := s.slotsFor(ref); err == nil && len(slots) == 1 {
+		return slots[0]
+	}
+	return -1
+}
+
+// read returns the evaluator of a column reference; row yields the row it
+// reads from.
+func (s *scope) read(tbl, name string, row func(e *env) ([]any, error)) (evalFn, error) {
+	i, err := s.resolve(tbl, name)
+	if err != nil {
+		return nil, err
+	}
+	slots := slotsOf(name)
+	if slots == nil && tbl == "" {
+		slots = s.merged[i]
+	}
+	if slots != nil {
+		s.markUsed(slots...)
+		return func(e *env) (any, error) {
+			r, err := row(e)
+			if err != nil {
+				return nil, err
+			}
+			for _, i := range slots {
+				if r[i] != nil {
+					return r[i], nil
+				}
+			}
+			return nil, nil
+		}, nil
+	}
+	return func(e *env) (any, error) {
+		r, err := row(e)
+		if err != nil {
+			return nil, err
+		}
+		return r[i], nil
+	}, nil
 }
 
 // outerCtx is the enclosing query of a subquery: its scope, and the row it
@@ -58,22 +207,57 @@ type outerCtx struct {
 	sc   *scope
 	cur  *env
 	used bool // the subquery references this scope (it is correlated)
+	// c compiles expressions at the place of the subquery (nil: a trigger).
+	c    *compiler
+	aggs map[*sql.Func]evalFn // aggregates of this query inside the subquery
+}
+
+// mark notes that a subquery of scope s refers to the enclosing query o.
+func (s *scope) markOuter(o *outerCtx) {
+	for q := s.outer; q != nil; q = q.sc.outer {
+		q.used = true
+		if q == o {
+			return
+		}
+	}
 }
 
 // resolveOuter finds a column in the enclosing queries and returns an
 // evaluator reading it from the outer row being processed.
 func (s *scope) resolveOuter(tbl, name string) (evalFn, bool) {
-	var chain []*outerCtx
 	for o := s.outer; o != nil && o.sc != nil; o = o.sc.outer {
-		chain = append(chain, o)
-		if i, err := o.sc.resolve(tbl, name); err == nil {
-			for _, c := range chain {
-				c.used = true
+		o := o
+		f, err := o.sc.read(tbl, name, func(*env) ([]any, error) {
+			if o.cur == nil {
+				return nil, errOuterRow
 			}
-			return func(*env) (any, error) { return o.cur.row[i], nil }, true
+			return o.cur.row, nil
+		})
+		if err != nil && tbl == "" && o.c != nil {
+			if alias, ok := o.c.aliases[strings.ToLower(name)]; ok {
+				at := *o.c
+				at.aliases = nil
+				if f, err = at.compile(alias); err == nil {
+					f = o.eval(f)
+				}
+			}
+		}
+		if err == nil {
+			s.markOuter(o)
+			return f, true
 		}
 	}
 	return nil, false
+}
+
+// eval evaluates f, compiled in the enclosing query, for its current row.
+func (o *outerCtx) eval(f evalFn) evalFn {
+	return func(*env) (any, error) {
+		if o.cur == nil {
+			return nil, errOuterRow
+		}
+		return f(o.cur)
+	}
 }
 
 // isOuter reports whether a column reference belongs to an enclosing query.
@@ -82,16 +266,38 @@ func (s *scope) isOuter(tbl, name string) bool {
 		if _, err := o.sc.resolve(tbl, name); err == nil {
 			return true
 		}
+		if tbl == "" && o.c != nil && o.c.aliases[strings.ToLower(name)] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// has reports whether there is a column with exactly this name.
+func (s *scope) has(tbl, name string) bool {
+	for _, c := range s.cols {
+		if c.name == name && (tbl == "" || c.table == tbl) {
+			return true
+		}
 	}
 	return false
 }
 
 func (s *scope) resolve(tbl, name string) (int, error) {
+	if slots := slotsOf(name); slots != nil {
+		s.markUsed(slots...)
+		return slots[0], nil
+	}
 	tbl, name = strings.ToLower(tbl), strings.ToLower(name)
 	found := -1
+	if name == "_rowid_" || name == "oid" { // other names of the rowid
+		if !s.has(tbl, name) {
+			name = "rowid"
+		}
+	}
 	for pass := 0; pass < 2 && found < 0; pass++ {
 		for i, c := range s.cols {
-			if c.hidden != (pass == 1) || c.name != name || (tbl != "" && c.table != tbl) {
+			if c.hidden != (pass == 1) || c.name != name || (tbl != "" && c.table != tbl) || c.merged && tbl == "" {
 				continue
 			}
 			if found >= 0 {
@@ -106,46 +312,31 @@ func (s *scope) resolve(tbl, name string) (int, error) {
 		}
 		return 0, fmt.Errorf("bangdb: no such column: %s", name)
 	}
-	if len(s.used) != len(s.cols) {
-		s.used = make([]bool, len(s.cols))
-	}
-	s.used[found] = true
+	s.markUsed(found)
 	return found, nil
 }
 
-// aggSpec is one aggregate call found while compiling a grouped query.
-type aggSpec struct {
-	name     string
-	arg      evalFn // nil for COUNT(*)
-	distinct bool
-}
-
 type compiler struct {
-	x        *execCtx // needed to plan subqueries; nil where they are not allowed
-	sc       *scope
-	allowAgg bool
-	aggs     *[]*aggSpec
-	wins     *[]*winSpec         // nil where window functions are not allowed
-	aliases  map[string]sql.Expr // SELECT aliases usable in HAVING / ORDER BY
-}
-
-var aggregateFuncs = map[string]bool{"COUNT": true, "SUM": true, "AVG": true, "MIN": true, "MAX": true, "TOTAL": true, "GROUP_CONCAT": true,
-	"JSON_GROUP_ARRAY": true, "JSON_GROUP_OBJECT": true}
-
-func isAggregateCall(f *sql.Func) bool {
-	if !aggregateFuncs[f.Name] || f.Over != nil {
-		return false
-	}
-	// min(a, b) / max(a, b) are scalar functions.
-	return !((f.Name == "MIN" || f.Name == "MAX") && len(f.Args) > 1)
+	x       *execCtx // needed to plan subqueries; nil where they are not allowed
+	sc      *scope
+	aggs    *[]*aggSpec         // nil where aggregate functions are not allowed
+	group   *grouping           // the GROUP BY clause, in expressions computed for its groups
+	wins    *[]*winSpec         // nil where window functions are not allowed
+	aliases map[string]sql.Expr // SELECT aliases usable in WHERE / HAVING / ORDER BY
 }
 
 // hasAggregate reports whether e contains an aggregate call.
-func hasAggregate(e sql.Expr) bool {
+func hasAggregate(e sql.Expr) bool { return (*execCtx)(nil).hasAggregate(e) }
+
+// hasAggregate also knows the application's aggregate functions.
+func (x *execCtx) hasAggregate(e sql.Expr) bool {
 	found := false
-	walk(e, func(x sql.Expr) {
-		if f, ok := x.(*sql.Func); ok && isAggregateCall(f) {
-			found = true
+	walk(e, func(n sql.Expr) {
+		if f, ok := n.(*sql.Func); ok && !found {
+			found = isAggregateCall(f)
+			if !found && f.Over == nil && x != nil && x.funcs != nil {
+				_, found = x.funcs.aggregate(f.Name)
+			}
 		}
 	})
 	return found
@@ -176,16 +367,31 @@ func walk(e sql.Expr, fn func(sql.Expr)) {
 	case *sql.Like:
 		walk(x.X, fn)
 		walk(x.Pattern, fn)
+		walk(x.Escape, fn)
+	case *sql.IsTrue:
+		walk(x.X, fn)
+	case *sql.Row:
+		for _, a := range x.Items {
+			walk(a, fn)
+		}
 	case *sql.Func:
 		for _, a := range x.Args {
 			walk(a, fn)
 		}
+		for _, o := range x.OrderBy {
+			walk(o.Expr, fn)
+		}
+		walk(x.Filter, fn)
 		if x.Over != nil {
 			for _, p := range x.Over.PartitionBy {
 				walk(p, fn)
 			}
 			for _, o := range x.Over.OrderBy {
 				walk(o.Expr, fn)
+			}
+			if f := x.Over.Frame; f != nil {
+				walk(f.Start.N, fn)
+				walk(f.End.N, fn)
 			}
 		}
 	case *sql.Collate:
@@ -201,6 +407,9 @@ func walk(e sql.Expr, fn func(sql.Expr)) {
 }
 
 func (c *compiler) compile(e sql.Expr) (evalFn, error) {
+	if f := c.group.key(e); f != nil {
+		return f, nil
+	}
 	switch x := e.(type) {
 	case *sql.Literal:
 		v := x.Value
@@ -230,6 +439,9 @@ func (c *compiler) compile(e sql.Expr) (evalFn, error) {
 			}
 			return nil, err
 		}
+		if x.Table == "" && (c.sc.merged != nil || slotsOf(x.Name) != nil) {
+			return c.sc.read("", x.Name, func(e *env) ([]any, error) { return e.row, nil })
+		}
 		return func(e *env) (any, error) { return e.row[i], nil }, nil
 	case *sql.Unary:
 		inner, err := c.compile(x.X)
@@ -237,6 +449,15 @@ func (c *compiler) compile(e sql.Expr) (evalFn, error) {
 			return nil, err
 		}
 		switch x.Op {
+		case "~":
+			return func(e *env) (any, error) {
+				v, err := inner(e)
+				if err != nil || v == nil {
+					return nil, err
+				}
+				n, err := toInteger(v)
+				return ^n, err
+			}, nil
 		case "NOT":
 			return func(e *env) (any, error) {
 				v, err := inner(e)
@@ -271,90 +492,40 @@ func (c *compiler) compile(e sql.Expr) (evalFn, error) {
 			}
 			return boolVal((v == nil) != not), nil
 		}, nil
-	case *sql.In:
-		if x.Sub != nil {
-			return c.compileInSubquery(x)
-		}
-		lhs, err := c.compile(x.X)
+	case *sql.IsTrue:
+		inner, err := c.compile(x.X)
 		if err != nil {
 			return nil, err
 		}
-		list, err := c.compileList(x.List)
-		if err != nil {
-			return nil, err
-		}
-		if coll := c.collationOf(x.X); coll != "" {
-			lhs = withCollation(lhs, coll)
-			for i := range list {
-				list[i] = withCollation(list[i], coll)
-			}
-		}
-		not := x.Not
+		want, not := x.Want, x.Not
 		return func(e *env) (any, error) {
-			v, err := lhs(e)
-			if err != nil || v == nil {
-				return nil, err
-			}
-			sawNull := false
-			for _, f := range list {
-				w, err := f(e)
-				if err != nil {
-					return nil, err
-				}
-				if w == nil {
-					sawNull = true
-				} else if value.Compare(v, w) == 0 {
-					return boolVal(!not), nil
-				}
-			}
-			if sawNull {
-				return nil, nil
-			}
-			return boolVal(not), nil
-		}, nil
-	case *sql.Between:
-		return c.compile(betweenAsAnd(x))
-	case *sql.Collate:
-		return c.compile(x.X) // collations only matter where values are compared
-	case *sql.Subquery:
-		return c.compileScalarSubquery(x.Select)
-	case *sql.Exists:
-		return c.compileExists(x)
-	case *sql.Like:
-		lhs, err := c.compile(x.X)
-		if err != nil {
-			return nil, err
-		}
-		pat, err := c.compile(x.Pattern)
-		if err != nil {
-			return nil, err
-		}
-		not := x.Not
-		return func(e *env) (any, error) {
-			v, err := lhs(e)
+			v, err := inner(e)
 			if err != nil {
 				return nil, err
 			}
-			p, err := pat(e)
-			if err != nil || v == nil || p == nil {
-				return nil, err
-			}
-			return boolVal(likeMatch(value.Format(p), value.Format(v)) != not), nil
+			b, known := value.Truthy(v)
+			return boolVal((known && b == want) != not), nil
 		}, nil
+	case *sql.Row:
+		return nil, errors.New("bangdb: row value misused")
+	case *sql.In:
+		return c.compileIn(x)
+	case *sql.Between:
+		return c.compileBetween(x)
+	case *sql.Collate:
+		return c.compile(x.X) // collations only matter where values are compared
+	case *sql.Subquery:
+		return c.compileScalarSubquery(x)
+	case *sql.Exists:
+		return c.compileExists(x)
+	case *sql.Like:
+		return c.compileLike(x)
 	case *sql.Func:
 		return c.compileFunc(x)
 	case *sql.Case:
 		return c.compileCase(x)
 	}
 	return nil, fmt.Errorf("bangdb: unsupported expression %T", e)
-}
-
-func betweenAsAnd(x *sql.Between) sql.Expr {
-	var e sql.Expr = &sql.Binary{Op: "AND", L: &sql.Binary{Op: ">=", L: x.X, R: x.Lo}, R: &sql.Binary{Op: "<=", L: x.X, R: x.Hi}}
-	if x.Not {
-		e = &sql.Unary{Op: "NOT", X: e}
-	}
-	return e
 }
 
 func (c *compiler) compileList(list []sql.Expr) ([]evalFn, error) {
@@ -377,6 +548,9 @@ func boolVal(b bool) any {
 }
 
 func (c *compiler) compileBinary(x *sql.Binary) (evalFn, error) {
+	if isComparison(x.Op) {
+		return c.compileComparison(x)
+	}
 	l, err := c.compile(x.L)
 	if err != nil {
 		return nil, err
@@ -411,10 +585,7 @@ func (c *compiler) compileBinary(x *sql.Binary) (evalFn, error) {
 			}
 			return boolVal(isAnd), nil
 		}, nil
-	case "=", "!=", "<", "<=", ">", ">=":
-		if coll := c.comparisonCollation(x.L, x.R); coll != "" {
-			l, r = withCollation(l, coll), withCollation(r, coll)
-		}
+	case "&", "|", "<<", ">>":
 		return func(e *env) (any, error) {
 			lv, err := l(e)
 			if err != nil {
@@ -424,23 +595,15 @@ func (c *compiler) compileBinary(x *sql.Binary) (evalFn, error) {
 			if err != nil || lv == nil || rv == nil {
 				return nil, err
 			}
-			c := value.Compare(lv, rv)
-			var b bool
-			switch op {
-			case "=":
-				b = c == 0
-			case "!=":
-				b = c != 0
-			case "<":
-				b = c < 0
-			case "<=":
-				b = c <= 0
-			case ">":
-				b = c > 0
-			case ">=":
-				b = c >= 0
+			a, err := toInteger(lv)
+			if err != nil {
+				return nil, err
 			}
-			return boolVal(b), nil
+			b, err := toInteger(rv)
+			if err != nil {
+				return nil, err
+			}
+			return bitOp(op, a, b), nil
 		}, nil
 	case "->", "->>":
 		asJSON := op == "->"
@@ -465,7 +628,7 @@ func (c *compiler) compileBinary(x *sql.Binary) (evalFn, error) {
 			if err != nil || lv == nil || rv == nil {
 				return nil, err
 			}
-			return value.Format(lv) + value.Format(rv), nil
+			return value.ToString(lv) + value.ToString(rv), nil
 		}, nil
 	}
 	return func(e *env) (any, error) {
@@ -486,15 +649,54 @@ func toNumber(v any) (any, error) {
 	case int64, float64, value.Decimal:
 		return x, nil
 	case string:
-		s := strings.TrimSpace(x)
-		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
-			return i, nil
-		}
-		if f, err := strconv.ParseFloat(s, 64); err == nil {
-			return f, nil
+		if n, ok := value.ParseNumber(x); ok {
+			return n, nil
 		}
 	}
 	return nil, fmt.Errorf("bangdb: cannot use %s value %q in arithmetic", value.TypeOf(v), value.Format(v))
+}
+
+// toInteger converts an operand of a bit operator.
+func toInteger(v any) (int64, error) {
+	n, err := toNumber(v)
+	if err != nil {
+		return 0, err
+	}
+	if i, ok := n.(int64); ok {
+		return i, nil
+	}
+	return value.FloatToInt(toFloat(n)), nil
+}
+
+// bitOp computes a op b. A negative shift shifts the other way, and >> keeps
+// the sign, as in SQLite.
+func bitOp(op string, a, b int64) int64 {
+	switch op {
+	case "&":
+		return a & b
+	case "|":
+		return a | b
+	}
+	left := op == "<<"
+	if b < 0 {
+		left = !left
+		if b == math.MinInt64 {
+			b++
+		}
+		b = -b
+	}
+	if left {
+		return a << uint64(b) // 0 from 64 on
+	}
+	return a >> uint64(b)
+}
+
+// realResult is the value of a floating-point result: not-a-number is NULL.
+func realResult(f float64) any {
+	if math.IsNaN(f) {
+		return nil
+	}
+	return f
 }
 
 func arith(op string, a, b any) (any, error) {
@@ -576,21 +778,21 @@ func arith(op string, a, b any) (any, error) {
 	af, bf := toFloat(a), toFloat(b)
 	switch op {
 	case "+":
-		return af + bf, nil
+		return realResult(af + bf), nil
 	case "-":
-		return af - bf, nil
+		return realResult(af - bf), nil
 	case "*":
-		return af * bf, nil
+		return realResult(af * bf), nil
 	case "/":
 		if bf == 0 {
 			return nil, nil
 		}
-		return af / bf, nil
+		return realResult(af / bf), nil
 	case "%":
 		if bf == 0 {
 			return nil, nil
 		}
-		return math.Mod(af, bf), nil
+		return realResult(math.Mod(af, bf)), nil
 	}
 	return nil, fmt.Errorf("bangdb: unknown operator %s", op)
 }
@@ -605,32 +807,6 @@ func toFloat(v any) float64 {
 		return x.Float64()
 	}
 	return 0
-}
-
-// likeMatch implements SQL LIKE with % and _, case-insensitive for ASCII.
-func likeMatch(pattern, s string) bool {
-	p, t := []rune(pattern), []rune(s)
-	pi, ti, star, mark := 0, 0, -1, 0
-	for ti < len(t) {
-		switch {
-		case pi < len(p) && p[pi] == '%':
-			star, mark = pi, ti
-			pi++
-		case pi < len(p) && (p[pi] == '_' || foldASCII(p[pi]) == foldASCII(t[ti])):
-			pi++
-			ti++
-		case star >= 0:
-			pi = star + 1
-			mark++
-			ti = mark
-		default:
-			return false
-		}
-	}
-	for pi < len(p) && p[pi] == '%' {
-		pi++
-	}
-	return pi == len(p)
 }
 
 // foldASCII folds case for LIKE (Unicode-aware despite its name: ASCII
@@ -676,30 +852,89 @@ func withCollation(fn evalFn, coll string) evalFn {
 	}
 }
 
-// collationOf returns the collation of an expression: an explicit COLLATE,
-// or the collation of a column it directly refers to.
+// collationOf returns the collation that decides how an expression compares:
+// that of an explicit COLLATE in it, or of the column it refers to (BINARY
+// for one without a COLLATE). It is "" for row ids and other expressions,
+// which leave the choice to what they are compared with.
 func (c *compiler) collationOf(e sql.Expr) string {
+	if coll := explicitCollation(e); coll != "" {
+		return coll
+	}
+	for {
+		switch x := e.(type) {
+		case *sql.ColumnRef:
+			if col := c.lookup(x); col != nil && !col.rowid {
+				if col.coll == "" {
+					return "BINARY"
+				}
+				return col.coll
+			}
+		case *sql.Unary:
+			if x.Op == "+" {
+				e = x.X
+				continue
+			}
+		case *sql.Func:
+			if x.Name == "CAST" {
+				e = x.Args[0]
+				continue
+			}
+		}
+		return ""
+	}
+}
+
+// explicitCollation returns the collation of the first COLLATE operator in e
+// that applies to its value.
+func explicitCollation(e sql.Expr) string {
 	switch x := e.(type) {
 	case *sql.Collate:
 		return x.Name
-	case *sql.ColumnRef:
-		if c.sc != nil {
-			if i, err := c.sc.resolve(x.Table, x.Name); err == nil {
-				return c.sc.cols[i].coll
-			}
+	case *sql.Unary:
+		return explicitCollation(x.X)
+	case *sql.Binary:
+		if coll := explicitCollation(x.L); coll != "" {
+			return coll
+		}
+		return explicitCollation(x.R)
+	case *sql.Func:
+		if x.Name == "CAST" {
+			return explicitCollation(x.Args[0])
 		}
 	}
 	return ""
 }
 
+// lookup returns the column that ref refers to, here or in an enclosing
+// query, or nil.
+func (c *compiler) lookup(ref *sql.ColumnRef) *scopeCol {
+	if c.sc == nil {
+		return nil
+	}
+	for sc := c.sc; ; sc = sc.outer.sc {
+		if i, err := sc.resolve(ref.Table, ref.Name); err == nil {
+			return &sc.cols[i]
+		}
+		if sc.outer == nil || sc.outer.sc == nil {
+			return nil
+		}
+		if q := sc.outer.c; q != nil && ref.Table == "" {
+			if _, err := sc.outer.sc.resolve("", ref.Name); err != nil {
+				if col, ok := q.aliases[strings.ToLower(ref.Name)].(*sql.ColumnRef); ok {
+					return (&compiler{sc: q.sc}).lookup(col)
+				}
+			}
+		}
+	}
+}
+
 // comparisonCollation follows SQLite: an explicit COLLATE on the left, then
 // on the right, then the left column's collation, then the right's.
 func (c *compiler) comparisonCollation(l, r sql.Expr) string {
-	if x, ok := l.(*sql.Collate); ok {
-		return x.Name
-	}
-	if x, ok := r.(*sql.Collate); ok {
-		return x.Name
+	for _, e := range []sql.Expr{l, r} {
+		if coll := explicitCollation(e); coll != "" {
+			return coll
+		}
 	}
 	if coll := c.collationOf(l); coll != "" {
 		return coll
@@ -716,6 +951,8 @@ func (c *compiler) compileCase(x *sql.Case) (evalFn, error) {
 		}
 	}
 	conds := make([]evalFn, len(x.Whens))
+	type convs struct{ l, r conv }
+	conv := make([]convs, len(x.Whens)) // CASE x WHEN y compares like x = y
 	results := make([]evalFn, len(x.Whens))
 	for i, w := range x.Whens {
 		if conds[i], err = c.compile(w.Cond); err != nil {
@@ -723,6 +960,9 @@ func (c *compiler) compileCase(x *sql.Case) (evalFn, error) {
 		}
 		if results[i], err = c.compile(w.Result); err != nil {
 			return nil, err
+		}
+		if operand != nil {
+			conv[i].l, conv[i].r = c.comparison(x.Operand, w.Cond)
 		}
 	}
 	var elseFn evalFn
@@ -746,7 +986,7 @@ func (c *compiler) compileCase(x *sql.Case) (evalFn, error) {
 			}
 			var hit bool
 			if operand != nil {
-				hit = opv != nil && cv != nil && value.Compare(opv, cv) == 0
+				hit = opv != nil && cv != nil && value.Compare(conv[i].l.of(opv), conv[i].r.of(cv)) == 0
 			} else {
 				hit, _ = value.Truthy(cv)
 			}
@@ -762,6 +1002,9 @@ func (c *compiler) compileCase(x *sql.Case) (evalFn, error) {
 }
 
 func (c *compiler) compileFunc(f *sql.Func) (evalFn, error) {
+	if f.Name == "GROUPING" && f.Over == nil {
+		return c.compileGrouping(f)
+	}
 	if f.Name == "RAISE" {
 		return c.compileRaise(f)
 	}
@@ -771,55 +1014,19 @@ func (c *compiler) compileFunc(f *sql.Func) (evalFn, error) {
 	if isWindowOnly(f.Name) {
 		return nil, fmt.Errorf("bangdb: %s() requires an OVER clause", f.Name)
 	}
-	if isAggregateCall(f) {
-		if !c.allowAgg || c.aggs == nil {
-			return nil, fmt.Errorf("bangdb: misuse of aggregate function %s()", f.Name)
-		}
-		spec := &aggSpec{name: f.Name, distinct: f.Distinct}
-		if !f.Star {
-			if f.Name == "JSON_GROUP_OBJECT" {
-				if len(f.Args) != 2 {
-					return nil, fmt.Errorf("bangdb: %s() takes exactly two arguments", f.Name)
-				}
-			} else if len(f.Args) != 1 && f.Name != "GROUP_CONCAT" {
-				return nil, fmt.Errorf("bangdb: %s() takes exactly one argument", f.Name)
-			}
-			if len(f.Args) == 0 {
-				return nil, fmt.Errorf("bangdb: %s() requires an argument", f.Name)
-			}
-			inner := &compiler{x: c.x, sc: c.sc}
-			arg, err := inner.compile(f.Args[0])
-			if err != nil {
-				return nil, err
-			}
-			if jsonValueArg(f.Name, 0) && jsonProducing(f.Args[0]) {
-				arg = asJSONText(arg)
-			}
-			if f.Name == "JSON_GROUP_OBJECT" {
-				val, err := inner.compile(f.Args[1])
-				if err != nil {
-					return nil, err
-				}
-				if jsonProducing(f.Args[1]) {
-					val = asJSONText(val)
-				}
-				key := arg
-				arg = func(e *env) (any, error) {
-					k, err := key(e)
-					if err != nil {
-						return nil, err
-					}
-					v, err := val(e)
-					return jsonPair{k, v}, err
-				}
-			}
-			spec.arg = arg
-		} else if f.Name != "COUNT" {
-			return nil, fmt.Errorf("bangdb: %s(*) is not supported", f.Name)
-		}
-		idx := len(*c.aggs)
-		*c.aggs = append(*c.aggs, spec)
-		return func(e *env) (any, error) { return e.aggs[idx], nil }, nil
+	if isAggregateCall(f) || !isAggregateName(f.Name) && c.isAggregate(f.Name) {
+		return c.compileAggregate(f)
+	}
+	switch {
+	case f.Star:
+		return nil, fmt.Errorf("bangdb: %s(*) is not supported", f.Name)
+	case f.Distinct, f.OrderBy != nil:
+		return nil, fmt.Errorf("bangdb: DISTINCT and ORDER BY are only allowed in aggregate functions, not in %s()", f.Name)
+	case f.Filter != nil:
+		return nil, fmt.Errorf("bangdb: FILTER is only allowed on aggregate functions, not on %s()", f.Name)
+	}
+	if special := contextFuncs[f.Name]; special != nil {
+		return special(c, f)
 	}
 	args, err := c.compileList(f.Args)
 	if err != nil {
@@ -831,6 +1038,9 @@ func (c *compiler) compileFunc(f *sql.Func) (evalFn, error) {
 		}
 	}
 	impl, ok := scalarFuncs[f.Name]
+	if !ok && c.x != nil && c.x.funcs != nil {
+		impl, ok = c.x.funcs.scalar(f.Name)
+	}
 	if !ok {
 		return nil, fmt.Errorf("bangdb: no such function: %s", f.Name)
 	}
@@ -863,9 +1073,9 @@ type scalarFunc struct {
 var scalarFuncs = map[string]scalarFunc{
 	"LOWER":     {1, 1, strFunc(strings.ToLower), nil},
 	"UPPER":     {1, 1, strFunc(strings.ToUpper), nil},
-	"TRIM":      {1, 1, strFunc(strings.TrimSpace), nil},
-	"LTRIM":     {1, 1, strFunc(func(s string) string { return strings.TrimLeft(s, " \t\r\n") }), nil},
-	"RTRIM":     {1, 1, strFunc(func(s string) string { return strings.TrimRight(s, " \t\r\n") }), nil},
+	"TRIM":      {1, 2, trimFunc(strings.TrimSpace, strings.Trim), nil},
+	"LTRIM":     {1, 2, trimFunc(func(s string) string { return strings.TrimLeft(s, " \t\r\n") }, strings.TrimLeft), nil},
+	"RTRIM":     {1, 2, trimFunc(func(s string) string { return strings.TrimRight(s, " \t\r\n") }, strings.TrimRight), nil},
 	"LENGTH":    {1, 1, fnLength, nil},
 	"ABS":       {1, 1, fnAbs, nil},
 	"ROUND":     {1, 2, fnRound, nil},
@@ -876,37 +1086,24 @@ var scalarFuncs = map[string]scalarFunc{
 		if a[0] == nil || a[1] == nil || a[2] == nil {
 			return nil, nil
 		}
-		return strings.ReplaceAll(value.Format(a[0]), value.Format(a[1]), value.Format(a[2])), nil
+		if value.ToString(a[1]) == "" { // nothing to replace
+			return value.ToString(a[0]), nil
+		}
+		return strings.ReplaceAll(value.ToString(a[0]), value.ToString(a[1]), value.ToString(a[2])), nil
 	}, nil},
 	"INSTR": {2, 2, func(a []any) (any, error) {
 		if a[0] == nil || a[1] == nil {
 			return nil, nil
 		}
-		i := strings.Index(value.Format(a[0]), value.Format(a[1]))
+		i := strings.Index(value.ToString(a[0]), value.ToString(a[1]))
 		if i < 0 {
 			return int64(0), nil
 		}
-		return int64(utf8.RuneCountInString(value.Format(a[0])[:i]) + 1), nil
+		return int64(utf8.RuneCountInString(value.ToString(a[0])[:i]) + 1), nil
 	}, nil},
-	"NULLIF": {2, 2, func(a []any) (any, error) {
-		if a[0] != nil && a[1] != nil && value.Compare(a[0], a[1]) == 0 {
-			return nil, nil
-		}
-		return a[0], nil
-	}, nil},
-	"MIN":      {2, -1, func(a []any) (any, error) { return extreme(a, -1), nil }, nil},
-	"MAX":      {2, -1, func(a []any) (any, error) { return extreme(a, 1), nil }, nil},
 	"COALESCE": {1, -1, nil, coalesce},
 	"IFNULL":   {2, 2, nil, coalesce},
 	"CAST":     {2, 2, fnCast, nil},
-	"CURRENT_TIMESTAMP": {0, 0, func([]any) (any, error) {
-		return time.Now().UTC().Format("2006-01-02 15:04:05"), nil
-	}, nil},
-	"CURRENT_DATE": {0, 0, func([]any) (any, error) { return time.Now().UTC().Format("2006-01-02"), nil }, nil},
-	"CURRENT_TIME": {0, 0, func([]any) (any, error) { return time.Now().UTC().Format("15:04:05"), nil }, nil},
-	"NOW": {0, 0, func([]any) (any, error) {
-		return time.Now().UTC().Format(time.RFC3339Nano), nil
-	}, nil},
 }
 
 func coalesce(args []evalFn) evalFn {
@@ -921,17 +1118,17 @@ func coalesce(args []evalFn) evalFn {
 	}
 }
 
-func extreme(a []any, sign int) any {
-	var best any
-	for _, v := range a {
-		if v == nil {
-			return nil
+// trimFunc is trim(s) by one and trim(s, characters) by chars.
+func trimFunc(one func(string) string, chars func(s, set string) string) func([]any) (any, error) {
+	return func(a []any) (any, error) {
+		if a[0] == nil || len(a) == 2 && a[1] == nil {
+			return nil, nil
 		}
-		if best == nil || value.Compare(v, best)*sign > 0 {
-			best = v
+		if len(a) == 2 {
+			return chars(value.ToString(a[0]), value.ToString(a[1])), nil
 		}
+		return one(value.ToString(a[0])), nil
 	}
-	return best
 }
 
 func strFunc(f func(string) string) func([]any) (any, error) {
@@ -939,7 +1136,7 @@ func strFunc(f func(string) string) func([]any) (any, error) {
 		if a[0] == nil {
 			return nil, nil
 		}
-		return f(value.Format(a[0])), nil
+		return f(value.ToString(a[0])), nil
 	}
 }
 
@@ -950,7 +1147,7 @@ func fnLength(a []any) (any, error) {
 	case []byte:
 		return int64(len(x)), nil
 	default:
-		return int64(utf8.RuneCountInString(value.Format(x))), nil
+		return int64(utf8.RuneCountInString(value.ToString(x))), nil
 	}
 }
 
@@ -990,52 +1187,91 @@ func fnRound(a []any) (any, error) {
 		return nil, err
 	}
 	digits := int64(0)
-	if len(a) > 1 && a[1] != nil {
-		d, err := toNumber(a[1])
-		if err != nil {
+	if len(a) > 1 {
+		if a[1] == nil {
+			return nil, nil
+		}
+		if digits, err = toInteger(a[1]); err != nil {
 			return nil, err
 		}
-		digits = int64(toFloat(d))
 	}
 	if dv, ok := n.(value.Decimal); ok {
 		return dv.Rescale(int(max(0, min(digits, value.MaxDecimalScale))))
 	}
-	p := math.Pow(10, float64(digits))
-	return math.Round(toFloat(n)*p) / p, nil
+	return roundReal(toFloat(n), digits) + 0, nil // + 0 turns -0.0 into 0.0
 }
 
+// fnSubstr is substr(s, start [, length]) with SQLite's rules: positions
+// count from 1, a negative start from the end, and a negative length takes
+// the characters before start. A BLOB is cut by bytes.
 func fnSubstr(a []any) (any, error) {
-	if a[0] == nil || a[1] == nil {
+	if a[0] == nil || a[1] == nil || len(a) > 2 && a[2] == nil {
 		return nil, nil
 	}
-	r := []rune(value.Format(a[0]))
-	startN, err := toNumber(a[1])
+	blob, isBlob := a[0].([]byte)
+	var r []rune
+	n := int64(len(blob))
+	if !isBlob {
+		r = []rune(value.ToString(a[0]))
+		n = int64(len(r))
+	}
+	start, err := toInteger(a[1])
 	if err != nil {
 		return nil, err
 	}
-	start := int(toFloat(startN))
-	length := len(r) + 1
+	length := int64(math.MaxInt64)
 	if len(a) > 2 {
-		if a[2] == nil {
-			return nil, nil
-		}
-		ln, err := toNumber(a[2])
-		if err != nil {
+		if length, err = toInteger(a[2]); err != nil {
 			return nil, err
 		}
-		length = int(toFloat(ln))
 	}
-	// SQL positions are 1-based; non-positive starts eat into the length.
-	if start < 1 {
-		length += start - 1
-		start = 1
+	// Offsets fit easily once they are clamped to the string.
+	const far = 1 << 40
+	start, length = max(-far, min(start, far)), max(-far, min(length, far))
+	before := length < 0
+	if before {
+		length = -length
 	}
-	if length < 0 {
-		length = 0
+	switch {
+	case start < 0:
+		if start += n; start < 0 { // the part in front of the string counts
+			length = max(0, length+start)
+			start = 0
+		}
+	case start > 0:
+		start--
+	case length > 0 && !before: // position 0 is in front of the first
+		length--
 	}
-	from := min(start-1, len(r))
-	to := min(from+length, len(r))
+	if before {
+		if start -= length; start < 0 {
+			length = max(0, length+start)
+			start = 0
+		}
+	}
+	from := min(start, n)
+	to := min(from+length, n)
+	if isBlob {
+		return append([]byte{}, blob[from:to]...), nil
+	}
 	return string(r[from:to]), nil
+}
+
+// castNumeric is CAST(v AS NUMERIC): numbers stay as they are, text becomes
+// an integer if that is exact.
+func castNumeric(v any) any {
+	if b, ok := v.([]byte); ok {
+		v = string(b)
+	}
+	s, ok := v.(string)
+	if !ok {
+		return v
+	}
+	n := value.NumberPrefix(s)
+	if f, ok := n.(float64); ok && f == math.Trunc(f) && math.Abs(f) < 1<<53 {
+		return int64(f)
+	}
+	return n
 }
 
 func fnCast(a []any) (any, error) {
@@ -1054,198 +1290,38 @@ func fnCast(a []any) (any, error) {
 	case value.Integer:
 		switch x := a[0].(type) {
 		case float64:
-			return int64(x), nil
+			return value.FloatToInt(x), nil
 		case value.Decimal:
 			return x.Unscaled / pow10i(x.Scale), nil // truncates, as for reals
 		case string:
-			n, err := toNumber(x)
-			if err != nil {
-				return int64(0), nil
-			}
-			if f, ok := n.(float64); ok {
-				return int64(f), nil
-			}
-			return n, nil
+			return value.IntegerPrefix(x), nil
 		case []byte:
 			return fnCast([]any{string(x), a[1]})
 		}
 		return a[0], nil
 	case value.Real:
+		if name := strings.ToUpper(a[1].(string)); !strings.Contains(name, "REAL") && !strings.Contains(name, "FLOA") && !strings.Contains(name, "DOUB") {
+			return castNumeric(a[0]), nil
+		}
 		switch x := a[0].(type) {
-		case string, []byte:
-			n, err := toNumber(value.Format(x))
-			if err != nil {
-				return float64(0), nil
-			}
-			return toFloat(n), nil
+		case string:
+			return toFloat(value.NumberPrefix(x)), nil
+		case []byte:
+			return toFloat(value.NumberPrefix(string(x))), nil
 		}
 		return toFloat(a[0]), nil
 	case value.Text:
 		if b, ok := a[0].([]byte); ok {
 			return string(b), nil
 		}
-		return value.Format(a[0]), nil
+		return value.ToString(a[0]), nil
 	case value.Blob:
 		if b, ok := a[0].([]byte); ok {
 			return b, nil
 		}
-		return []byte(value.Format(a[0])), nil
+		return []byte(value.ToString(a[0])), nil
 	}
 	return a[0], nil
-}
-
-// ---- aggregate state ----
-
-type aggState struct {
-	spec       *aggSpec
-	count      int64
-	sumI       int64
-	sumF       float64
-	sumD       value.Decimal // exact sum while every value is a decimal or an integer
-	dec        bool          // a decimal was seen
-	decStarted bool          // sumD holds the sum so far
-	float      bool
-	ovf        bool
-	best       any
-	parts      []string
-	seen       map[string]bool
-	items      []any    // JSON_GROUP_ARRAY
-	obj        *jsonObj // JSON_GROUP_OBJECT
-}
-
-func newAggState(s *aggSpec) *aggState {
-	st := &aggState{spec: s}
-	if s.distinct {
-		st.seen = map[string]bool{}
-	}
-	return st
-}
-
-func (st *aggState) step(e *env) error {
-	if st.spec.arg == nil { // COUNT(*)
-		st.count++
-		return nil
-	}
-	v, err := st.spec.arg(e)
-	if err != nil || v == nil && st.spec.name != "JSON_GROUP_ARRAY" {
-		return err
-	}
-	if st.seen != nil {
-		k := string(value.AppendKey(nil, v))
-		if st.seen[k] {
-			return nil
-		}
-		st.seen[k] = true
-	}
-	st.count++
-	switch st.spec.name {
-	case "SUM", "AVG", "TOTAL":
-		n, err := toNumber(v)
-		if err != nil {
-			return err
-		}
-		switch x := n.(type) {
-		case int64:
-			if !st.float && !st.ovf {
-				s := st.sumI + x
-				if (s > st.sumI) == (x > 0) || x == 0 {
-					st.sumI = s
-				} else {
-					st.ovf = true
-				}
-			}
-			st.sumF += float64(x)
-		case float64:
-			st.float = true
-			st.sumF += x
-		case value.Decimal:
-			st.dec = true
-			st.sumF += x.Float64()
-		}
-		if st.dec && !st.float {
-			if err := st.addDecimal(n); err != nil {
-				return err
-			}
-		}
-	case "MIN":
-		if st.best == nil || value.Compare(v, st.best) < 0 {
-			st.best = v
-		}
-	case "MAX":
-		if st.best == nil || value.Compare(v, st.best) > 0 {
-			st.best = v
-		}
-	case "GROUP_CONCAT":
-		st.parts = append(st.parts, value.Format(v))
-	case "JSON_GROUP_ARRAY", "JSON_GROUP_OBJECT":
-		return st.stepJSON(v)
-	}
-	return nil
-}
-
-func (st *aggState) result() (any, error) {
-	switch st.spec.name {
-	case "COUNT":
-		return st.count, nil
-	case "SUM":
-		if st.count == 0 {
-			return nil, nil
-		}
-		if st.float {
-			return st.sumF, nil
-		}
-		if st.dec {
-			return st.sumD, nil
-		}
-		if st.ovf {
-			return nil, fmt.Errorf("bangdb: integer overflow in SUM()")
-		}
-		return st.sumI, nil
-	case "TOTAL":
-		return st.sumF, nil
-	case "AVG":
-		if st.count == 0 {
-			return nil, nil
-		}
-		if st.dec && !st.float {
-			r, _, err := value.DecimalOp("/", st.sumD, value.DecimalFromInt(st.count))
-			return r, err
-		}
-		return st.sumF / float64(st.count), nil
-	case "MIN", "MAX":
-		return st.best, nil
-	case "GROUP_CONCAT":
-		if st.count == 0 {
-			return nil, nil
-		}
-		return strings.Join(st.parts, ","), nil
-	case "JSON_GROUP_ARRAY", "JSON_GROUP_OBJECT":
-		return st.resultJSON(), nil
-	}
-	return nil, nil
-}
-
-// addDecimal adds n to the exact decimal sum. The first decimal starts it
-// from the exact sum of the integers seen before.
-func (st *aggState) addDecimal(n any) error {
-	if !st.decStarted {
-		if st.ovf {
-			return fmt.Errorf("bangdb: integer overflow in SUM()")
-		}
-		st.decStarted = true
-		if _, isInt := n.(int64); isInt {
-			st.sumD = value.DecimalFromInt(st.sumI) // sumI already includes n
-			return nil
-		}
-		st.sumD = value.DecimalFromInt(st.sumI)
-	}
-	d, _ := value.ToDecimal(n)
-	r, _, err := value.DecimalOp("+", st.sumD, d)
-	if err != nil {
-		return fmt.Errorf("bangdb: decimal overflow in SUM(): %w", err)
-	}
-	st.sumD = r
-	return nil
 }
 
 func pow10i(n uint8) int64 {

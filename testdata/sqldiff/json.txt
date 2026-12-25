@@ -1,0 +1,475 @@
+# JSONB and the other functions of SQLite 3.45 and later.
+> SELECT hex(jsonb('null')), hex(jsonb('true')), hex(jsonb('false')), hex(jsonb('1')), hex(jsonb('-1.50')), hex(jsonb('1e5'))
+'00' | '01' | '02' | '1331' | '552D312E3530' | '35316535'
+> SELECT hex(jsonb('"a"')), hex(jsonb('""')), hex(jsonb('"a\n"')), hex(jsonb('"é"')), hex(jsonb('"0123456789a"')), hex(jsonb('"0123456789ab"'))
+'1761' | '07' | '38615C6E' | '27C3A9' | 'B73031323334353637383961' | 'C70C303132333435363738396162'
+> SELECT hex(jsonb('[]')), hex(jsonb('{}')), hex(jsonb('[1,[2,"x"],{}]')), hex(jsonb('{"a":{"b":null}}')), hex(jsonb(' [ 1 , 2 ] '))
+'0B' | '0C' | '8B13314B133217780C' | '6C17613C176200' | '4B13311332'
+> SELECT length(jsonb(json_array(hex(zeroblob(100))))), length(jsonb(json_array(hex(zeroblob(127))))), length(jsonb(json_array(hex(zeroblob(128))))), length(jsonb(json_array(hex(zeroblob(33000)))))
+204 | 259 | 262 | 66010
+> SELECT json(jsonb(json_array(hex(zeroblob(33000))))) = json_array(hex(zeroblob(33000)))
+1
+> SELECT json(jsonb('{"a":[1,2.5,"x\"y",null,true,false],"b":{"c":"é"}}'))
+'{"a":[1,2.5,"x\\"y",null,true,false],"b":{"c":"é"}}'
+> SELECT jsonb(NULL), typeof(jsonb('1')), jsonb('x')
+error
+> SELECT jsonb('[1,2')
+error
+> SELECT json(x'0B'), json(x'1331'), json(x'1761'), json(x'38615C6E'), json(x'4B13311332')
+'[]' | '1' | '"a"' | '"a\\n"' | '[1,2]'
+> SELECT json(x'5b5d'), json(x'7B2261223A317D')
+'[]' | '{"a":1}'
+> SELECT json(x'41')
+error
+> SELECT json(x'2B1331')
+'[1]'
+# JSON5 numbers and texts, and raw text.
+> SELECT json(x'4430783146'), json(x'262E35'), json(x'26352E'), json(x'362D2E35'), json(x'3A612262')
+'31' | '0.5' | '5.0' | '-0.5' | '"a\\"b"'
+> SELECT json_extract(x'495C783431', '$'), json(x'295C27'), json(x'295C76')
+'A' | '"'"' | '"\\u000b"'
+> SELECT json_valid(jsonb('[1]')), json_valid(jsonb('[1]'), 4), json_valid(jsonb('[1]'), 8), json_valid(x'41'), json_valid(x'41', 8), json_valid('[1]', 4), json_valid('[1]', 5), json_valid(NULL, 4)
+0 | 1 | 1 | 0 | 0 | 0 | 1 | NULL
+> SELECT json_valid('[1]', NULL)
+error
+> SELECT json_type(jsonb('[1]')), json_array_length(jsonb('[1,2,3]')), jsonb('[1,2]') -> 0, jsonb('[1,2]') ->> 1, jsonb('{"a":"b"}') ->> 'a', json_extract(jsonb('{"a":[1]}'), '$.a')
+'array' | 3 | '1' | 2 | 'b' | '[1]'
+> SELECT json_quote(jsonb('[1]')), json_array(jsonb('[1]'), 1), json_object('a', jsonb('{"b":1}')), json_error_position(jsonb('[1]')), json_error_position(x'41')
+'[1]' | '[[1],1]' | '{"a":{"b":1}}' | 0 | 1
+> SELECT json_array(x'41')
+error
+> SELECT typeof(jsonb_extract('{"a":1}', '$.a')), typeof(jsonb_extract('{"a":[1]}', '$.a')), typeof(jsonb_extract('{"a":"s"}', '$.a')), typeof(jsonb_extract('{"a":[1]}', '$.b')), json(jsonb_extract('{"a":[1]}', '$.a', '$.b'))
+'integer' | 'blob' | 'text' | 'null' | '[[1],null]'
+> SELECT json(jsonb_array(1, 'x', NULL, 2.5, json('[1]'), jsonb('{"a":1}'))), json(jsonb_object('x', 1, 'y', json('[]')))
+'[1,"x",null,2.5,[1],{"a":1}]' | '{"x":1,"y":[]}'
+> SELECT json(jsonb_set('{"a":1}', '$.b', json('[1,2]'))), json(jsonb_insert('[1]', '$[1]', 5)), json(jsonb_replace('[1]', '$[0]', 'q')), json(jsonb_remove('[1,2]', '$[0]')), json(jsonb_patch('{"a":1}', '{"a":null,"b":2}')), json(jsonb_array_insert('[1]', '$[0]', 5))
+'{"a":1,"b":[1,2]}' | '[1,5]' | '["q"]' | '[2]' | '{"b":2}' | '[5,1]'
+> SELECT typeof(jsonb_set('{"a":1}', '$.b', 2)), typeof(jsonb_patch('{"a":1}', '{"b":2}')), typeof(jsonb_array(1)), typeof(jsonb_object())
+'blob' | 'blob' | 'blob' | 'blob'
+> CREATE TABLE j (id INTEGER PRIMARY KEY, d BLOB)
+> INSERT INTO j VALUES (1, jsonb('{"name":"kim","tags":["a","b"]}')), (2, jsonb('{"name":"lee","tags":[]}')), (3, NULL)
+> SELECT id, d ->> 'name', json(d) FROM j
+1 | 'kim' | '{"name":"kim","tags":["a","b"]}'
+2 | 'lee' | '{"name":"lee","tags":[]}'
+3 | NULL | NULL
+> UPDATE j SET d = jsonb_set(d, '$.age', id * 10) WHERE d IS NOT NULL
+> SELECT id, json(d), d -> '$.tags' FROM j WHERE d ->> 'age' > 5
+1 | '{"name":"kim","tags":["a","b"],"age":10}' | '["a","b"]'
+2 | '{"name":"lee","tags":[],"age":20}' | '[]'
+> CREATE INDEX j_name ON j (d ->> 'name')
+> SELECT id FROM j WHERE d ->> 'name' = 'lee'
+2
+> SELECT j.id, t.value FROM j, json_each(j.d, '$.tags') t ORDER BY 1, 2
+1 | 'a'
+1 | 'b'
+> SELECT json(jsonb_group_array(id ORDER BY id)), typeof(jsonb_group_array(id)), json(jsonb_group_object(id, d ->> 'name')) FROM j WHERE +id = 2
+'[2]' | 'blob' | '{"2":"lee"}'
+> SELECT json(jsonb_group_array(id)) FROM j WHERE 0
+'[]'
+> SELECT key, type, typeof(value), typeof(atom), fullkey FROM jsonb_tree('[[1],{"a":2}]')
+NULL | 'array' | 'blob' | 'null' | '$'
+0 | 'array' | 'blob' | 'null' | '$[0]'
+0 | 'integer' | 'integer' | 'integer' | '$[0][0]'
+1 | 'object' | 'blob' | 'null' | '$[1]'
+'a' | 'integer' | 'integer' | 'integer' | '$[1].a'
+> SELECT key, typeof(value), json(value) FROM jsonb_each(jsonb('[[1],2]'))
+0 | 'blob' | '[1]'
+1 | 'integer' | '2'
+> SELECT key, type, typeof(value) FROM json_each(jsonb('[[1],2]'))
+0 | 'array' | 'text'
+1 | 'integer' | 'integer'
+> SELECT unistr('\0041\u0042\+000043\U00000044\\e'), unistr('é'), unistr(NULL), unistr(5), unistr('\+01F600')
+'ABCD\\e' | 'é' | NULL | '5' | '😀'
+> SELECT unistr('\00')
+error
+> SELECT unistr('\zz00')
+error
+> SELECT unistr_quote('a' || char(10) || 'b\'), unistr_quote('it''s'), unistr_quote(5), unistr_quote(NULL), unistr_quote('a\b')
+'unistr('a\\u000ab\\\\')' | ''it''s'' | '5' | 'NULL' | ''a\\b''
+> SELECT sqlite_compileoption_used('NOPE'), sqlite_compileoption_used(NULL), sqlite_compileoption_get(99999)
+0 | NULL | NULL
+> SELECT 'a' 'b', 1 'c d', 2 AS 'e'
+'a' | 1 | 2
+> SELECT z.x FROM (SELECT 1 AS x) 'z', (SELECT 2 AS y) AS 'w' WHERE w.y = 2
+1
+> PRAGMA application_id
+0
+> PRAGMA main.application_id = 5
+> PRAGMA application_id
+5
+> PRAGMA main.user_version = -3
+> PRAGMA main.user_version
+-3
+# Repeated labels.
+> SELECT json('{"a":1,"a":2}'), json_extract('{"a":1,"a":2}','$.a'), json_set('{"a":1,"a":2}','$.a',5), json_remove('{"a":1,"a":2}','$.a')
+'{"a":1,"a":2}' | 1 | '{"a":5,"a":2}' | '{"a":2}'
+> SELECT json_patch('{"a":1,"a":2}','{"a":3}'), json_patch('{"b":1}','{"a":3,"a":4}'), json_patch('{"a":1,"a":2}','{"a":null}')
+'{"a":3,"a":2}' | '{"b":1,"a":4}' | '{"a":2}'
+> SELECT key, value FROM json_each('{"a":1,"a":2}')
+'a' | 1
+'a' | 2
+> SELECT json_object('a',1,'a',2), json(jsonb('{"a":1,"a":2}')), json_pretty('{"a":1,"a":2}')
+'{"a":1,"a":2}' | '{"a":1,"a":2}' | '{\n    "a": 1,\n    "a": 2\n}'
+> SELECT json_group_object(x, y) FROM (SELECT 'a' x, 1 y UNION ALL SELECT 'a', 2 UNION ALL SELECT NULL, 3)
+'{"a":1,"a":2}'
+# JSON5 text.
+# {a:1,\'b\':"x\\\'y",c:.5,d:0x1F,e:+3,f:Infinity,g:[1,2,],}
+> SELECT json_valid(CAST(x'7b613a312c2762273a22785c2779222c633a2e352c643a307831462c653a2b332c663a496e66696e6974792c673a5b312c322c5d2c7d' AS TEXT)), json_valid(CAST(x'7b613a312c2762273a22785c2779222c633a2e352c643a307831462c653a2b332c663a496e66696e6974792c673a5b312c322c5d2c7d' AS TEXT), 2), json_error_position(CAST(x'7b613a312c2762273a22785c2779222c633a2e352c643a307831462c653a2b332c663a496e66696e6974792c673a5b312c322c5d2c7d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'7b613a312c2762273a22785c2779222c633a2e352c643a307831462c653a2b332c663a496e66696e6974792c673a5b312c322c5d2c7d' AS TEXT)), json_extract(CAST(x'7b613a312c2762273a22785c2779222c633a2e352c643a307831462c653a2b332c663a496e66696e6974792c673a5b312c322c5d2c7d' AS TEXT), '$[0]'), json_type(CAST(x'7b613a312c2762273a22785c2779222c633a2e352c643a307831462c653a2b332c663a496e66696e6974792c673a5b312c322c5d2c7d' AS TEXT), '$[0]')
+'{"a":1,"b":"x'y","c":0.5,"d":31,"e":3,"f":9e999,"g":[1,2]}' | NULL | NULL
+# ["\\u0041\\n\\/"]
+> SELECT json_valid(CAST(x'5b225c75303034315c6e5c2f225d' AS TEXT)), json_valid(CAST(x'5b225c75303034315c6e5c2f225d' AS TEXT), 2), json_error_position(CAST(x'5b225c75303034315c6e5c2f225d' AS TEXT))
+1 | 1 | 0
+> SELECT json_extract(CAST(x'5b225c75303034315c6e5c2f225d' AS TEXT), '$[0]'), json_type(CAST(x'5b225c75303034315c6e5c2f225d' AS TEXT), '$[0]')
+'A\n/' | 'text'
+# ["\\x41\\0\\v"]
+> SELECT json_valid(CAST(x'5b225c7834315c305c76225d' AS TEXT)), json_valid(CAST(x'5b225c7834315c305c76225d' AS TEXT), 2), json_error_position(CAST(x'5b225c7834315c305c76225d' AS TEXT))
+0 | 1 | 0
+> SELECT json_extract(CAST(x'5b225c7834315c305c76225d' AS TEXT), '$[0]'), json_type(CAST(x'5b225c7834315c305c76225d' AS TEXT), '$[0]')
+'A ' | 'text'
+# ["a\\\nb"]
+> SELECT json_valid(CAST(x'5b22615c0a62225d' AS TEXT)), json_valid(CAST(x'5b22615c0a62225d' AS TEXT), 2), json_error_position(CAST(x'5b22615c0a62225d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b22615c0a62225d' AS TEXT)), json_extract(CAST(x'5b22615c0a62225d' AS TEXT), '$[0]'), json_type(CAST(x'5b22615c0a62225d' AS TEXT), '$[0]')
+'["ab"]' | 'ab' | 'text'
+# ["a\tb"]
+> SELECT json_valid(CAST(x'5b22610962225d' AS TEXT)), json_valid(CAST(x'5b22610962225d' AS TEXT), 2), json_error_position(CAST(x'5b22610962225d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b22610962225d' AS TEXT)), json_extract(CAST(x'5b22610962225d' AS TEXT), '$[0]'), json_type(CAST(x'5b22610962225d' AS TEXT), '$[0]')
+'["a\\tb"]' | 'a	b' | 'text'
+# [5.]
+> SELECT json_valid(CAST(x'5b352e5d' AS TEXT)), json_valid(CAST(x'5b352e5d' AS TEXT), 2), json_error_position(CAST(x'5b352e5d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b352e5d' AS TEXT)), json_extract(CAST(x'5b352e5d' AS TEXT), '$[0]'), json_type(CAST(x'5b352e5d' AS TEXT), '$[0]')
+'[5.0]' | 5.0 | 'real'
+# [-.5]
+> SELECT json_valid(CAST(x'5b2d2e355d' AS TEXT)), json_valid(CAST(x'5b2d2e355d' AS TEXT), 2), json_error_position(CAST(x'5b2d2e355d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b2d2e355d' AS TEXT)), json_extract(CAST(x'5b2d2e355d' AS TEXT), '$[0]'), json_type(CAST(x'5b2d2e355d' AS TEXT), '$[0]')
+'[-0.5]' | -0.5 | 'real'
+# [-0x1f]
+> SELECT json_valid(CAST(x'5b2d307831665d' AS TEXT)), json_valid(CAST(x'5b2d307831665d' AS TEXT), 2), json_error_position(CAST(x'5b2d307831665d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b2d307831665d' AS TEXT)), json_extract(CAST(x'5b2d307831665d' AS TEXT), '$[0]'), json_type(CAST(x'5b2d307831665d' AS TEXT), '$[0]')
+'[-31]' | -31 | 'integer'
+# [+0x1F]
+> SELECT json_valid(CAST(x'5b2b307831465d' AS TEXT)), json_valid(CAST(x'5b2b307831465d' AS TEXT), 2), json_error_position(CAST(x'5b2b307831465d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b2b307831465d' AS TEXT)), json_extract(CAST(x'5b2b307831465d' AS TEXT), '$[0]'), json_type(CAST(x'5b2b307831465d' AS TEXT), '$[0]')
+'[31]' | 31 | 'integer'
+# [05]
+> SELECT json_valid(CAST(x'5b30355d' AS TEXT)), json_valid(CAST(x'5b30355d' AS TEXT), 2), json_error_position(CAST(x'5b30355d' AS TEXT))
+0 | 0 | 3
+> SELECT json(CAST(x'5b30355d' AS TEXT)), json_extract(CAST(x'5b30355d' AS TEXT), '$[0]'), json_type(CAST(x'5b30355d' AS TEXT), '$[0]')
+error
+# [-05]
+> SELECT json_valid(CAST(x'5b2d30355d' AS TEXT)), json_valid(CAST(x'5b2d30355d' AS TEXT), 2), json_error_position(CAST(x'5b2d30355d' AS TEXT))
+0 | 0 | 3
+> SELECT json(CAST(x'5b2d30355d' AS TEXT)), json_extract(CAST(x'5b2d30355d' AS TEXT), '$[0]'), json_type(CAST(x'5b2d30355d' AS TEXT), '$[0]')
+error
+# [1.5e3,1E5]
+> SELECT json_valid(CAST(x'5b312e3565332c3145355d' AS TEXT)), json_valid(CAST(x'5b312e3565332c3145355d' AS TEXT), 2), json_error_position(CAST(x'5b312e3565332c3145355d' AS TEXT))
+1 | 1 | 0
+> SELECT json(CAST(x'5b312e3565332c3145355d' AS TEXT)), json_extract(CAST(x'5b312e3565332c3145355d' AS TEXT), '$[0]'), json_type(CAST(x'5b312e3565332c3145355d' AS TEXT), '$[0]')
+'[1.5e3,1E5]' | 1500.0 | 'real'
+# [1e]
+> SELECT json_valid(CAST(x'5b31655d' AS TEXT)), json_valid(CAST(x'5b31655d' AS TEXT), 2), json_error_position(CAST(x'5b31655d' AS TEXT))
+0 | 0 | 3
+> SELECT json(CAST(x'5b31655d' AS TEXT)), json_extract(CAST(x'5b31655d' AS TEXT), '$[0]'), json_type(CAST(x'5b31655d' AS TEXT), '$[0]')
+error
+# [NaN]
+> SELECT json_valid(CAST(x'5b4e614e5d' AS TEXT)), json_valid(CAST(x'5b4e614e5d' AS TEXT), 2), json_error_position(CAST(x'5b4e614e5d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b4e614e5d' AS TEXT)), json_extract(CAST(x'5b4e614e5d' AS TEXT), '$[0]'), json_type(CAST(x'5b4e614e5d' AS TEXT), '$[0]')
+'[null]' | NULL | 'null'
+# [nan]
+> SELECT json_valid(CAST(x'5b6e616e5d' AS TEXT)), json_valid(CAST(x'5b6e616e5d' AS TEXT), 2), json_error_position(CAST(x'5b6e616e5d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b6e616e5d' AS TEXT)), json_extract(CAST(x'5b6e616e5d' AS TEXT), '$[0]'), json_type(CAST(x'5b6e616e5d' AS TEXT), '$[0]')
+'[null]' | NULL | 'null'
+# [-NaN]
+> SELECT json_valid(CAST(x'5b2d4e614e5d' AS TEXT)), json_valid(CAST(x'5b2d4e614e5d' AS TEXT), 2), json_error_position(CAST(x'5b2d4e614e5d' AS TEXT))
+0 | 0 | 2
+> SELECT json(CAST(x'5b2d4e614e5d' AS TEXT)), json_extract(CAST(x'5b2d4e614e5d' AS TEXT), '$[0]'), json_type(CAST(x'5b2d4e614e5d' AS TEXT), '$[0]')
+error
+# [inf]
+> SELECT json_valid(CAST(x'5b696e665d' AS TEXT)), json_valid(CAST(x'5b696e665d' AS TEXT), 2), json_error_position(CAST(x'5b696e665d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b696e665d' AS TEXT)), json_extract(CAST(x'5b696e665d' AS TEXT), '$[0]'), json_type(CAST(x'5b696e665d' AS TEXT), '$[0]')
+'[9e999]' | inf | 'real'
+# [-inf]
+> SELECT json_valid(CAST(x'5b2d696e665d' AS TEXT)), json_valid(CAST(x'5b2d696e665d' AS TEXT), 2), json_error_position(CAST(x'5b2d696e665d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b2d696e665d' AS TEXT)), json_extract(CAST(x'5b2d696e665d' AS TEXT), '$[0]'), json_type(CAST(x'5b2d696e665d' AS TEXT), '$[0]')
+'[-9e999]' | -inf | 'real'
+# [INFINITY]
+> SELECT json_valid(CAST(x'5b494e46494e4954595d' AS TEXT)), json_valid(CAST(x'5b494e46494e4954595d' AS TEXT), 2), json_error_position(CAST(x'5b494e46494e4954595d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b494e46494e4954595d' AS TEXT)), json_extract(CAST(x'5b494e46494e4954595d' AS TEXT), '$[0]'), json_type(CAST(x'5b494e46494e4954595d' AS TEXT), '$[0]')
+'[9e999]' | inf | 'real'
+# [+Infinity]
+> SELECT json_valid(CAST(x'5b2b496e66696e6974795d' AS TEXT)), json_valid(CAST(x'5b2b496e66696e6974795d' AS TEXT), 2), json_error_position(CAST(x'5b2b496e66696e6974795d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b2b496e66696e6974795d' AS TEXT)), json_extract(CAST(x'5b2b496e66696e6974795d' AS TEXT), '$[0]'), json_type(CAST(x'5b2b496e66696e6974795d' AS TEXT), '$[0]')
+'[9e999]' | inf | 'real'
+# [QNaN]
+> SELECT json_valid(CAST(x'5b514e614e5d' AS TEXT)), json_valid(CAST(x'5b514e614e5d' AS TEXT), 2), json_error_position(CAST(x'5b514e614e5d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b514e614e5d' AS TEXT)), json_extract(CAST(x'5b514e614e5d' AS TEXT), '$[0]'), json_type(CAST(x'5b514e614e5d' AS TEXT), '$[0]')
+'[null]' | NULL | 'null'
+# [,]
+> SELECT json_valid(CAST(x'5b2c5d' AS TEXT)), json_valid(CAST(x'5b2c5d' AS TEXT), 2), json_error_position(CAST(x'5b2c5d' AS TEXT))
+0 | 0 | 2
+> SELECT json(CAST(x'5b2c5d' AS TEXT)), json_extract(CAST(x'5b2c5d' AS TEXT), '$[0]'), json_type(CAST(x'5b2c5d' AS TEXT), '$[0]')
+error
+# [1,,2]
+> SELECT json_valid(CAST(x'5b312c2c325d' AS TEXT)), json_valid(CAST(x'5b312c2c325d' AS TEXT), 2), json_error_position(CAST(x'5b312c2c325d' AS TEXT))
+0 | 0 | 4
+> SELECT json(CAST(x'5b312c2c325d' AS TEXT)), json_extract(CAST(x'5b312c2c325d' AS TEXT), '$[0]'), json_type(CAST(x'5b312c2c325d' AS TEXT), '$[0]')
+error
+# {,}
+> SELECT json_valid(CAST(x'7b2c7d' AS TEXT)), json_valid(CAST(x'7b2c7d' AS TEXT), 2), json_error_position(CAST(x'7b2c7d' AS TEXT))
+0 | 0 | 2
+> SELECT json(CAST(x'7b2c7d' AS TEXT)), json_extract(CAST(x'7b2c7d' AS TEXT), '$[0]'), json_type(CAST(x'7b2c7d' AS TEXT), '$[0]')
+error
+# {a}
+> SELECT json_valid(CAST(x'7b617d' AS TEXT)), json_valid(CAST(x'7b617d' AS TEXT), 2), json_error_position(CAST(x'7b617d' AS TEXT))
+0 | 0 | 3
+> SELECT json(CAST(x'7b617d' AS TEXT)), json_extract(CAST(x'7b617d' AS TEXT), '$[0]'), json_type(CAST(x'7b617d' AS TEXT), '$[0]')
+error
+# {$a_1:1}
+> SELECT json_valid(CAST(x'7b24615f313a317d' AS TEXT)), json_valid(CAST(x'7b24615f313a317d' AS TEXT), 2), json_error_position(CAST(x'7b24615f313a317d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'7b24615f313a317d' AS TEXT)), json_extract(CAST(x'7b24615f313a317d' AS TEXT), '$[0]'), json_type(CAST(x'7b24615f313a317d' AS TEXT), '$[0]')
+'{"$a_1":1}' | NULL | NULL
+# {1a:1}
+> SELECT json_valid(CAST(x'7b31613a317d' AS TEXT)), json_valid(CAST(x'7b31613a317d' AS TEXT), 2), json_error_position(CAST(x'7b31613a317d' AS TEXT))
+0 | 0 | 2
+> SELECT json(CAST(x'7b31613a317d' AS TEXT)), json_extract(CAST(x'7b31613a317d' AS TEXT), '$[0]'), json_type(CAST(x'7b31613a317d' AS TEXT), '$[0]')
+error
+# {"a":1,}
+> SELECT json_valid(CAST(x'7b2261223a312c7d' AS TEXT)), json_valid(CAST(x'7b2261223a312c7d' AS TEXT), 2), json_error_position(CAST(x'7b2261223a312c7d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'7b2261223a312c7d' AS TEXT)), json_extract(CAST(x'7b2261223a312c7d' AS TEXT), '$[0]'), json_type(CAST(x'7b2261223a312c7d' AS TEXT), '$[0]')
+'{"a":1}' | NULL | NULL
+# {"a":1,,}
+> SELECT json_valid(CAST(x'7b2261223a312c2c7d' AS TEXT)), json_valid(CAST(x'7b2261223a312c2c7d' AS TEXT), 2), json_error_position(CAST(x'7b2261223a312c2c7d' AS TEXT))
+0 | 0 | 8
+> SELECT json(CAST(x'7b2261223a312c2c7d' AS TEXT)), json_extract(CAST(x'7b2261223a312c2c7d' AS TEXT), '$[0]'), json_type(CAST(x'7b2261223a312c2c7d' AS TEXT), '$[0]')
+error
+# {ünï:1}
+> SELECT json_valid(CAST(x'7bc3bc6ec3af3a317d' AS TEXT)), json_valid(CAST(x'7bc3bc6ec3af3a317d' AS TEXT), 2), json_error_position(CAST(x'7bc3bc6ec3af3a317d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'7bc3bc6ec3af3a317d' AS TEXT)), json_extract(CAST(x'7bc3bc6ec3af3a317d' AS TEXT), '$[0]'), json_type(CAST(x'7bc3bc6ec3af3a317d' AS TEXT), '$[0]')
+'{"ünï":1}' | NULL | NULL
+# {a-b:1}
+> SELECT json_valid(CAST(x'7b612d623a317d' AS TEXT)), json_valid(CAST(x'7b612d623a317d' AS TEXT), 2), json_error_position(CAST(x'7b612d623a317d' AS TEXT))
+0 | 0 | 3
+> SELECT json(CAST(x'7b612d623a317d' AS TEXT)), json_extract(CAST(x'7b612d623a317d' AS TEXT), '$[0]'), json_type(CAST(x'7b612d623a317d' AS TEXT), '$[0]')
+error
+# {\\u0061b:1}
+> SELECT json_valid(CAST(x'7b5c7530303631623a317d' AS TEXT)), json_valid(CAST(x'7b5c7530303631623a317d' AS TEXT), 2), json_error_position(CAST(x'7b5c7530303631623a317d' AS TEXT))
+0 | 1 | 0
+> SELECT json_extract(CAST(x'7b5c7530303631623a317d' AS TEXT), '$[0]'), json_type(CAST(x'7b5c7530303631623a317d' AS TEXT), '$[0]')
+NULL | NULL
+# /*x*/[1]//y
+> SELECT json_valid(CAST(x'2f2a782a2f5b315d2f2f79' AS TEXT)), json_valid(CAST(x'2f2a782a2f5b315d2f2f79' AS TEXT), 2), json_error_position(CAST(x'2f2a782a2f5b315d2f2f79' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'2f2a782a2f5b315d2f2f79' AS TEXT)), json_extract(CAST(x'2f2a782a2f5b315d2f2f79' AS TEXT), '$[0]'), json_type(CAST(x'2f2a782a2f5b315d2f2f79' AS TEXT), '$[0]')
+'[1]' | 1 | 'integer'
+# [1]/*
+> SELECT json_valid(CAST(x'5b315d2f2a' AS TEXT)), json_valid(CAST(x'5b315d2f2a' AS TEXT), 2), json_error_position(CAST(x'5b315d2f2a' AS TEXT))
+0 | 0 | 4
+> SELECT json(CAST(x'5b315d2f2a' AS TEXT)), json_extract(CAST(x'5b315d2f2a' AS TEXT), '$[0]'), json_type(CAST(x'5b315d2f2a' AS TEXT), '$[0]')
+error
+# [1] x
+> SELECT json_valid(CAST(x'5b315d2078' AS TEXT)), json_valid(CAST(x'5b315d2078' AS TEXT), 2), json_error_position(CAST(x'5b315d2078' AS TEXT))
+0 | 0 | 5
+> SELECT json(CAST(x'5b315d2078' AS TEXT)), json_extract(CAST(x'5b315d2078' AS TEXT), '$[0]'), json_type(CAST(x'5b315d2078' AS TEXT), '$[0]')
+error
+# // only
+> SELECT json_valid(CAST(x'2f2f206f6e6c79' AS TEXT)), json_valid(CAST(x'2f2f206f6e6c79' AS TEXT), 2), json_error_position(CAST(x'2f2f206f6e6c79' AS TEXT))
+0 | 0 | 1
+> SELECT json(CAST(x'2f2f206f6e6c79' AS TEXT)), json_extract(CAST(x'2f2f206f6e6c79' AS TEXT), '$[0]'), json_type(CAST(x'2f2f206f6e6c79' AS TEXT), '$[0]')
+error
+# ["\\q"]
+> SELECT json_valid(CAST(x'5b225c71225d' AS TEXT)), json_valid(CAST(x'5b225c71225d' AS TEXT), 2), json_error_position(CAST(x'5b225c71225d' AS TEXT))
+0 | 0 | 4
+> SELECT json(CAST(x'5b225c71225d' AS TEXT)), json_extract(CAST(x'5b225c71225d' AS TEXT), '$[0]'), json_type(CAST(x'5b225c71225d' AS TEXT), '$[0]')
+error
+# ["\\x4"]
+> SELECT json_valid(CAST(x'5b225c7834225d' AS TEXT)), json_valid(CAST(x'5b225c7834225d' AS TEXT), 2), json_error_position(CAST(x'5b225c7834225d' AS TEXT))
+0 | 0 | 4
+> SELECT json_extract(CAST(x'5b225c7834225d' AS TEXT), '$[0]'), json_type(CAST(x'5b225c7834225d' AS TEXT), '$[0]')
+error
+# ["\\01"]
+> SELECT json_valid(CAST(x'5b225c3031225d' AS TEXT)), json_valid(CAST(x'5b225c3031225d' AS TEXT), 2), json_error_position(CAST(x'5b225c3031225d' AS TEXT))
+0 | 0 | 4
+> SELECT json_extract(CAST(x'5b225c3031225d' AS TEXT), '$[0]'), json_type(CAST(x'5b225c3031225d' AS TEXT), '$[0]')
+error
+# [\'a\\"b\']
+> SELECT json_valid(CAST(x'5b27615c2262275d' AS TEXT)), json_valid(CAST(x'5b27615c2262275d' AS TEXT), 2), json_error_position(CAST(x'5b27615c2262275d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b27615c2262275d' AS TEXT)), json_extract(CAST(x'5b27615c2262275d' AS TEXT), '$[0]'), json_type(CAST(x'5b27615c2262275d' AS TEXT), '$[0]')
+'["a\\"b"]' | 'a"b' | 'text'
+# ['it\\'s']
+> SELECT json_valid(CAST(x'5b2769745c2773275d' AS TEXT)), json_valid(CAST(x'5b2769745c2773275d' AS TEXT), 2), json_error_position(CAST(x'5b2769745c2773275d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b2769745c2773275d' AS TEXT)), json_extract(CAST(x'5b2769745c2773275d' AS TEXT), '$[0]'), json_type(CAST(x'5b2769745c2773275d' AS TEXT), '$[0]')
+'["it's"]' | 'it's' | 'text'
+# [0x]
+> SELECT json_valid(CAST(x'5b30785d' AS TEXT)), json_valid(CAST(x'5b30785d' AS TEXT), 2), json_error_position(CAST(x'5b30785d' AS TEXT))
+0 | 0 | 3
+> SELECT json(CAST(x'5b30785d' AS TEXT)), json_extract(CAST(x'5b30785d' AS TEXT), '$[0]'), json_type(CAST(x'5b30785d' AS TEXT), '$[0]')
+error
+# [0x1.5]
+> SELECT json_valid(CAST(x'5b3078312e355d' AS TEXT)), json_valid(CAST(x'5b3078312e355d' AS TEXT), 2), json_error_position(CAST(x'5b3078312e355d' AS TEXT))
+0 | 0 | 5
+> SELECT json(CAST(x'5b3078312e355d' AS TEXT)), json_extract(CAST(x'5b3078312e355d' AS TEXT), '$[0]'), json_type(CAST(x'5b3078312e355d' AS TEXT), '$[0]')
+error
+# [\xa01\u2003]
+> SELECT json_valid(CAST(x'5bc2a031e280835d' AS TEXT)), json_valid(CAST(x'5bc2a031e280835d' AS TEXT), 2), json_error_position(CAST(x'5bc2a031e280835d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5bc2a031e280835d' AS TEXT)), json_extract(CAST(x'5bc2a031e280835d' AS TEXT), '$[0]'), json_type(CAST(x'5bc2a031e280835d' AS TEXT), '$[0]')
+'[1]' | 1 | 'integer'
+# \ufeff[1]
+> SELECT json_valid(CAST(x'efbbbf5b315d' AS TEXT)), json_valid(CAST(x'efbbbf5b315d' AS TEXT), 2), json_error_position(CAST(x'efbbbf5b315d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'efbbbf5b315d' AS TEXT)), json_extract(CAST(x'efbbbf5b315d' AS TEXT), '$[0]'), json_type(CAST(x'efbbbf5b315d' AS TEXT), '$[0]')
+'[1]' | 1 | 'integer'
+# "abc
+> SELECT json_valid(CAST(x'22616263' AS TEXT)), json_valid(CAST(x'22616263' AS TEXT), 2), json_error_position(CAST(x'22616263' AS TEXT))
+0 | 0 | 5
+> SELECT json(CAST(x'22616263' AS TEXT)), json_extract(CAST(x'22616263' AS TEXT), '$[0]'), json_type(CAST(x'22616263' AS TEXT), '$[0]')
+error
+# [1
+> SELECT json_valid(CAST(x'5b31' AS TEXT)), json_valid(CAST(x'5b31' AS TEXT), 2), json_error_position(CAST(x'5b31' AS TEXT))
+0 | 0 | 3
+> SELECT json(CAST(x'5b31' AS TEXT)), json_extract(CAST(x'5b31' AS TEXT), '$[0]'), json_type(CAST(x'5b31' AS TEXT), '$[0]')
+error
+# {"a":1
+> SELECT json_valid(CAST(x'7b2261223a31' AS TEXT)), json_valid(CAST(x'7b2261223a31' AS TEXT), 2), json_error_position(CAST(x'7b2261223a31' AS TEXT))
+0 | 0 | 7
+> SELECT json(CAST(x'7b2261223a31' AS TEXT)), json_extract(CAST(x'7b2261223a31' AS TEXT), '$[0]'), json_type(CAST(x'7b2261223a31' AS TEXT), '$[0]')
+error
+# tru
+> SELECT json_valid(CAST(x'747275' AS TEXT)), json_valid(CAST(x'747275' AS TEXT), 2), json_error_position(CAST(x'747275' AS TEXT))
+0 | 0 | 1
+> SELECT json(CAST(x'747275' AS TEXT)), json_extract(CAST(x'747275' AS TEXT), '$[0]'), json_type(CAST(x'747275' AS TEXT), '$[0]')
+error
+# true
+> SELECT json_valid(CAST(x'74727565' AS TEXT)), json_valid(CAST(x'74727565' AS TEXT), 2), json_error_position(CAST(x'74727565' AS TEXT))
+1 | 1 | 0
+> SELECT json(CAST(x'74727565' AS TEXT)), json_extract(CAST(x'74727565' AS TEXT), '$[0]'), json_type(CAST(x'74727565' AS TEXT), '$[0]')
+'true' | NULL | NULL
+# True
+> SELECT json_valid(CAST(x'54727565' AS TEXT)), json_valid(CAST(x'54727565' AS TEXT), 2), json_error_position(CAST(x'54727565' AS TEXT))
+0 | 0 | 1
+> SELECT json(CAST(x'54727565' AS TEXT)), json_extract(CAST(x'54727565' AS TEXT), '$[0]'), json_type(CAST(x'54727565' AS TEXT), '$[0]')
+error
+# null
+> SELECT json_valid(CAST(x'6e756c6c' AS TEXT)), json_valid(CAST(x'6e756c6c' AS TEXT), 2), json_error_position(CAST(x'6e756c6c' AS TEXT))
+1 | 1 | 0
+> SELECT json(CAST(x'6e756c6c' AS TEXT)), json_extract(CAST(x'6e756c6c' AS TEXT), '$[0]'), json_type(CAST(x'6e756c6c' AS TEXT), '$[0]')
+'null' | NULL | NULL
+# 
+> SELECT json_valid(CAST(x'' AS TEXT)), json_valid(CAST(x'' AS TEXT), 2), json_error_position(CAST(x'' AS TEXT))
+0 | 0 | 1
+> SELECT json(CAST(x'' AS TEXT)), json_extract(CAST(x'' AS TEXT), '$[0]'), json_type(CAST(x'' AS TEXT), '$[0]')
+error
+#  
+> SELECT json_valid(CAST(x'20' AS TEXT)), json_valid(CAST(x'20' AS TEXT), 2), json_error_position(CAST(x'20' AS TEXT))
+0 | 0 | 1
+> SELECT json(CAST(x'20' AS TEXT)), json_extract(CAST(x'20' AS TEXT), '$[0]'), json_type(CAST(x'20' AS TEXT), '$[0]')
+error
+# [1 2]
+> SELECT json_valid(CAST(x'5b3120325d' AS TEXT)), json_valid(CAST(x'5b3120325d' AS TEXT), 2), json_error_position(CAST(x'5b3120325d' AS TEXT))
+0 | 0 | 4
+> SELECT json(CAST(x'5b3120325d' AS TEXT)), json_extract(CAST(x'5b3120325d' AS TEXT), '$[0]'), json_type(CAST(x'5b3120325d' AS TEXT), '$[0]')
+error
+# {"a" 1}
+> SELECT json_valid(CAST(x'7b22612220317d' AS TEXT)), json_valid(CAST(x'7b22612220317d' AS TEXT), 2), json_error_position(CAST(x'7b22612220317d' AS TEXT))
+0 | 0 | 6
+> SELECT json(CAST(x'7b22612220317d' AS TEXT)), json_extract(CAST(x'7b22612220317d' AS TEXT), '$[0]'), json_type(CAST(x'7b22612220317d' AS TEXT), '$[0]')
+error
+# [1e999]
+> SELECT json_valid(CAST(x'5b31653939395d' AS TEXT)), json_valid(CAST(x'5b31653939395d' AS TEXT), 2), json_error_position(CAST(x'5b31653939395d' AS TEXT))
+1 | 1 | 0
+> SELECT json(CAST(x'5b31653939395d' AS TEXT)), json_extract(CAST(x'5b31653939395d' AS TEXT), '$[0]'), json_type(CAST(x'5b31653939395d' AS TEXT), '$[0]')
+'[1e999]' | inf | 'real'
+# [-0]
+> SELECT json_valid(CAST(x'5b2d305d' AS TEXT)), json_valid(CAST(x'5b2d305d' AS TEXT), 2), json_error_position(CAST(x'5b2d305d' AS TEXT))
+1 | 1 | 0
+> SELECT json(CAST(x'5b2d305d' AS TEXT)), json_extract(CAST(x'5b2d305d' AS TEXT), '$[0]'), json_type(CAST(x'5b2d305d' AS TEXT), '$[0]')
+'[-0]' | 0 | 'integer'
+# [+0.0]
+> SELECT json_valid(CAST(x'5b2b302e305d' AS TEXT)), json_valid(CAST(x'5b2b302e305d' AS TEXT), 2), json_error_position(CAST(x'5b2b302e305d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b2b302e305d' AS TEXT)), json_extract(CAST(x'5b2b302e305d' AS TEXT), '$[0]'), json_type(CAST(x'5b2b302e305d' AS TEXT), '$[0]')
+'[0.0]' | 0.0 | 'real'
+# [.]
+> SELECT json_valid(CAST(x'5b2e5d' AS TEXT)), json_valid(CAST(x'5b2e5d' AS TEXT), 2), json_error_position(CAST(x'5b2e5d' AS TEXT))
+0 | 0 | 2
+> SELECT json(CAST(x'5b2e5d' AS TEXT)), json_extract(CAST(x'5b2e5d' AS TEXT), '$[0]'), json_type(CAST(x'5b2e5d' AS TEXT), '$[0]')
+error
+# [1.e5]
+> SELECT json_valid(CAST(x'5b312e65355d' AS TEXT)), json_valid(CAST(x'5b312e65355d' AS TEXT), 2), json_error_position(CAST(x'5b312e65355d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b312e65355d' AS TEXT)), json_extract(CAST(x'5b312e65355d' AS TEXT), '$[0]'), json_type(CAST(x'5b312e65355d' AS TEXT), '$[0]')
+'[1.0e5]' | 100000.0 | 'real'
+# [0.]
+> SELECT json_valid(CAST(x'5b302e5d' AS TEXT)), json_valid(CAST(x'5b302e5d' AS TEXT), 2), json_error_position(CAST(x'5b302e5d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b302e5d' AS TEXT)), json_extract(CAST(x'5b302e5d' AS TEXT), '$[0]'), json_type(CAST(x'5b302e5d' AS TEXT), '$[0]')
+'[0.0]' | 0.0 | 'real'
+# [00]
+> SELECT json_valid(CAST(x'5b30305d' AS TEXT)), json_valid(CAST(x'5b30305d' AS TEXT), 2), json_error_position(CAST(x'5b30305d' AS TEXT))
+0 | 0 | 3
+> SELECT json(CAST(x'5b30305d' AS TEXT)), json_extract(CAST(x'5b30305d' AS TEXT), '$[0]'), json_type(CAST(x'5b30305d' AS TEXT), '$[0]')
+error
+# ["\u2028"]
+> SELECT json_valid(CAST(x'5b22e280a8225d' AS TEXT)), json_valid(CAST(x'5b22e280a8225d' AS TEXT), 2), json_error_position(CAST(x'5b22e280a8225d' AS TEXT))
+1 | 1 | 0
+> SELECT json(CAST(x'5b22e280a8225d' AS TEXT)), json_extract(CAST(x'5b22e280a8225d' AS TEXT), '$[0]'), json_type(CAST(x'5b22e280a8225d' AS TEXT), '$[0]')
+'[" "]' | ' ' | 'text'
+# ["a\\\r\nb"]
+> SELECT json_valid(CAST(x'5b22615c0d0a62225d' AS TEXT)), json_valid(CAST(x'5b22615c0d0a62225d' AS TEXT), 2), json_error_position(CAST(x'5b22615c0d0a62225d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b22615c0d0a62225d' AS TEXT)), json_extract(CAST(x'5b22615c0d0a62225d' AS TEXT), '$[0]'), json_type(CAST(x'5b22615c0d0a62225d' AS TEXT), '$[0]')
+'["ab"]' | 'ab' | 'text'
+# ["a\\\u2028b"]
+> SELECT json_valid(CAST(x'5b22615ce280a862225d' AS TEXT)), json_valid(CAST(x'5b22615ce280a862225d' AS TEXT), 2), json_error_position(CAST(x'5b22615ce280a862225d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'5b22615ce280a862225d' AS TEXT)), json_extract(CAST(x'5b22615ce280a862225d' AS TEXT), '$[0]'), json_type(CAST(x'5b22615ce280a862225d' AS TEXT), '$[0]')
+'["ab"]' | 'ab' | 'text'
+# {true:1,null:2}
+> SELECT json_valid(CAST(x'7b747275653a312c6e756c6c3a327d' AS TEXT)), json_valid(CAST(x'7b747275653a312c6e756c6c3a327d' AS TEXT), 2), json_error_position(CAST(x'7b747275653a312c6e756c6c3a327d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'7b747275653a312c6e756c6c3a327d' AS TEXT)), json_extract(CAST(x'7b747275653a312c6e756c6c3a327d' AS TEXT), '$[0]'), json_type(CAST(x'7b747275653a312c6e756c6c3a327d' AS TEXT), '$[0]')
+'{"true":1,"null":2}' | NULL | NULL
+# [- 1]
+> SELECT json_valid(CAST(x'5b2d20315d' AS TEXT)), json_valid(CAST(x'5b2d20315d' AS TEXT), 2), json_error_position(CAST(x'5b2d20315d' AS TEXT))
+0 | 0 | 2
+> SELECT json(CAST(x'5b2d20315d' AS TEXT)), json_extract(CAST(x'5b2d20315d' AS TEXT), '$[0]'), json_type(CAST(x'5b2d20315d' AS TEXT), '$[0]')
+error
+# [--1]
+> SELECT json_valid(CAST(x'5b2d2d315d' AS TEXT)), json_valid(CAST(x'5b2d2d315d' AS TEXT), 2), json_error_position(CAST(x'5b2d2d315d' AS TEXT))
+0 | 0 | 2
+> SELECT json(CAST(x'5b2d2d315d' AS TEXT)), json_extract(CAST(x'5b2d2d315d' AS TEXT), '$[0]'), json_type(CAST(x'5b2d2d315d' AS TEXT), '$[0]')
+error
+# ["\\ud83d\\ude00"]
+> SELECT json_valid(CAST(x'5b225c75643833645c7564653030225d' AS TEXT)), json_valid(CAST(x'5b225c75643833645c7564653030225d' AS TEXT), 2), json_error_position(CAST(x'5b225c75643833645c7564653030225d' AS TEXT))
+1 | 1 | 0
+> SELECT json_extract(CAST(x'5b225c75643833645c7564653030225d' AS TEXT), '$[0]'), json_type(CAST(x'5b225c75643833645c7564653030225d' AS TEXT), '$[0]')
+'😀' | 'text'
+# {"a":1}{"b":2}
+> SELECT json_valid(CAST(x'7b2261223a317d7b2262223a327d' AS TEXT)), json_valid(CAST(x'7b2261223a317d7b2262223a327d' AS TEXT), 2), json_error_position(CAST(x'7b2261223a317d7b2262223a327d' AS TEXT))
+0 | 0 | 8
+> SELECT json(CAST(x'7b2261223a317d7b2262223a327d' AS TEXT)), json_extract(CAST(x'7b2261223a317d7b2262223a327d' AS TEXT), '$[0]'), json_type(CAST(x'7b2261223a317d7b2262223a327d' AS TEXT), '$[0]')
+error
+# {a:1,a:2}
+> SELECT json_valid(CAST(x'7b613a312c613a327d' AS TEXT)), json_valid(CAST(x'7b613a312c613a327d' AS TEXT), 2), json_error_position(CAST(x'7b613a312c613a327d' AS TEXT))
+0 | 1 | 0
+> SELECT json(CAST(x'7b613a312c613a327d' AS TEXT)), json_extract(CAST(x'7b613a312c613a327d' AS TEXT), '$[0]'), json_type(CAST(x'7b613a312c613a327d' AS TEXT), '$[0]')
+'{"a":1,"a":2}' | NULL | NULL

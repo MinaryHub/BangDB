@@ -2,6 +2,7 @@ package sql
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -28,7 +29,67 @@ type fmtBuf struct {
 	col func(*ColumnRef) string // nil: [table.]name
 }
 
+// formatOperand writes e as the operand of an operator, in parentheses
+// unless it is self-contained. The text is stored in the catalog (defaults,
+// CHECK, index expressions), so it must read back as the same expression.
+func formatOperand(sb *fmtBuf, e Expr) {
+	paren := false
+	switch x := e.(type) {
+	case *Unary, *IsNull, *IsTrue, *In, *Between, *Like, *Collate:
+		paren = true
+	case *Literal:
+		switch v := x.Value.(type) {
+		case int64:
+			paren = v < 0
+		case float64:
+			paren = v < 0 || math.Signbit(v)
+		}
+	}
+	if paren {
+		sb.WriteString("(")
+	}
+	formatExpr(sb, e)
+	if paren {
+		sb.WriteString(")")
+	}
+}
+
+func formatList(sb *fmtBuf, list []Expr) {
+	for i, a := range list {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		formatExpr(sb, a)
+	}
+}
+
+func formatOrder(sb *fmtBuf, items []OrderItem) {
+	sb.WriteString("ORDER BY ")
+	for i, o := range items {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		formatExpr(sb, o.Expr)
+		if o.Desc {
+			sb.WriteString(" DESC")
+		}
+		if o.NullsFlip {
+			if o.Desc {
+				sb.WriteString(" NULLS FIRST")
+			} else {
+				sb.WriteString(" NULLS LAST")
+			}
+		}
+	}
+}
+
 func formatExpr(sb *fmtBuf, e Expr) {
+	not := func(b bool, s string) {
+		if b {
+			sb.WriteString(" NOT")
+		}
+		sb.WriteString(s)
+	}
 	switch x := e.(type) {
 	case *Literal:
 		switch v := x.Value.(type) {
@@ -37,6 +98,13 @@ func formatExpr(sb *fmtBuf, e Expr) {
 		case int64:
 			sb.WriteString(strconv.FormatInt(v, 10))
 		case float64:
+			if math.IsInf(v, 0) {
+				if v < 0 {
+					sb.WriteString("-")
+				}
+				sb.WriteString("9e999")
+				return
+			}
 			s := strconv.FormatFloat(v, 'g', -1, 64)
 			if !strings.ContainsAny(s, ".eEn") { // keep it a REAL literal
 				s += ".0"
@@ -68,122 +136,69 @@ func formatExpr(sb *fmtBuf, e Expr) {
 		} else {
 			sb.WriteString(x.Op)
 		}
-		formatExpr(sb, x.X)
+		formatOperand(sb, x.X)
 	case *Binary:
 		sb.WriteString("(")
-		formatExpr(sb, x.L)
+		formatOperand(sb, x.L)
 		sb.WriteString(" " + x.Op + " ")
-		formatExpr(sb, x.R)
+		formatOperand(sb, x.R)
+		sb.WriteString(")")
+	case *Row:
+		sb.WriteString("(")
+		formatList(sb, x.Items)
 		sb.WriteString(")")
 	case *IsNull:
-		formatExpr(sb, x.X)
+		formatOperand(sb, x.X)
 		if x.Not {
 			sb.WriteString(" IS NOT NULL")
 		} else {
 			sb.WriteString(" IS NULL")
 		}
+	case *IsTrue:
+		formatOperand(sb, x.X)
+		sb.WriteString(" IS")
+		not(x.Not, " "+strings.ToUpper(strconv.FormatBool(x.Want)))
 	case *In:
-		formatExpr(sb, x.X)
-		if x.Not {
-			sb.WriteString(" NOT")
+		formatOperand(sb, x.X)
+		if x.Op != "" {
+			q := " ANY (SELECT ...)"
+			if x.All {
+				q = " ALL (SELECT ...)"
+			}
+			sb.WriteString(" " + x.Op + q)
+			break
 		}
-		sb.WriteString(" IN (")
+		not(x.Not, " IN (")
 		if x.Sub != nil {
 			sb.WriteString("SELECT ...")
 		}
-		for i, a := range x.List {
-			if i > 0 {
-				sb.WriteString(", ")
-			}
-			formatExpr(sb, a)
-		}
+		formatList(sb, x.List)
 		sb.WriteString(")")
 	case *Between:
-		formatExpr(sb, x.X)
-		if x.Not {
-			sb.WriteString(" NOT")
-		}
-		sb.WriteString(" BETWEEN ")
-		formatExpr(sb, x.Lo)
+		formatOperand(sb, x.X)
+		not(x.Not, " BETWEEN ")
+		formatOperand(sb, x.Lo)
 		sb.WriteString(" AND ")
-		formatExpr(sb, x.Hi)
+		formatOperand(sb, x.Hi)
 	case *Like:
-		formatExpr(sb, x.X)
-		if x.Not {
-			sb.WriteString(" NOT")
+		formatOperand(sb, x.X)
+		not(x.Not, " "+x.Op+" ")
+		formatOperand(sb, x.Pattern)
+		if x.Escape != nil {
+			sb.WriteString(" ESCAPE ")
+			formatOperand(sb, x.Escape)
 		}
-		sb.WriteString(" LIKE ")
-		formatExpr(sb, x.Pattern)
 	case *Func:
-		switch x.Name {
-		case "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME":
-			sb.WriteString(x.Name)
-			return
-		case "CAST":
-			sb.WriteString("CAST(")
-			formatExpr(sb, x.Args[0])
-			sb.WriteString(" AS " + x.Args[1].(*Literal).Value.(string) + ")")
-			return
-		}
-		sb.WriteString(x.Name + "(")
-		if x.Star {
-			sb.WriteString("*")
-		}
-		if x.Distinct {
-			sb.WriteString("DISTINCT ")
-		}
-		for i, a := range x.Args {
-			if i > 0 {
-				sb.WriteString(", ")
-			}
-			formatExpr(sb, a)
-		}
-		sb.WriteString(")")
-		if x.Over != nil {
-			sb.WriteString(" OVER (")
-			sep := ""
-			if len(x.Over.PartitionBy) > 0 {
-				sb.WriteString("PARTITION BY ")
-				for i, a := range x.Over.PartitionBy {
-					if i > 0 {
-						sb.WriteString(", ")
-					}
-					formatExpr(sb, a)
-				}
-				sep = " "
-			}
-			if len(x.Over.OrderBy) > 0 {
-				sb.WriteString(sep + "ORDER BY ")
-				for i, o := range x.Over.OrderBy {
-					if i > 0 {
-						sb.WriteString(", ")
-					}
-					formatExpr(sb, o.Expr)
-					if o.Desc {
-						sb.WriteString(" DESC")
-					}
-				}
-				sep = " "
-			}
-			if f := x.Over.Frame; f != nil {
-				sb.WriteString(sep)
-				if f.Rows {
-					sb.WriteString("ROWS BETWEEN ")
-				} else {
-					sb.WriteString("RANGE BETWEEN ")
-				}
-				formatBound(sb, f.Start)
-				sb.WriteString(" AND ")
-				formatBound(sb, f.End)
-			}
-			sb.WriteString(")")
-		}
+		formatFunc(sb, x)
 	case *Collate:
-		formatExpr(sb, x.X)
+		formatOperand(sb, x.X)
 		sb.WriteString(" COLLATE " + x.Name)
 	case *Subquery:
 		sb.WriteString("(SELECT ...)")
 	case *Exists:
+		if x.Not {
+			sb.WriteString("NOT ")
+		}
 		sb.WriteString("EXISTS (SELECT ...)")
 	case *Case:
 		sb.WriteString("CASE")
@@ -207,6 +222,71 @@ func formatExpr(sb *fmtBuf, e Expr) {
 	}
 }
 
+func formatFunc(sb *fmtBuf, x *Func) {
+	switch x.Name {
+	case "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME":
+		sb.WriteString(x.Name)
+		return
+	case "CAST":
+		sb.WriteString("CAST(")
+		formatExpr(sb, x.Args[0])
+		sb.WriteString(" AS " + x.Args[1].(*Literal).Value.(string) + ")")
+		return
+	}
+	sb.WriteString(x.Name + "(")
+	if x.Star {
+		sb.WriteString("*")
+	}
+	if x.Distinct {
+		sb.WriteString("DISTINCT ")
+	}
+	formatList(sb, x.Args)
+	if len(x.OrderBy) > 0 {
+		sb.WriteString(" ")
+		formatOrder(sb, x.OrderBy)
+	}
+	sb.WriteString(")")
+	if x.Filter != nil {
+		sb.WriteString(" FILTER (WHERE ")
+		formatExpr(sb, x.Filter)
+		sb.WriteString(")")
+	}
+	if x.Over == nil {
+		return
+	}
+	sb.WriteString(" OVER (")
+	sep := ""
+	if len(x.Over.PartitionBy) > 0 {
+		sb.WriteString("PARTITION BY ")
+		formatList(sb, x.Over.PartitionBy)
+		sep = " "
+	}
+	if len(x.Over.OrderBy) > 0 {
+		sb.WriteString(sep)
+		formatOrder(sb, x.Over.OrderBy)
+		sep = " "
+	}
+	if f := x.Over.Frame; f != nil {
+		sb.WriteString(sep)
+		switch {
+		case f.Rows:
+			sb.WriteString("ROWS")
+		case f.Groups:
+			sb.WriteString("GROUPS")
+		default:
+			sb.WriteString("RANGE")
+		}
+		sb.WriteString(" BETWEEN ")
+		formatBound(sb, f.Start)
+		sb.WriteString(" AND ")
+		formatBound(sb, f.End)
+		if f.Exclude != "" {
+			sb.WriteString(" EXCLUDE " + f.Exclude)
+		}
+	}
+	sb.WriteString(")")
+}
+
 // ParseExpr parses a single expression.
 func ParseExpr(src string) (Expr, error) {
 	toks, err := lex(src)
@@ -215,6 +295,9 @@ func ParseExpr(src string) (Expr, error) {
 	}
 	p := &parser{toks: toks, src: src}
 	e, err := p.parseExpr()
+	if err == nil {
+		err = p.resolveWindows(nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -233,10 +316,10 @@ func formatBound(sb *fmtBuf, b FrameBound) {
 	case CurrentRow:
 		sb.WriteString("CURRENT ROW")
 	case Preceding:
-		formatExpr(sb, b.N)
+		formatOperand(sb, b.N)
 		sb.WriteString(" PRECEDING")
 	default:
-		formatExpr(sb, b.N)
+		formatOperand(sb, b.N)
 		sb.WriteString(" FOLLOWING")
 	}
 }
@@ -252,6 +335,9 @@ var keywords = map[string]bool{
 	"RENAME": true, "REPLACE": true, "RIGHT": true, "ROLLBACK": true, "ROW": true, "ROWS": true, "TABLE": true,
 	"TO": true, "TRANSACTION": true, "TRUE": true, "UNBOUNDED": true, "UNIQUE": true, "UPDATE": true,
 	"USING": true, "VACUUM": true, "VIEW": true, "WITH": true, "CAST": true, "ESCAPE": true, "GLOB": true,
+	"REGEXP": true, "ISNULL": true, "NOTNULL": true, "FILTER": true, "NULLS": true, "WINDOW": true, "FETCH": true,
+	"NATURAL": true, "INDEXED": true, "SAVEPOINT": true, "RELEASE": true, "REINDEX": true, "TRIGGER": true,
+	"EXCLUDE": true, "GROUPS": true, "GENERATED": true,
 }
 
 // QuoteIdent returns name as an SQL identifier, double-quoted when it is

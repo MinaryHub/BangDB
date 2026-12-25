@@ -1,0 +1,250 @@
+# DDL, constraints, generated columns, indexes, views, schema tables.
+> CREATE TABLE a (id INTEGER PRIMARY KEY, x INT, s TEXT)
+> INSERT INTO a VALUES (1, 10, 'one'), (2, 20, 'two'), (3, NULL, 'Three')
+> CREATE TABLE a (z)
+error
+> CREATE TABLE IF NOT EXISTS a (z)
+> CREATE TABLE dup (x INT, X TEXT)
+error
+> CREATE TABLE two (a INTEGER PRIMARY KEY, b INT PRIMARY KEY)
+error
+> ALTER TABLE a ADD COLUMN d INT DEFAULT 5 NOT NULL
+> ALTER TABLE a ADD COLUMN e INT NOT NULL
+error
+> ALTER TABLE a ADD COLUMN f INT CHECK (f IS NULL OR f > 0)
+> ALTER TABLE a ADD COLUMN g INT AS (x * 2)
+> SELECT * FROM a ORDER BY id
+1 | 10 | 'one' | 5 | NULL | 20
+2 | 20 | 'two' | 5 | NULL | 40
+3 | NULL | 'Three' | 5 | NULL | NULL
+> INSERT INTO a (id, x, f) VALUES (4, 1, 0)
+error
+> INSERT INTO a (id, x, f) VALUES (4, 1, 3) RETURNING *
+4 | 1 | NULL | 5 | 3 | 2
+> INSERT INTO a (id, g) VALUES (5, 1)
+error
+> UPDATE a SET g = 3
+error
+> ALTER TABLE a RENAME COLUMN x TO xx
+> SELECT xx, g FROM a ORDER BY id
+10 | 20
+20 | 40
+NULL | NULL
+1 | 2
+> SELECT x FROM a
+error
+> ALTER TABLE a DROP COLUMN d
+> ALTER TABLE a DROP COLUMN xx
+error
+> ALTER TABLE a DROP COLUMN nosuch
+error
+> SELECT * FROM a ORDER BY id
+1 | 10 | 'one' | NULL | 20
+2 | 20 | 'two' | NULL | 40
+3 | NULL | 'Three' | NULL | NULL
+4 | 1 | NULL | 3 | 2
+> ALTER TABLE a RENAME TO aa
+> SELECT count(*) FROM aa
+4
+> SELECT count(*) FROM a
+error
+> CREATE TABLE c AS SELECT id, s, id + 1 AS n FROM aa WHERE id < 3
+> SELECT *, typeof(n) FROM c
+1 | 'one' | 2 | 'integer'
+2 | 'two' | 3 | 'integer'
+> CREATE TABLE IF NOT EXISTS c AS SELECT 1
+> SELECT count(*) FROM c
+2
+
+# Chained generated columns and computed defaults.
+> CREATE TABLE g (a INT, c INT AS (b * 2) STORED, b INT AS (a + 1), d TEXT DEFAULT (upper('x') || 1), e INT DEFAULT -3)
+> INSERT INTO g (a) VALUES (1), (NULL), (5)
+> SELECT * FROM g
+1 | 4 | 2 | 'X1' | -3
+NULL | NULL | NULL | 'X1' | -3
+5 | 12 | 6 | 'X1' | -3
+> UPDATE g SET a = a * 10
+> SELECT * FROM g WHERE c > 20
+10 | 22 | 11 | 'X1' | -3
+50 | 102 | 51 | 'X1' | -3
+> CREATE INDEX g_c ON g (c)
+> SELECT a FROM g WHERE c = 102
+50
+> CREATE TABLE loop (a INT AS (b), b INT AS (a))
+error
+
+# Unique indexes on expressions, partial ones, and collations.
+> CREATE UNIQUE INDEX aa_s ON aa (lower(s))
+> INSERT INTO aa (id, s) VALUES (9, 'ONE')
+error
+> INSERT INTO aa (id, s) VALUES (9, 'ONE') ON CONFLICT (lower(s)) DO UPDATE SET s = 'uno'
+> SELECT id, s FROM aa ORDER BY lower(s)
+4 | NULL
+3 | 'Three'
+2 | 'two'
+1 | 'uno'
+> CREATE TABLE pt (k INT, v INT, w TEXT)
+> CREATE UNIQUE INDEX pt_k ON pt (k) WHERE v IS NOT NULL
+> INSERT INTO pt VALUES (1, 1, 'a'), (1, NULL, 'b'), (1, NULL, 'c')
+> INSERT INTO pt VALUES (1, 2, 'd')
+error
+> INSERT INTO pt VALUES (1, 2, 'd') ON CONFLICT (k) WHERE v IS NOT NULL DO UPDATE SET w = excluded.w
+> SELECT * FROM pt ORDER BY w
+1 | NULL | 'b'
+1 | NULL | 'c'
+1 | 1 | 'd'
+> CREATE UNIQUE INDEX pt_w ON pt (w COLLATE NOCASE)
+> INSERT INTO pt VALUES (5, 5, 'D')
+error
+> CREATE INDEX pt_kv ON pt (k DESC, v)
+> SELECT v, w FROM pt WHERE k = 1 ORDER BY k DESC, v
+NULL | 'b'
+NULL | 'c'
+1 | 'd'
+> SELECT w FROM pt INDEXED BY pt_kv WHERE k = 1 ORDER BY w
+'b'
+'c'
+'d'
+> SELECT w FROM pt INDEXED BY nosuch
+error
+> SELECT w FROM pt NOT INDEXED WHERE k = 1 ORDER BY w
+'b'
+'c'
+'d'
+> DROP INDEX pt_kv
+> DROP INDEX pt_kv
+error
+> DROP INDEX IF EXISTS pt_kv
+> REINDEX
+> REINDEX pt
+
+# Views.
+> CREATE VIEW w AS SELECT id, s FROM aa WHERE id < 3
+> SELECT * FROM w ORDER BY id
+1 | 'uno'
+2 | 'two'
+> INSERT INTO w VALUES (1, 'a')
+error
+> CREATE VIEW w AS SELECT 1
+error
+> CREATE VIEW IF NOT EXISTS w AS SELECT 1
+> SELECT type, name, tbl_name FROM sqlite_schema WHERE name IN ('aa', 'aa_s', 'w', 'nosuch') ORDER BY name
+'table' | 'aa' | 'aa'
+'index' | 'aa_s' | 'aa'
+'view' | 'w' | 'w'
+> SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'p%'
+1
+> DROP VIEW w
+> DROP VIEW w
+error
+> DROP VIEW IF EXISTS w
+> DROP TABLE w
+error
+> DROP TABLE IF EXISTS w
+
+# Constraints.
+> CREATE TABLE k (a INT, b TEXT NOT NULL, c INT CONSTRAINT pos CHECK (c > 0), PRIMARY KEY (a, b), UNIQUE (b, c), CHECK (a < 100))
+> INSERT INTO k VALUES (1, 'x', 1), (1, 'y', 1), (2, 'x', 2)
+> INSERT INTO k VALUES (1, 'x', 5)
+error
+> INSERT INTO k VALUES (3, 'x', 2)
+error
+> INSERT INTO k VALUES (3, 'x', 0)
+error
+> INSERT INTO k VALUES (300, 'x', 9)
+error
+> INSERT INTO k VALUES (3, NULL, 9)
+error
+> INSERT INTO k VALUES (3, 'z', NULL)
+> INSERT OR IGNORE INTO k VALUES (1, 'x', 5), (4, 'q', -1), (5, NULL, 1), (6, 'six', 6)
+> SELECT * FROM k ORDER BY a, b
+1 | 'x' | 1
+1 | 'y' | 1
+2 | 'x' | 2
+3 | 'z' | NULL
+6 | 'six' | 6
+> UPDATE k SET a = a + 1
+error
+> SELECT * FROM k ORDER BY a, b
+1 | 'x' | 1
+1 | 'y' | 1
+2 | 'x' | 2
+3 | 'z' | NULL
+6 | 'six' | 6
+> CREATE TABLE wr (a TEXT, b INT, c, PRIMARY KEY (a, b)) WITHOUT ROWID
+> INSERT INTO wr VALUES ('b', 1, 1), ('a', 2, 2), ('a', 1, 3)
+> SELECT * FROM wr ORDER BY a, b
+'a' | 1 | 3
+'a' | 2 | 2
+'b' | 1 | 1
+> CREATE TABLE ai (id INTEGER PRIMARY KEY AUTOINCREMENT, v)
+> INSERT INTO ai (v) VALUES ('a'), ('b')
+> DELETE FROM ai
+> INSERT INTO ai (v) VALUES ('c') RETURNING id
+3
+> SELECT * FROM sqlite_sequence
+'ai' | 3
+
+# Pragmas.
+> PRAGMA user_version
+0
+> PRAGMA user_version = 42
+> PRAGMA user_version
+42
+> SELECT name, type, "notnull", pk FROM pragma_table_info('k')
+'a' | 'INT' | 0 | 1
+'b' | 'TEXT' | 1 | 2
+'c' | 'INT' | 0 | 0
+> SELECT name FROM pragma_table_xinfo('g') WHERE hidden > 0 ORDER BY name
+'b'
+'c'
+> PRAGMA integrity_check
+'ok'
+> PRAGMA quick_check
+'ok'
+> PRAGMA foreign_key_check
+> PRAGMA encoding
+'UTF-8'
+> PRAGMA defer_foreign_keys
+0
+> SELECT count(*) FROM pragma_index_list('pt')
+2
+> SELECT "from", "table", "to", on_delete FROM pragma_foreign_key_list('nosuch')
+
+# Renames reach views, triggers and foreign keys.
+> CREATE TABLE r1 (id INTEGER PRIMARY KEY, a INT, "b c" TEXT)
+> CREATE TABLE r2 (rid INT REFERENCES r1 (id), z INT)
+> CREATE TABLE rl (msg TEXT)
+> CREATE VIEW rv (p, q) AS SELECT r1.a, r1."b c" /* a comment on r1 */ FROM r1 WHERE a > 0 AND 'r1.a' <> ''
+> CREATE VIEW rw AS SELECT q, p + 1 AS p1 FROM rv
+> CREATE TRIGGER rt AFTER UPDATE OF a ON r1 WHEN NEW.a <> OLD.a BEGIN INSERT INTO rl SELECT 'a ' || OLD.a || '>' || NEW.a FROM r1 AS r WHERE r.id = NEW.id; END
+> INSERT INTO r1 VALUES (1, 10, 'x'), (2, -1, 'y')
+> INSERT INTO r2 VALUES (1, 1)
+> ALTER TABLE r1 RENAME COLUMN a TO "new a"
+> ALTER TABLE r1 RENAME COLUMN "b c" TO bc
+> ALTER TABLE r1 RENAME TO "r one"
+> UPDATE "r one" SET "new a" = 5
+> SELECT * FROM rv ORDER BY p
+5 | 'x'
+5 | 'y'
+> SELECT * FROM rw ORDER BY q
+'x' | 6
+'y' | 6
+> SELECT * FROM rl ORDER BY msg
+'a -1>5'
+'a 10>5'
+> INSERT INTO r2 VALUES (3, 3)
+error
+> DELETE FROM "r one" WHERE id = 1
+error
+> ALTER TABLE "r one" DROP COLUMN "new a"
+error
+> ALTER TABLE "r one" DROP COLUMN bc
+error
+> DROP TRIGGER rt
+> DROP VIEW rw
+> DROP VIEW rv
+> ALTER TABLE "r one" DROP COLUMN "new a"
+> SELECT * FROM "r one" ORDER BY id
+1 | 'x'
+2 | 'y'

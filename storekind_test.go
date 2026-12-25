@@ -55,9 +55,16 @@ func init() { store.Register(reversedKind{}) }
 // when the suite runs with a volatile default kind (BANGDB_TEST_STORE).
 func durableOnly(t *testing.T) {
 	t.Helper()
-	if k, err := store.Lookup(os.Getenv("BANGDB_TEST_STORE")); err == nil && k.Volatile() {
+	if volatileStore() {
 		t.Skip("needs durable tables")
 	}
+}
+
+// volatileStore reports whether tables lose their rows when the database is
+// closed.
+func volatileStore() bool {
+	k, err := store.Lookup(os.Getenv("BANGDB_TEST_STORE"))
+	return err == nil && k.Volatile()
 }
 
 func TestMain(m *testing.M) {

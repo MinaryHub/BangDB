@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -49,10 +50,10 @@ type Closure struct {
 
 func closureKey(name string) []byte { return []byte("h\x00" + strings.ToLower(name)) }
 
-func (c *Catalog) closure(name string) *Closure { return c.closures[strings.ToLower(name)] }
+func (c *schema) closure(name string) *Closure { return c.closures[strings.ToLower(name)] }
 
 // ClosureNames returns the closure names, sorted.
-func (c *Catalog) ClosureNames() []string {
+func (c *schema) ClosureNames() []string {
 	var out []string
 	for _, cl := range c.closures {
 		out = append(out, cl.Name)
@@ -62,7 +63,7 @@ func (c *Catalog) ClosureNames() []string {
 }
 
 // DescribeClosure returns the CREATE CLOSURE statement of a closure.
-func (c *Catalog) DescribeClosure(name string) string {
+func (c *schema) DescribeClosure(name string) string {
 	cl := c.closure(name)
 	if cl == nil {
 		return ""
@@ -72,7 +73,10 @@ func (c *Catalog) DescribeClosure(name string) string {
 }
 
 // closuresOf returns the closures whose source is table t.
-func (c *Catalog) closuresOf(t *Table) []*Closure {
+func (c *schema) closuresOf(t *Table) []*Closure {
+	if t.temp {
+		return nil
+	}
 	var out []*Closure
 	for _, cl := range c.closures {
 		if strings.EqualFold(cl.Source, t.Name) {
@@ -91,12 +95,15 @@ func (x *execCtx) createClosure(st *sql.CreateClosure) error {
 		}
 		return fmt.Errorf("bangdb: closure %s already exists", st.Name)
 	}
-	if x.cat.table(st.Name) != nil || x.cat.view(st.Name) != nil {
+	if x.cat.schema.table(st.Name) != nil || x.cat.schema.view(st.Name) != nil {
 		return fmt.Errorf("bangdb: there is already a table or view named %s", st.Name)
 	}
-	src := x.cat.table(st.Table)
+	src := x.cat.findTable("", st.Table)
 	if src == nil {
 		return fmt.Errorf("bangdb: no such table: %s", st.Table)
+	}
+	if src.temp {
+		return errors.New("bangdb: a TEMP table cannot be the source of a closure")
 	}
 	switch {
 	case x.cat.closure(src.Name) != nil:
@@ -120,7 +127,8 @@ func (x *execCtx) createClosure(st *sql.CreateClosure) error {
 		typ = "ANY"
 	}
 	ct := &sql.CreateTable{
-		Name: st.Name,
+		Name:   st.Name,
+		Schema: "main",
 		Columns: []sql.ColumnDef{
 			{Name: "anc", Type: typ, NotNull: true},
 			{Name: "des", Type: typ, NotNull: true},
@@ -137,17 +145,17 @@ func (x *execCtx) createClosure(st *sql.CreateClosure) error {
 		return err
 	}
 	cl.DesIndex = st.Name + "_des"
-	if err := y.createIndex(&sql.CreateIndex{Name: cl.DesIndex, Table: st.Name, Columns: []string{"des", "anc", "depth"}}); err != nil {
+	if err := y.createIndex(&sql.CreateIndex{Schema: "main", Name: cl.DesIndex, Table: st.Name, Columns: []string{"des", "anc", "depth"}}); err != nil {
 		return err
 	}
 	if src.RowidCol != ci && !hasLeadingIndex(src, ci) {
 		cl.ChildIndex = st.Name + "_" + cl.Child
-		if err := y.createIndex(&sql.CreateIndex{Name: cl.ChildIndex, Table: src.Name, Columns: []string{cl.Child}}); err != nil {
+		if err := y.createIndex(&sql.CreateIndex{Schema: "main", Name: cl.ChildIndex, Table: src.Name, Columns: []string{cl.Child}}); err != nil {
 			return err
 		}
 	}
 	x.cat = y.cat // the DDL above cloned the catalog
-	x.mutableCatalog()
+	x.mutableCatalog(false)
 	x.cat.closures[strings.ToLower(cl.Name)] = cl
 	if err := saveEntry(x.v, closureKey(cl.Name), cl); err != nil {
 		return err
@@ -175,16 +183,16 @@ func (x *execCtx) dropClosure(st *sql.DropClosure) error {
 		return fmt.Errorf("bangdb: no such closure: %s", st.Name)
 	}
 	y := x.closureCtx(nil)
-	if cl.ChildIndex != "" && y.cat.index(cl.ChildIndex) != nil {
-		if err := y.dropIndex(&sql.DropIndex{Name: cl.ChildIndex}); err != nil {
+	if cl.ChildIndex != "" && y.cat.schema.index(cl.ChildIndex) != nil {
+		if err := y.dropIndex(&sql.DropIndex{Schema: "main", Name: cl.ChildIndex}); err != nil {
 			return err
 		}
 	}
-	if err := y.dropTable(&sql.DropTable{Name: cl.Name}); err != nil {
+	if err := y.dropTable(&sql.DropTable{Schema: "main", Name: cl.Name}); err != nil {
 		return err
 	}
 	x.cat = y.cat
-	x.mutableCatalog()
+	x.mutableCatalog(false)
 	delete(x.cat.closures, strings.ToLower(cl.Name))
 	if x.tx != nil {
 		delete(x.tx.closureDirty, strings.ToLower(cl.Name))
@@ -197,14 +205,18 @@ func (x *execCtx) closureGuard(s sql.Stmt) error {
 	if len(x.cat.closures) == 0 || x.closureWrite {
 		return nil
 	}
-	owned := func(table string) error {
-		if cl := x.cat.closure(table); cl != nil && x.cat.table(table) != nil {
+	owned := func(sch, table string) error {
+		t := x.cat.findTable(sch, table)
+		if t == nil || t.temp {
+			return nil
+		}
+		if cl := x.cat.closure(t.Name); cl != nil {
 			return fmt.Errorf("bangdb: %s is maintained by its closure; change %s instead (or DROP CLOSURE %s)", cl.Name, cl.Source, cl.Name)
 		}
 		return nil
 	}
-	used := func(table string) *Closure {
-		t := x.cat.table(table)
+	used := func(sch, table string) *Closure {
+		t := x.cat.findTable(sch, table)
 		if t == nil {
 			return nil
 		}
@@ -215,22 +227,24 @@ func (x *execCtx) closureGuard(s sql.Stmt) error {
 	}
 	switch st := s.(type) {
 	case *sql.Insert:
-		return owned(st.Table)
+		return owned(st.Schema, st.Table)
 	case *sql.Update:
-		return owned(st.Table)
+		return owned(st.Schema, st.Table)
 	case *sql.Delete:
-		return owned(st.Table)
+		return owned(st.Schema, st.Table)
 	case *sql.AlterTableAddColumn:
-		return owned(st.Table)
+		return owned(st.Schema, st.Table)
+	case *sql.AlterTableAlterColumn:
+		return owned(st.Schema, st.Table)
 	case *sql.AlterTableRename:
-		return owned(st.Table)
+		return owned(st.Schema, st.Table)
 	case *sql.AlterTableRenameColumn:
-		return owned(st.Table)
+		return owned(st.Schema, st.Table)
 	case *sql.AlterTableDropColumn:
-		if err := owned(st.Table); err != nil {
+		if err := owned(st.Schema, st.Table); err != nil {
 			return err
 		}
-		if t := x.cat.table(st.Table); t != nil {
+		if t := x.cat.findTable(st.Schema, st.Table); t != nil {
 			for _, cl := range x.cat.closuresOf(t) {
 				if strings.EqualFold(st.Column, cl.Child) || strings.EqualFold(st.Column, cl.Parent) {
 					return fmt.Errorf("bangdb: column %s.%s is used by closure %s", t.Name, st.Column, cl.Name)
@@ -238,13 +252,16 @@ func (x *execCtx) closureGuard(s sql.Stmt) error {
 			}
 		}
 	case *sql.DropTable:
-		if err := owned(st.Name); err != nil {
+		if err := owned(st.Schema, st.Name); err != nil {
 			return err
 		}
-		if cl := used(st.Name); cl != nil {
+		if cl := used(st.Schema, st.Name); cl != nil {
 			return fmt.Errorf("bangdb: table %s is the source of closure %s; DROP CLOSURE %s first", st.Name, cl.Name, cl.Name)
 		}
 	case *sql.DropIndex:
+		if ix, _ := x.cat.findIndex(st.Schema, st.Name); ix == nil || ix.temp {
+			return nil
+		}
 		for _, cl := range x.cat.closures {
 			if strings.EqualFold(st.Name, cl.DesIndex) {
 				return fmt.Errorf("bangdb: index %s belongs to closure %s", st.Name, cl.Name)
@@ -256,8 +273,8 @@ func (x *execCtx) closureGuard(s sql.Stmt) error {
 
 // closureRenamed follows ALTER TABLE renames of a source table or of its
 // child or parent column.
-func (x *execCtx) closureRenamed(s sql.Stmt) error {
-	if len(x.cat.closures) == 0 {
+func (x *execCtx) closureRenamed(s sql.Stmt, t *Table) error {
+	if len(x.cat.closures) == 0 || t.temp {
 		return nil
 	}
 	for key, cl := range x.cat.closures {
@@ -283,7 +300,7 @@ func (x *execCtx) closureRenamed(s sql.Stmt) error {
 		default:
 			return nil
 		}
-		x.mutableCatalog()
+		x.mutableCatalog(false)
 		x.cat.closures[key] = &n
 		if err := saveEntry(x.v, closureKey(n.Name), &n); err != nil {
 			return err
@@ -447,7 +464,7 @@ func (x *execCtx) appendRow(t *Table, row []any) error {
 	if err != nil {
 		return err
 	}
-	x.tx.rowids[strings.ToLower(t.Name)] = rowid + 1
+	x.tx.rowids[t.key()] = rowid + 1
 	return x.writeRow(t, rowid, row)
 }
 
@@ -461,7 +478,7 @@ type ancestor struct {
 // everything below them; with dirty nil it builds the closure from scratch
 // (its table is empty).
 func (x *execCtx) refreshClosure(cl *Closure, dirty map[string]any) error {
-	src, tab := x.cat.table(cl.Source), x.cat.table(cl.Name)
+	src, tab := x.cat.schema.table(cl.Source), x.cat.schema.table(cl.Name)
 	if src == nil || tab == nil {
 		return fmt.Errorf("bangdb: closure %s is broken: its tables are missing", cl.Name)
 	}
@@ -705,13 +722,13 @@ func (x *execCtx) refreshClosure(cl *Closure, dirty map[string]any) error {
 
 func closureCycle(cl *Closure, node any) error {
 	return fmt.Errorf("bangdb: closure %s: the edges of %s.%s -> %s would make a cycle through %s",
-		cl.Name, cl.Source, cl.Child, cl.Parent, sqlLiteral(node))
+		cl.Name, cl.Source, cl.Child, cl.Parent, value.Quote(node))
 }
 
 // checkClosure compares a closure table with the closure of its source,
 // computed independently (a breadth-first search up from every node).
 func (x *execCtx) checkClosure(cl *Closure, add func(string, ...any)) {
-	src, tab := x.cat.table(cl.Source), x.cat.table(cl.Name)
+	src, tab := x.cat.schema.table(cl.Source), x.cat.schema.table(cl.Name)
 	if src == nil || tab == nil {
 		add("closure %s: its source %s or its table is missing", cl.Name, cl.Source)
 		return
@@ -763,7 +780,7 @@ func (x *execCtx) checkClosure(cl *Closure, add func(string, ...any)) {
 		}
 		for a, d := range dist {
 			if a == n && d != 0 {
-				add("closure %s: %s is its own ancestor (a cycle)", cl.Name, sqlLiteral(vals[n]))
+				add("closure %s: %s is its own ancestor (a cycle)", cl.Name, value.Quote(vals[n]))
 			}
 			want[a+"\x00"+n] = d
 		}
@@ -775,10 +792,10 @@ func (x *execCtx) checkClosure(cl *Closure, add func(string, ...any)) {
 		d, ok := want[key]
 		switch {
 		case !ok:
-			add("closure %s: row (%s, %s, %s) should not be there", cl.Name, sqlLiteral(row[0]), sqlLiteral(row[1]), sqlLiteral(row[2]))
+			add("closure %s: row (%s, %s, %s) should not be there", cl.Name, value.Quote(row[0]), value.Quote(row[1]), value.Quote(row[2]))
 			bad++
 		case row[2] != any(d):
-			add("closure %s: depth of (%s, %s) is %s, should be %d", cl.Name, sqlLiteral(row[0]), sqlLiteral(row[1]), sqlLiteral(row[2]), d)
+			add("closure %s: depth of (%s, %s) is %s, should be %d", cl.Name, value.Quote(row[0]), value.Quote(row[1]), value.Quote(row[2]), d)
 			bad++
 		}
 		delete(want, key)

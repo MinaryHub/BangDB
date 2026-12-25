@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,10 +33,15 @@ type Column struct {
 	// Generated is the expression of a generated column: its value is
 	// computed from the row's other columns whenever the row is written.
 	Generated string `json:"generated,omitempty"`
+	// NotNullOr is the ON CONFLICT clause of NOT NULL: ROLLBACK, FAIL,
+	// IGNORE, REPLACE or "" (ABORT).
+	NotNullOr string `json:"notNullOr,omitempty"`
 
 	defExpr  sql.Expr // parsed DefaultSQL
 	defConst any      // value used to pad rows written before ADD COLUMN
 	genFn    evalFn   // compiled Generated
+
+	outType value.Type // derived tables: the type of the expression it comes from
 }
 
 // Table describes a table. Rows are stored in a B+tree keyed by rowid.
@@ -52,6 +58,9 @@ type Table struct {
 	// PrimaryKey lists the primary key columns when the key is composite
 	// (single-column keys are flagged on the column).
 	PrimaryKey []string `json:"primaryKey,omitempty"`
+	// RowidOr is the ON CONFLICT clause of an INTEGER PRIMARY KEY (that of
+	// other keys is in their index).
+	RowidOr string `json:"rowidOr,omitempty"`
 	// Checks are CHECK constraints as SQL expressions.
 	Checks      []string     `json:"checks,omitempty"`
 	ForeignKeys []ForeignKey `json:"foreignKeys,omitempty"`
@@ -59,11 +68,15 @@ type Table struct {
 	kind         store.Kind // resolved Store
 	storeCfg     any        // configuration of a store.ConfigurableKind
 	timeCol      int        // time column of a time-keyed kind, or -1
-	indexes      []*Index
+	indexes      []*Index   // by name
+	uniques      []*Index   // the unique ones in the order they are checked
 	checkFns     []evalFn   // compiled Checks
 	referencedBy []fkRef    // foreign keys of other tables pointing here
 	keyExprs     []*keyExpr // the expressions of its expression indexes
 	hasGen       bool       // it has generated columns
+	keyOr        bool       // a key has an ON CONFLICT clause
+	genOrder     []int      // the order to compute them in
+	temp         bool       // a TEMP table (temp.go)
 }
 
 // Index is a secondary index on one or more columns. Entries are keyed by
@@ -75,18 +88,29 @@ type Index struct {
 	Columns []string `json:"columns"`
 	// Exprs is empty, or has an entry per key part: the SQL of a part that
 	// is an expression (Columns then holds the same text), "" for a column.
-	Exprs  []string `json:"exprs,omitempty"`
+	Exprs []string `json:"exprs,omitempty"`
+	// Colls is empty, or has the COLLATE of each key part ("": that of the
+	// column).
+	Colls  []string `json:"colls,omitempty"`
 	Column string   `json:"column,omitempty"` // legacy single-column form
 	Unique bool     `json:"unique,omitempty"`
 	Auto   bool     `json:"auto,omitempty"` // created for UNIQUE / PRIMARY KEY
-	Root   uint32   `json:"root"`
+	Or     string   `json:"or,omitempty"`   // the constraint's ON CONFLICT clause; "" is ABORT
+	// Seq numbers the indexes of the table in the order they were made. It
+	// is 0 for the indexes of older versions.
+	Seq  int    `json:"seq,omitempty"`
+	Root uint32 `json:"root"`
 	// Stats (from ANALYZE): Stats[k] is the average number of entries
 	// sharing the values of the first k+1 indexed columns.
 	Stats []float64 `json:"stats,omitempty"`
 	// Where makes a partial index: only rows for which it is true have
 	// entries.
 	Where string `json:"where,omitempty"`
+	// Sem is the version of the evaluation rules that the entries of an
+	// expression or partial index were computed with (see reindex.go).
+	Sem int `json:"sem,omitempty"`
 
+	stale bool   // the entries follow older rules: not usable
 	pred  evalFn // compiled Where
 	defs  []any  // the table's column defaults, for rows shorter than it
 	table *Table
@@ -95,6 +119,7 @@ type Index struct {
 	types []value.Type // per key part: the type its values are keyed as
 	colls []string     // collation per column: keys of collated text are folded
 	kind  store.Kind   // the table's storage kind, which also stores its indexes
+	temp  bool         // the index of a TEMP table
 }
 
 // key returns the index key part for row (without the rowid), truncated if
@@ -226,6 +251,15 @@ func (t *Table) ColIndex(name string) int {
 // Catalog is the in-memory schema. A committed catalog is immutable; write
 // transactions clone it before applying DDL.
 type Catalog struct {
+	*schema          // the objects of the database
+	temp    *schema  // the TEMP objects of the session (see temp.go), or nil
+	plain   *Catalog // the catalog without them if there are any
+}
+
+// schema holds objects by their name in lower case. They know from temp where
+// they belong.
+type schema struct {
+	temp     bool
 	tables   map[string]*Table
 	indexes  map[string]*Index
 	views    map[string]*View
@@ -233,10 +267,12 @@ type Catalog struct {
 	closures map[string]*Closure
 }
 
-func newCatalog() *Catalog {
-	return &Catalog{tables: map[string]*Table{}, indexes: map[string]*Index{}, views: map[string]*View{},
+func newSchema(temp bool) *schema {
+	return &schema{temp: temp, tables: map[string]*Table{}, indexes: map[string]*Index{}, views: map[string]*View{},
 		triggers: map[string]*Trigger{}, closures: map[string]*Closure{}}
 }
+
+func newCatalog() *Catalog { return &Catalog{schema: newSchema(false)} }
 
 // ForeignKey makes Columns of a table refer to RefColumns (a primary key or
 // UNIQUE constraint) of RefTable.
@@ -244,8 +280,9 @@ type ForeignKey struct {
 	Columns    []string `json:"columns"`
 	RefTable   string   `json:"refTable"`
 	RefColumns []string `json:"refColumns"`
-	OnDelete   string   `json:"onDelete,omitempty"` // "", NO ACTION, RESTRICT, CASCADE, SET NULL
+	OnDelete   string   `json:"onDelete,omitempty"` // "", NO ACTION, RESTRICT, CASCADE, SET NULL, SET DEFAULT
 	OnUpdate   string   `json:"onUpdate,omitempty"`
+	Deferred   bool     `json:"deferred,omitempty"` // checked at COMMIT
 
 	cols []int
 }
@@ -261,13 +298,14 @@ type View struct {
 	Columns []string `json:"columns,omitempty"`
 	SQL     string   `json:"sql"`
 
-	sel *sql.Select
+	sel  *sql.Select
+	temp bool
 }
 
-func (c *Catalog) view(name string) *View { return c.views[strings.ToLower(name)] }
+func (c *schema) view(name string) *View { return c.views[strings.ToLower(name)] }
 
-// ViewNames returns the view names in the catalog.
-func (c *Catalog) ViewNames() []string {
+// ViewNames returns the names of the views, without TEMP views.
+func (c *schema) ViewNames() []string {
 	var out []string
 	for _, v := range c.views {
 		out = append(out, v.Name)
@@ -290,19 +328,19 @@ func (v *View) prepare() error {
 	return nil
 }
 
-func (c *Catalog) table(name string) *Table { return c.tables[strings.ToLower(name)] }
-func (c *Catalog) index(name string) *Index { return c.indexes[strings.ToLower(name)] }
+func (c *schema) table(name string) *Table { return c.tables[strings.ToLower(name)] }
+func (c *schema) index(name string) *Index { return c.indexes[strings.ToLower(name)] }
 
 // Table returns the table called name (case-insensitive), or nil. The
-// table must not be modified.
-func (c *Catalog) Table(name string) *Table { return c.table(name) }
+// table must not be modified. TEMP tables are not found.
+func (c *schema) Table(name string) *Table { return c.table(name) }
 
 // Indexes returns the table's indexes, including those created for UNIQUE
 // and PRIMARY KEY constraints.
 func (t *Table) Indexes() []*Index { return append([]*Index(nil), t.indexes...) }
 
-// TableNames returns the table names in the catalog.
-func (c *Catalog) TableNames() []string {
+// TableNames returns the names of the tables, without TEMP tables.
+func (c *schema) TableNames() []string {
 	var out []string
 	for _, t := range c.tables {
 		out = append(out, t.Name)
@@ -310,8 +348,8 @@ func (c *Catalog) TableNames() []string {
 	return out
 }
 
-func (c *Catalog) clone() *Catalog {
-	n := newCatalog()
+func (c *schema) clone() *schema {
+	n := newSchema(c.temp)
 	for k, t := range c.tables {
 		nt := *t
 		nt.Columns = append([]Column(nil), t.Columns...)
@@ -330,7 +368,7 @@ func (c *Catalog) clone() *Catalog {
 			fk.cols = nil
 			nt.ForeignKeys = append(nt.ForeignKeys, fk)
 		}
-		nt.indexes, nt.checkFns, nt.referencedBy, nt.keyExprs = nil, nil, nil, nil
+		nt.indexes, nt.uniques, nt.checkFns, nt.referencedBy, nt.keyExprs = nil, nil, nil, nil, nil
 		n.tables[k] = &nt
 	}
 	for k, tr := range c.triggers {
@@ -347,6 +385,7 @@ func (c *Catalog) clone() *Catalog {
 		ni := *ix
 		ni.Columns = append([]string(nil), ix.Columns...)
 		ni.Exprs = append([]string(nil), ix.Exprs...)
+		ni.Colls = append([]string(nil), ix.Colls...)
 		ni.cols, ni.colls, ni.exprs, ni.types, ni.table = nil, nil, nil, nil, nil
 		n.indexes[k] = &ni
 	}
@@ -355,11 +394,12 @@ func (c *Catalog) clone() *Catalog {
 }
 
 // link rebuilds the derived table->index pointers.
-func (c *Catalog) link() {
+func (c *schema) link() {
 	for _, t := range c.tables {
 		t.indexes = t.indexes[:0]
 		t.referencedBy = t.referencedBy[:0]
 		t.keyExprs = nil
+		t.keyOr = t.RowidOr != ""
 		t.compileGenerated()
 	}
 	for _, t := range c.tables {
@@ -382,6 +422,23 @@ func (c *Catalog) link() {
 		}
 		ix.resolve(t)
 		t.indexes = append(t.indexes, ix)
+		t.keyOr = t.keyOr || ix.Or != ""
+	}
+	for _, t := range c.tables { // not in the random order of the maps
+		slices.SortFunc(t.indexes, func(a, b *Index) int { return strings.Compare(a.Name, b.Name) })
+		// As in SQLite the newest is checked first. That decides what
+		// happens to a row that violates keys with different conflict
+		// handling.
+		t.uniques = slices.DeleteFunc(t.bySeq(), func(ix *Index) bool { return !ix.Unique })
+		slices.Reverse(t.uniques)
+		// The actions of a table's foreign keys run from the last to the
+		// first, as in SQLite.
+		slices.SortFunc(t.referencedBy, func(a, b fkRef) int {
+			if n := strings.Compare(a.child.Name, b.child.Name); n != 0 {
+				return n
+			}
+			return b.child.fkIndex(b.fk) - a.child.fkIndex(a.fk)
+		})
 	}
 }
 
@@ -409,6 +466,7 @@ func (ix *Index) resolve(t *Table) {
 			ke, id := t.keyExpr(ix.Exprs[k])
 			ix.cols, ix.colls = append(ix.cols, id), append(ix.colls, "")
 			ix.exprs, ix.types = append(ix.exprs, ke), append(ix.types, ke.typ)
+			ix.collate(k)
 			continue
 		}
 		i := t.ColIndex(c)
@@ -419,6 +477,15 @@ func (ix *Index) resolve(t *Table) {
 		}
 		ix.colls = append(ix.colls, coll)
 		ix.exprs, ix.types = append(ix.exprs, nil), append(ix.types, typ)
+		ix.collate(k)
+	}
+	ix.checkRules(t)
+}
+
+// collate applies the COLLATE of key part k.
+func (ix *Index) collate(k int) {
+	if k < len(ix.Colls) && ix.Colls[k] != "" {
+		ix.colls[k] = indexCollation(ix.Colls[k])
 	}
 }
 
@@ -570,13 +637,13 @@ func deleteEntry(v *pager.View, key []byte) error {
 }
 
 // Describe renders a table (and its user-created indexes) as SQL.
-func (c *Catalog) Describe(name string) string {
+func (c *schema) Describe(name string) string {
 	t := c.table(name)
 	if t == nil {
 		return ""
 	}
 	out := t.createSQL()
-	for _, ix := range t.indexes {
+	for _, ix := range t.bySeq() {
 		if !ix.Auto {
 			out += "\n" + ix.createSQL()
 		}
@@ -584,10 +651,31 @@ func (c *Catalog) Describe(name string) string {
 	return out
 }
 
+// bySeq returns t's indexes in the order they were made.
+func (t *Table) bySeq() []*Index {
+	out := slices.Clone(t.indexes)
+	slices.SortStableFunc(out, func(a, b *Index) int { return a.Seq - b.Seq })
+	return out
+}
+
 // createSQL is the CREATE TABLE statement of t (without its own indexes).
 func (t *Table) createSQL() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "CREATE TABLE %s (\n", sql.QuoteIdent(t.Name))
+	conflict := func(or string) string {
+		if or == "" {
+			return ""
+		}
+		return " ON CONFLICT " + or
+	}
+	keyConflict := func(cols ...string) string {
+		for _, ix := range t.indexes {
+			if ix.Auto && sameNames(ix.Columns, cols) {
+				return conflict(ix.Or)
+			}
+		}
+		return ""
+	}
 	for i, col := range t.Columns {
 		fmt.Fprintf(&sb, "  %s", sql.QuoteIdent(col.Name))
 		if col.DeclType != "" {
@@ -595,15 +683,20 @@ func (t *Table) createSQL() string {
 		}
 		if col.PrimaryKey && len(t.PrimaryKey) == 0 {
 			sb.WriteString(" PRIMARY KEY")
+			if i == t.RowidCol {
+				sb.WriteString(conflict(t.RowidOr))
+			} else {
+				sb.WriteString(keyConflict(col.Name))
+			}
 		}
 		if col.AutoIncrement {
 			sb.WriteString(" AUTOINCREMENT")
 		}
 		if col.NotNull {
-			sb.WriteString(" NOT NULL")
+			sb.WriteString(" NOT NULL" + conflict(col.NotNullOr))
 		}
 		if col.Unique {
-			sb.WriteString(" UNIQUE")
+			sb.WriteString(" UNIQUE" + keyConflict(col.Name))
 		}
 		if col.Generated != "" {
 			sb.WriteString(" GENERATED ALWAYS AS (" + col.Generated + ") STORED")
@@ -620,24 +713,33 @@ func (t *Table) createSQL() string {
 		sb.WriteString("\n")
 	}
 	var constraints []string
-	if len(t.PrimaryKey) > 0 {
-		constraints = append(constraints, "PRIMARY KEY ("+quoteIdents(t.PrimaryKey)+")")
-	}
-	for _, ix := range t.indexes {
-		if ix.Auto && len(ix.Columns) > 1 && !strings.HasSuffix(ix.Name, "_pk") {
-			constraints = append(constraints, "UNIQUE ("+ix.columnList()+")")
+	pk := "PRIMARY KEY (" + quoteIdents(t.PrimaryKey) + ")" + keyConflict(t.PrimaryKey...)
+	for _, ix := range t.bySeq() {
+		if ix.Auto && len(t.PrimaryKey) > 0 && sameNames(ix.Columns, t.PrimaryKey) {
+			constraints = append(constraints, pk)
+		} else if ix.Auto && !slices.ContainsFunc(t.keys(), func(k []string) bool { return sameNames(k, ix.Columns) }) {
+			constraints = append(constraints, "UNIQUE ("+ix.columnList()+")"+conflict(ix.Or))
 		}
+	}
+	if len(t.PrimaryKey) > 0 && !slices.Contains(constraints, pk) { // see lostKeys
+		constraints = append(constraints, pk)
 	}
 	for _, chk := range t.Checks {
 		constraints = append(constraints, "CHECK ("+chk+")")
 	}
 	for _, fk := range t.ForeignKeys {
-		s := fmt.Sprintf("FOREIGN KEY (%s) REFERENCES %s (%s)", quoteIdents(fk.Columns), sql.QuoteIdent(fk.RefTable), quoteIdents(fk.RefColumns))
+		s := fmt.Sprintf("FOREIGN KEY (%s) REFERENCES %s", quoteIdents(fk.Columns), sql.QuoteIdent(fk.RefTable))
+		if len(fk.RefColumns) > 0 { // else the primary key of a table not yet created
+			s += " (" + quoteIdents(fk.RefColumns) + ")"
+		}
 		if fk.OnDelete != "" {
 			s += " ON DELETE " + fk.OnDelete
 		}
 		if fk.OnUpdate != "" {
 			s += " ON UPDATE " + fk.OnUpdate
+		}
+		if fk.Deferred {
+			s += " DEFERRABLE INITIALLY DEFERRED"
 		}
 		constraints = append(constraints, s)
 	}

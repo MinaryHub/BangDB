@@ -2,10 +2,14 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
 	"sort"
 
 	"github.com/knoxxr/bangdb/internal/btree"
 	"github.com/knoxxr/bangdb/internal/pager"
+	"github.com/knoxxr/bangdb/internal/sql"
 )
 
 // vacuumBatch is the number of dirty pages after which VACUUM commits the
@@ -42,6 +46,51 @@ func (db *DB) Vacuum(ctx context.Context) error {
 	return db.installLocked(w)
 }
 
+// vacuumInto runs VACUUM INTO path.
+func (db *DB) vacuumInto(ctx context.Context, path sql.Expr, args []any) error {
+	x := &execCtx{cat: newCatalog(), args: args, ctx: ctx}
+	f, err := (&compiler{x: x}).compile(path)
+	if err != nil {
+		return err
+	}
+	v, err := f(x.newEnv(0))
+	if err != nil {
+		return err
+	}
+	name, ok := v.(string)
+	if !ok {
+		return errors.New("bangdb: VACUUM INTO needs a file name")
+	}
+	return db.VacuumInto(ctx, name)
+}
+
+// VacuumInto writes a compact copy of the database to a new file at path,
+// encrypted like this database, while the database stays fully usable. Unlike
+// Backup it leaves out free space, but the copy cannot follow this database as
+// a replica.
+func (db *DB) VacuumInto(ctx context.Context, path string) error {
+	if path == "" || path == ":memory:" {
+		return errors.New("bangdb: VACUUM INTO needs a file name")
+	}
+	if fi, err := os.Stat(path); err == nil && fi.Size() > 0 {
+		return fmt.Errorf("bangdb: output file already exists: %s", path)
+	}
+	db.swapMu.RLock()
+	defer db.swapMu.RUnlock()
+	if db.isClosed() {
+		return pager.ErrClosed
+	}
+	w, err := newSnapshotWriter(path, db.key)
+	if err != nil {
+		return err
+	}
+	if err := db.rebuild(ctx, w.p); err != nil {
+		w.Abort()
+		return err
+	}
+	return w.Close()
+}
+
 // rebuild copies every tree of the latest commit into the empty pager np.
 func (db *DB) rebuild(ctx context.Context, np *pager.Pager) error {
 	snap, err := db.p.Snapshot()
@@ -50,7 +99,7 @@ func (db *DB) rebuild(ctx context.Context, np *pager.Pager) error {
 	}
 	defer snap.Release()
 	ov := snap.View()
-	cat := snap.Meta().(*Catalog).clone()
+	cat := snap.Meta().(*Catalog).schema.clone()
 
 	nv := np.NewView()
 	copyTree := func(root uint32) (uint32, error) {

@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bytes"
 	"fmt"
 	"sort"
 
@@ -28,26 +27,23 @@ type winSpec struct {
 	name      string
 	args      []evalFn
 	partition []evalFn
-	order     []winOrder
+	order     []sortKey
 	frame     *winFrame // nil: the default frame
-	agg       *aggSpec  // aggregate used as a window function
-}
-
-type winOrder struct {
-	fn   evalFn
-	desc bool
+	agg       *aggSpec  // aggregate used as a window function; it reads args
 }
 
 type winFrame struct {
-	rows       bool
-	start, end int    // sql.UnboundedPreceding ...
-	startN     evalFn // offsets of PRECEDING / FOLLOWING bounds
-	endN       evalFn
+	rows, groups bool   // neither: RANGE
+	start, end   int    // sql.UnboundedPreceding ...
+	startN       evalFn // offsets of PRECEDING / FOLLOWING bounds
+	endN         evalFn
+	exclude      string // "", CURRENT ROW, GROUP or TIES
 }
 
 // winRow is a collected row: its environment and the window inputs.
 type winRow struct {
 	row, aggs []any
+	group     *groupKeys
 	args      [][]any  // per window: argument values
 	part      [][]byte // per window: partition key
 	ord       [][]any  // per window: order values
@@ -69,38 +65,35 @@ func (c *compiler) compileWindow(f *sql.Func) (evalFn, error) {
 		return nil, fmt.Errorf("bangdb: misuse of window function %s()", f.Name)
 	}
 	spec := &winSpec{name: f.Name}
-	if aggregateFuncs[f.Name] {
-		if len(f.Args) > 1 {
-			return nil, fmt.Errorf("bangdb: %s() takes one argument", f.Name)
-		}
-		spec.agg = &aggSpec{name: f.Name, distinct: f.Distinct}
-		if !f.Star {
-			if len(f.Args) == 0 {
-				return nil, fmt.Errorf("bangdb: %s() requires an argument", f.Name)
-			}
-			// The aggregate reads the argument value collected for the row.
-			spec.agg.arg = func(e *env) (any, error) { return e.row[0], nil }
-		}
-	} else if !isWindowOnly(f.Name) {
-		return nil, fmt.Errorf("bangdb: %s() is not a window function", f.Name)
-	}
-	if f.Distinct && spec.agg == nil {
-		return nil, fmt.Errorf("bangdb: DISTINCT is not allowed in %s()", f.Name)
-	}
-	n := windowArgs[f.Name]
-	if spec.agg == nil && (len(f.Args) < n[0] || len(f.Args) > n[1]) {
-		return nil, fmt.Errorf("bangdb: wrong number of arguments to %s()", f.Name)
-	}
 	// Window inputs are evaluated in the query's row context: arguments may
 	// use aggregates of a grouped query, but not other window functions.
 	inner := *c
 	inner.wins = nil
-	for _, a := range f.Args {
-		fn, err := inner.compile(a)
+	if limits, ok := windowArgs[f.Name]; ok {
+		switch {
+		case f.Distinct || len(f.OrderBy) > 0:
+			return nil, fmt.Errorf("bangdb: DISTINCT and ORDER BY are not allowed in %s()", f.Name)
+		case f.Filter != nil:
+			return nil, fmt.Errorf("bangdb: FILTER is only allowed on aggregate functions, not on %s()", f.Name)
+		case f.Star || len(f.Args) < limits[0] || len(f.Args) > limits[1]:
+			return nil, fmt.Errorf("bangdb: wrong number of arguments to %s()", f.Name)
+		}
+		for _, a := range f.Args {
+			fn, err := inner.compile(a)
+			if err != nil {
+				return nil, err
+			}
+			spec.args = append(spec.args, fn)
+		}
+	} else {
+		if !c.isAggregate(f.Name) {
+			return nil, fmt.Errorf("bangdb: %s() is not a window function", f.Name)
+		}
+		agg, err := inner.aggregateSpec(f)
 		if err != nil {
 			return nil, err
 		}
-		spec.args = append(spec.args, fn)
+		spec.args, spec.agg = agg.inputs()
 	}
 	for _, p := range f.Over.PartitionBy {
 		fn, err := inner.compile(p)
@@ -109,15 +102,12 @@ func (c *compiler) compileWindow(f *sql.Func) (evalFn, error) {
 		}
 		spec.partition = append(spec.partition, withCollation(fn, inner.collationOf(p)))
 	}
-	for _, o := range f.Over.OrderBy {
-		fn, err := inner.compile(o.Expr)
-		if err != nil {
-			return nil, err
-		}
-		spec.order = append(spec.order, winOrder{withCollation(fn, inner.collationOf(o.Expr)), o.Desc})
+	var err error
+	if spec.order, err = inner.compileOrder(f.Over.OrderBy); err != nil {
+		return nil, err
 	}
 	if fr := f.Over.Frame; fr != nil {
-		w := &winFrame{rows: fr.Rows, start: fr.Start.Kind, end: fr.End.Kind}
+		w := &winFrame{rows: fr.Rows, groups: fr.Groups, start: fr.Start.Kind, end: fr.End.Kind, exclude: fr.Exclude}
 		for _, b := range []struct {
 			bound sql.FrameBound
 			fn    *evalFn
@@ -125,14 +115,17 @@ func (c *compiler) compileWindow(f *sql.Func) (evalFn, error) {
 			if b.bound.N == nil {
 				continue
 			}
-			if !fr.Rows {
-				return nil, fmt.Errorf("bangdb: RANGE frames with an offset are not supported (use ROWS)")
+			if !fr.Rows && !fr.Groups && len(spec.order) != 1 {
+				return nil, fmt.Errorf("bangdb: RANGE with an offset needs exactly one ORDER BY expression")
 			}
 			fn, err := (&compiler{}).compile(b.bound.N)
 			if err != nil {
 				return nil, fmt.Errorf("bangdb: frame offsets must be constant: %w", err)
 			}
 			*b.fn = fn
+		}
+		if fr.Groups && len(spec.order) == 0 {
+			return nil, fmt.Errorf("bangdb: GROUPS needs an ORDER BY in the window")
 		}
 		spec.frame = w
 	}
@@ -143,8 +136,9 @@ func (c *compiler) compileWindow(f *sql.Func) (evalFn, error) {
 
 // collect returns the window inputs of the current row.
 func collectWindowRow(specs []*winSpec, e *env) (winRow, error) {
-	r := winRow{row: append([]any(nil), e.row...), aggs: append([]any(nil), e.aggs...)}
-	for _, s := range specs {
+	r := winRow{row: append([]any(nil), e.row...), aggs: append([]any(nil), e.aggs...), group: e.group,
+		args: make([][]any, len(specs)), part: make([][]byte, len(specs)), ord: make([][]any, len(specs))}
+	for i, s := range specs {
 		args := make([]any, len(s.args))
 		for i, f := range s.args {
 			v, err := f(e)
@@ -159,17 +153,13 @@ func collectWindowRow(specs []*winSpec, e *env) (winRow, error) {
 			if err != nil {
 				return r, err
 			}
-			part = value.AppendKey(part, v)
+			part = value.AppendEqualKey(part, v)
 		}
-		ord := make([]any, len(s.order))
-		for i, o := range s.order {
-			v, err := o.fn(e)
-			if err != nil {
-				return r, err
-			}
-			ord[i] = v
+		ord, err := orderKeys(s.order, e)
+		if err != nil {
+			return r, err
 		}
-		r.args, r.part, r.ord = append(r.args, args), append(r.part, part), append(r.ord, ord)
+		r.args[i], r.part[i], r.ord[i] = args, part, ord
 	}
 	return r, nil
 }
@@ -189,34 +179,31 @@ func computeWindows(specs []*winSpec, rows []winRow, args []any) ([][]any, error
 }
 
 func (s *winSpec) compute(si int, rows []winRow, out [][]any, args []any) error {
-	idx := make([]int, len(rows))
-	for i := range idx {
-		idx[i] = i
-	}
-	cmpOrder := func(a, b int) int {
-		for k, o := range s.order {
-			if c := value.Compare(rows[a].ord[si][k], rows[b].ord[si][k]); c != 0 {
-				if o.desc {
-					return -c
-				}
-				return c
+	cmpOrder := func(a, b int) int { return compareKeys(s.order, rows[a].ord[si], rows[b].ord[si]) }
+	var parts [][]int // the rows of each partition
+	if len(s.partition) == 0 {
+		parts = [][]int{make([]int, len(rows))}
+		for i := range rows {
+			parts[0][i] = i
+		}
+	} else {
+		ids := map[string]int{}
+		for i := range rows {
+			p, ok := ids[string(rows[i].part[si])]
+			if !ok {
+				p = len(parts)
+				ids[string(rows[i].part[si])] = p
+				parts = append(parts, nil)
 			}
+			parts[p] = append(parts[p], i)
 		}
-		return 0
 	}
-	sort.SliceStable(idx, func(i, j int) bool {
-		a, b := idx[i], idx[j]
-		if c := bytes.Compare(rows[a].part[si], rows[b].part[si]); c != 0 {
-			return c < 0
-		}
-		return cmpOrder(a, b) < 0
-	})
 	// Frame offsets (constant expressions).
-	var startN, endN int64
+	var startN, endN any = int64(0), int64(0)
 	if f := s.frame; f != nil {
 		for _, b := range []struct {
 			fn  evalFn
-			dst *int64
+			dst *any
 		}{{f.startN, &startN}, {f.endN, &endN}} {
 			if b.fn == nil {
 				continue
@@ -225,72 +212,145 @@ func (s *winSpec) compute(si int, rows []winRow, out [][]any, args []any) error 
 			if err != nil {
 				return err
 			}
-			n, ok := v.(int64)
-			if !ok || n < 0 {
-				return fmt.Errorf("bangdb: frame offsets must be non-negative integers")
+			if f.rows || f.groups {
+				if n, ok := v.(int64); !ok || n < 0 {
+					return fmt.Errorf("bangdb: frame offsets must be non-negative integers")
+				}
+			} else if n, err := toNumber(v); err != nil || n == nil || toFloat(n) < 0 {
+				return fmt.Errorf("bangdb: frame offsets must be non-negative numbers")
+			} else {
+				v = n
 			}
-			*b.dst = n
+			*b.dst = v
 		}
 	}
-	for ps := 0; ps < len(idx); {
-		pe := ps + 1
-		for pe < len(idx) && bytes.Equal(rows[idx[pe]].part[si], rows[idx[ps]].part[si]) {
-			pe++
+	for _, part := range parts {
+		if len(s.order) > 0 {
+			sortStable(part, func(a, b int) bool { return cmpOrder(a, b) < 0 })
 		}
-		if err := s.computePartition(si, rows, idx[ps:pe], out, cmpOrder, startN, endN); err != nil {
+		if err := s.computePartition(si, rows, part, out, cmpOrder, startN, endN); err != nil {
 			return err
 		}
-		ps = pe
 	}
 	return nil
 }
 
 // computePartition computes the window over the rows of one partition (in window
 // order).
-func (s *winSpec) computePartition(si int, rows []winRow, part []int, out [][]any, cmpOrder func(a, b int) int, startN, endN int64) error {
+func (s *winSpec) computePartition(si int, rows []winRow, part []int, out [][]any, cmpOrder func(a, b int) int, startN, endN any) error {
 	n := len(part)
 	// Peer groups: rows with equal ORDER BY values.
 	peerStart := make([]int, n)
 	peerEnd := make([]int, n)
+	group := make([]int, n)
+	var groupStart []int
 	for i := 0; i < n; {
 		j := i + 1
 		for j < n && cmpOrder(part[i], part[j]) == 0 {
 			j++
 		}
 		for k := i; k < j; k++ {
-			peerStart[k], peerEnd[k] = i, j-1
+			peerStart[k], peerEnd[k], group[k] = i, j-1, len(groupStart)
 		}
+		groupStart = append(groupStart, i)
 		i = j
 	}
-	frame := func(k int) (int, int) {
+	groupStart = append(groupStart, n)
+	// rangeBound finds the first row at or after (start) or the last row at
+	// or before (end) the current value moved by off.
+	rangeBound := func(k int, preceding bool, off any, start bool) (int, error) {
+		key := &s.order[0]
+		cur, err := toNumber(rows[part[k]].ord[si][0])
+		if _, isText := rows[part[k]].ord[si][0].(string); err != nil || cur == nil || isText {
+			if start { // not a number: its peers
+				return peerStart[k], nil
+			}
+			return peerEnd[k], nil
+		}
+		op := "+"
+		if preceding != key.desc {
+			op = "-"
+		}
+		to, err := arith(op, cur, off)
+		if err != nil { // out of the integer range
+			if to, err = arith(op, toFloat(cur), off); err != nil {
+				return 0, err
+			}
+		}
+		if start {
+			return sort.Search(n, func(i int) bool { return key.compare(rows[part[i]].ord[si][0], to) >= 0 }), nil
+		}
+		return sort.Search(n, func(i int) bool { return key.compare(rows[part[i]].ord[si][0], to) > 0 }) - 1, nil
+	}
+	frame := func(k int) (int, int, error) {
 		f := s.frame
 		if f == nil {
 			if len(s.order) == 0 {
-				return 0, n - 1
+				return 0, n - 1, nil
 			}
-			return 0, peerEnd[k]
+			return 0, peerEnd[k], nil
 		}
-		bound := func(kind int, off int64, start bool) int {
+		bound := func(kind int, offset any, start bool) (int, error) {
 			switch kind {
 			case sql.UnboundedPreceding:
-				return 0
+				return 0, nil
 			case sql.UnboundedFollowing:
-				return n - 1
+				return n - 1, nil
 			case sql.CurrentRow:
-				if f.rows {
-					return k
+				switch {
+				case f.rows:
+					return k, nil
+				case start:
+					return peerStart[k], nil
 				}
-				if start {
-					return peerStart[k]
-				}
-				return peerEnd[k]
-			case sql.Preceding:
-				return int(max(int64(k)-off, -1))
-			default: // Following
-				return int(min(int64(k)+off, int64(n)))
+				return peerEnd[k], nil
 			}
+			preceding := kind == sql.Preceding
+			if !f.rows && !f.groups {
+				return rangeBound(k, preceding, offset, start)
+			}
+			at, last := int64(k), int64(n)
+			if f.groups {
+				at, last = int64(group[k]), int64(len(groupStart)-1)
+			}
+			off := min(offset.(int64), last+1)
+			if preceding {
+				off = -off
+			}
+			to := max(-1, min(at+off, last))
+			if f.rows {
+				return int(to), nil
+			}
+			switch {
+			case to < 0:
+				return -1, nil
+			case start || to == last:
+				return groupStart[to], nil
+			}
+			return groupStart[to+1] - 1, nil
 		}
-		return bound(f.start, startN, true), bound(f.end, endN, false)
+		a, err := bound(f.start, startN, true)
+		if err != nil {
+			return 0, 0, err
+		}
+		b, err := bound(f.end, endN, false)
+		return max(a, 0), min(b, n-1), err
+	}
+	// excluded reports whether EXCLUDE leaves row j out of row k's frame.
+	exclude := ""
+	if s.frame != nil {
+		exclude = s.frame.exclude
+	}
+	excluded := func(k, j int) bool {
+		switch exclude {
+		case "CURRENT ROW":
+			return j == k
+		case "GROUP":
+			return group[j] == group[k]
+		case "TIES":
+			return j != k && group[j] == group[k]
+		}
+		return false
 	}
 	arg := func(k, i int) any {
 		a := rows[part[k]].args[si]
@@ -369,60 +429,71 @@ func (s *winSpec) computePartition(si int, rows []winRow, part []int, out [][]an
 		}
 	case "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE":
 		for k := 0; k < n; k++ {
-			a, b := frame(k)
-			a, b = max(a, 0), min(b, n-1)
-			if a > b {
-				set(k, nil)
-				continue
+			a, b, err := frame(k)
+			if err != nil {
+				return err
 			}
-			switch s.name {
-			case "FIRST_VALUE":
-				set(k, arg(a, 0))
-			case "LAST_VALUE":
-				set(k, arg(b, 0))
-			default:
-				nth, ok := arg(k, 1).(int64)
-				if !ok || nth <= 0 {
+			nth := int64(1)
+			if s.name == "NTH_VALUE" {
+				var ok bool
+				if nth, ok = arg(k, 1).(int64); !ok || nth <= 0 {
 					return fmt.Errorf("bangdb: the second argument of nth_value must be a positive integer")
 				}
-				if int64(a)+nth-1 <= int64(b) {
-					set(k, arg(a+int(nth)-1, 0))
-				} else {
-					set(k, nil)
+			}
+			j, step := a, 1
+			if s.name == "LAST_VALUE" {
+				j, step = b, -1
+			} else if exclude == "" {
+				j = int(min(int64(a)+nth-1, int64(b)+1))
+				nth = 1
+			}
+			set(k, nil)
+			for ; a <= j && j <= b; j += step {
+				if excluded(k, j) {
+					continue
+				}
+				if nth--; nth == 0 {
+					set(k, arg(j, 0))
+					break
 				}
 			}
 		}
 	default: // aggregate over the frame
-		e := &env{row: make([]any, 1)}
+		e := &env{}
 		step := func(st *aggState, j int) error {
-			e.row[0] = arg(j, 0)
-			return st.step(e)
+			e.row = rows[part[j]].args[si]
+			_, err := st.step(e)
+			return err
 		}
 		// Frames that start at the partition's first row grow monotonically:
 		// one running state suffices.
-		running := s.frame == nil || s.frame.start == sql.UnboundedPreceding
+		running := exclude == "" && (s.frame == nil || s.frame.start == sql.UnboundedPreceding)
 		var st *aggState
-		done := -1
+		var last any // the value for the rows up to done
+		done, fresh := -1, true
 		for k := 0; k < n; k++ {
-			a, b := frame(k)
-			a, b = max(a, 0), min(b, n-1)
-			if !running || st == nil || b < done {
-				st, done = newAggState(s.agg), a-1
-			}
-			for j := max(done+1, a); j <= b; j++ {
-				if err := step(st, j); err != nil {
-					return err
-				}
-				done = j
-			}
-			v, err := st.result()
+			a, b, err := frame(k)
 			if err != nil {
 				return err
 			}
-			set(k, v)
-			if !running {
-				st = nil
+			if !running || st == nil || b < done {
+				st, done, fresh = newAggState(s.agg), a-1, true
 			}
+			for j := max(done+1, a); j <= b; j++ {
+				if !excluded(k, j) {
+					if err := step(st, j); err != nil {
+						return err
+					}
+				}
+				done, fresh = j, true
+			}
+			if fresh { // peers share the frame, and with it the value
+				if last, err = st.result(); err != nil {
+					return err
+				}
+				fresh = false
+			}
+			set(k, last)
 		}
 	}
 	return nil

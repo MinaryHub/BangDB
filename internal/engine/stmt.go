@@ -46,7 +46,7 @@ func (s *Stmt) NumInput() (int, bool) {
 
 // Exec runs the statement(s).
 func (s *Stmt) Exec(ctx context.Context, args ...any) (Result, error) {
-	c := s.db.Conn()
+	c := &Conn{db: s.db, session: &s.db.session}
 	start := time.Now()
 	res, err := c.execParsed(ctx, s.pr, args)
 	if c.tx != nil {
@@ -79,7 +79,7 @@ func (s *Stmt) query(ctx context.Context, args []any, maxRows int) (*Rows, error
 	if err != nil {
 		return nil, err
 	}
-	return s.db.stream(ctx, s.sel, nargs, maxRows, s.src, args, &s.plans)
+	return s.db.stream(ctx, &s.db.session, s.sel, nargs, maxRows, s.src, args, &s.plans)
 }
 
 // ReadOnlySQL reports whether src parses and consists only of statements
@@ -102,8 +102,9 @@ type Access int
 
 const (
 	AccessRead  Access = iota // SELECT, EXPLAIN, PRAGMA reads
-	AccessWrite               // INSERT, UPDATE, DELETE and transaction control
-	AccessAdmin               // schema changes, VACUUM, ANALYZE, PRAGMA settings
+	AccessWrite               // INSERT, UPDATE, DELETE, transaction control and TEMP objects
+	AccessAdmin               // schema changes (but for temp.x), VACUUM, ANALYZE, PRAGMA settings
+	AccessLocal               // VACUUM INTO: writes a file, not for clients of a server
 )
 
 // SQLAccess returns the privilege needed by every statement of src.
@@ -133,7 +134,36 @@ func stmtAccess(s sql.Stmt) Access {
 			return AccessRead
 		}
 		return AccessAdmin
-	case *sql.Insert, *sql.Update, *sql.Delete, *sql.Begin, *sql.Commit, *sql.Rollback:
+	case *sql.Vacuum:
+		if st.Into != nil {
+			return AccessLocal
+		}
+	case *sql.CreateTable:
+		return schemaAccess(st.Temp, st.Schema)
+	case *sql.CreateView:
+		return schemaAccess(st.Temp, st.Schema)
+	case *sql.CreateTrigger:
+		return schemaAccess(st.Temp, st.Schema)
+	case *sql.CreateIndex:
+		return schemaAccess(false, st.Schema)
+	case *sql.DropTable:
+		return schemaAccess(false, st.Schema)
+	case *sql.DropView:
+		return schemaAccess(false, st.Schema)
+	case *sql.DropTrigger:
+		return schemaAccess(false, st.Schema)
+	case *sql.DropIndex:
+		return schemaAccess(false, st.Schema)
+	case *sql.Insert, *sql.Update, *sql.Delete, *sql.Begin, *sql.Commit, *sql.Rollback, *sql.Savepoint, *sql.Release:
+		return AccessWrite
+	}
+	return AccessAdmin
+}
+
+// schemaAccess is the privilege to create or drop something: TEMP objects
+// belong to the session.
+func schemaAccess(temp bool, sch string) Access {
+	if temp || sch == "temp" {
 		return AccessWrite
 	}
 	return AccessAdmin

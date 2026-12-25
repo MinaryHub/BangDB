@@ -3,7 +3,6 @@ package engine
 import (
 	"bytes"
 	"math"
-	"sort"
 	"strings"
 
 	"github.com/knoxxr/bangdb/internal/sql"
@@ -17,28 +16,26 @@ import (
 func (x *execCtx) analyze(st *sql.Analyze) error {
 	var tables []*Table
 	if st.Table != "" {
-		t, err := x.table(st.Table)
+		t, err := x.table(st.Schema, st.Table)
 		if err != nil {
 			return err
 		}
 		tables = append(tables, t)
 	} else {
-		names := x.cat.TableNames()
-		sort.Strings(names)
-		for _, n := range names {
-			tables = append(tables, x.cat.table(n))
+		for _, s := range x.cat.parts() {
+			tables = append(tables, s.sortedTables()...)
 		}
 	}
-	x.mutableCatalog()
 	for _, t := range tables {
-		t = x.cat.table(t.Name)
+		x.mutableCatalog(t.temp)
+		t = x.cat.part(t.temp).table(t.Name)
 		for _, ix := range t.indexes {
 			stats, err := x.indexStats(ix)
 			if err != nil {
 				return err
 			}
 			ix.Stats = stats
-			if err := saveEntry(x.v, indexKey(ix.Name), ix); err != nil {
+			if err := x.save(t.temp, indexKey(ix.Name), ix); err != nil {
 				return err
 			}
 		}
@@ -260,7 +257,8 @@ func estimateRows(acc *access, l *level, size float64) float64 {
 	case accRowidEq:
 		return 1
 	case accRowidIn:
-		return float64(len(acc.eq))
+		n, _ := acc.in.size()
+		return float64(n)
 	case accRowidRange, accTimeRange:
 		return rangeShare(acc, size)
 	case accHash:
@@ -284,7 +282,8 @@ func estimateRows(acc *access, l *level, size float64) float64 {
 		}
 		switch {
 		case acc.in != nil:
-			return perKey(eqN+1) * float64(len(acc.in))
+			n, _ := acc.in.size()
+			return perKey(eqN+1) * float64(n)
 		case acc.lo != nil || acc.hi != nil:
 			return max(perKey(eqN)/4, 1)
 		}
@@ -304,24 +303,28 @@ func rangeShare(acc *access, size float64) float64 {
 // nil. Joins with LEFT JOIN keep their order, as do queries whose ORDER BY
 // with LIMIT may be served by scanning the first table in order
 // (keepJoinOrder).
-func (x *execCtx) reorderJoin(sc *scope, levels []*level, lefts []bool, ons []sql.Expr, where sql.Expr, c *compiler) []int {
+func (x *execCtx) reorderJoin(sc *scope, levels []*level, items []fromItem, where sql.Expr, c *compiler) []int {
 	if len(levels) < 2 || x.keepJoinOrder {
 		return nil
 	}
-	for _, left := range lefts {
-		if left {
+	for _, item := range items {
+		if item.left || item.right {
 			return nil
 		}
 	}
 	for _, l := range levels {
-		if l.fn != nil {
-			return nil // its arguments use the tables before it
+		if l.fn != nil || l.lateral != nil {
+			return nil // it uses the tables before it
 		}
 	}
 	var conds []sql.Expr
-	for _, e := range append(append([]sql.Expr(nil), ons...), where) {
+	all := []sql.Expr{where}
+	for _, item := range items {
+		all = append(all, item.on)
+	}
+	for _, e := range all {
 		for _, cj := range conjuncts(e) {
-			if containsSubquery(cj) || hasAggregate(cj) {
+			if containsSubquery(cj) || x.hasAggregate(cj) {
 				continue
 			}
 			if _, err := maxLevel(cj, sc); err != nil {
@@ -334,7 +337,26 @@ func (x *execCtx) reorderJoin(sc *scope, levels []*level, lefts []bool, ons []sq
 }
 
 // Index returns the index with the given name, or nil.
-func (c *Catalog) Index(name string) *Index { return c.index(name) }
+func (c *schema) Index(name string) *Index { return c.index(name) }
+
+// usedCols returns the columns of l's table that the query refers to.
+func (p *selectPlan) usedCols(l *level) *usedCols {
+	want, n := make([]bool, len(l.t.Columns)), 0
+	for col := range want {
+		slot := l.offset + col
+		if slot < len(p.sc.used) && p.sc.used[slot] || l.acc.kind == accHash && col == l.acc.hashCol {
+			want[col], n = true, col+1
+		}
+	}
+	return &usedCols{want[:n], l.offset}
+}
+
+func (acc *access) use(cols *usedCols) {
+	acc.cols = cols
+	for _, sub := range acc.subs {
+		sub.use(cols)
+	}
+}
 
 // coveringIndexes marks index access paths that can be served from the
 // index entries alone: every column the query references at that level
@@ -342,6 +364,9 @@ func (c *Catalog) Index(name string) *Index { return c.index(name) }
 // under a collation) or the rowid.
 func (p *selectPlan) coveringIndexes() {
 	for _, l := range p.levels {
+		if l.acc != nil && l.virtual == nil && l.fn == nil {
+			l.acc.use(p.usedCols(l))
+		}
 		acc := l.acc
 		if l.virtual != nil || acc == nil || acc.kind != accIndex || acc.covering {
 			continue

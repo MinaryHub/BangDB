@@ -3,6 +3,7 @@ package engine
 import (
 	"container/heap"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/knoxxr/bangdb/internal/sql"
@@ -12,15 +13,18 @@ import (
 // This file implements common table expressions (WITH).
 //
 // A CTE is computed once per statement, the first time a FROM clause names
-// it, and then scanned like a derived table. Its body sees the CTEs written
-// before it (and those of enclosing statements), but not the row of an
-// enclosing query. With WITH RECURSIVE a body may also name itself: it must
-// then be "initial SELECT(s) UNION [ALL] recursive SELECT(s)", and is
-// computed as in SQLite: the rows of the initial part form a queue; rows
+// it, and then scanned like a derived table. Its body sees the CTEs of the
+// same WITH clause, also those after it, and those of enclosing statements.
+// A body may also name itself: it must then be "initial SELECT(s) UNION [ALL]
+// recursive SELECT(s)". (Without the word RECURSIVE, the name of an existing
+// table stands for that table in the body.) It is computed as in SQLite: the rows of the initial part form a queue; rows
 // are taken from the queue, added to the result and fed to the recursive
 // part, whose rows join the queue, until it is empty. An ORDER BY on the
 // body orders the queue (so it chooses depth- or breadth-first), LIMIT and
 // OFFSET bound the result.
+//
+// CTEs that name each other in a circle are computed together in the same
+// way, a generation of rows at a time: see computeMutual.
 
 // cteScope is the chain of CTEs visible at some point of a statement
 // (innermost first).
@@ -36,11 +40,20 @@ type cteDef struct {
 	columns   []string // declared column names, if any
 	sel       *sql.Select
 	env       *cteScope // the CTEs its body sees
-	recursive bool      // declared under WITH RECURSIVE
+	recursive bool      // its name means itself in its body
+	with      []*cteDef // all CTEs of the WITH clause
+	deps      []*cteDef // those that its body names, once known
+	outer     *outerCtx // the query enclosing the statement of the WITH
 
 	done bool
 	cols []string
 	rows [][]any
+	// The types and collations of the columns, for comparisons.
+	types []value.Type
+	colls []string
+	// perRow: the body depends on the enclosing query's row, so it is
+	// computed again for each.
+	perRow bool
 
 	// Set while a recursive CTE is computed.
 	running bool
@@ -68,50 +81,181 @@ func (x *execCtx) cte(name string) *cteDef {
 func (x *execCtx) pushCTEs(w *sql.With) func() {
 	saved := x.ctes
 	if w != nil {
+		defs := make([]*cteDef, len(w.CTEs))
 		for i := range w.CTEs {
 			c := &w.CTEs[i]
-			def := &cteDef{name: c.Name, columns: c.Columns, sel: c.Select, recursive: w.Recursive, env: x.ctes}
-			x.ctes = &cteScope{name: strings.ToLower(c.Name), def: def, parent: x.ctes}
-			if w.Recursive {
-				def.env = x.ctes // the body may name itself
+			defs[i] = &cteDef{name: c.Name, columns: c.Columns, sel: c.Select, with: defs, outer: x.outer}
+			defs[i].recursive = w.Recursive || x.cte(c.Name) == nil && x.cat.findTable("", c.Name) == nil && x.cat.findView("", c.Name) == nil
+		}
+		// scope returns the chain of the CTEs without one of them.
+		scope := func(without *cteDef) *cteScope {
+			env := saved
+			for _, d := range defs {
+				if d != without {
+					env = &cteScope{name: strings.ToLower(d.name), def: d, parent: env}
+				}
+			}
+			return env
+		}
+		x.ctes = scope(nil)
+		for _, d := range defs {
+			if d.env = x.ctes; !d.recursive {
+				d.env = scope(d)
 			}
 		}
 	}
 	return func() { x.ctes = saved }
 }
 
-// cteTable returns the CTE as a virtual table called name, computing it on
+// cycle returns the CTEs that the body of def depends on and that depend on
+// def: just def if it is recursive by itself, nil if it is not recursive.
+func (def *cteDef) cycle() []*cteDef {
+	reach := func(from *cteDef) map[*cteDef]bool {
+		seen, todo := map[*cteDef]bool{}, []*cteDef{from}
+		for len(todo) > 0 {
+			d := todo[len(todo)-1]
+			todo = todo[:len(todo)-1]
+			if d.deps == nil {
+				d.deps = []*cteDef{}
+				for _, o := range d.with {
+					if (o != d || d.recursive) && selectRefersTo(d.sel, o.name) {
+						d.deps = append(d.deps, o)
+					}
+				}
+			}
+			for _, o := range d.deps {
+				if !seen[o] {
+					seen[o] = true
+					todo = append(todo, o)
+				}
+			}
+		}
+		return seen
+	}
+	mine := reach(def)
+	if !mine[def] {
+		return nil
+	}
+	var out []*cteDef
+	for _, d := range def.with {
+		if mine[d] && reach(d)[def] {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// cteSource returns the CTE as a derived table called alias, computing it on
 // first use.
-func (x *execCtx) cteTable(def *cteDef, name string) (*Table, [][]any, error) {
+func (x *execCtx) cteSource(def *cteDef, alias string, filters func() []derivedFilter) (source, error) {
+	s := source{alias: alias}
+	if !def.done && !def.running && !def.perRow {
+		tmp, pushed, err := x.filteredCTE(def, filters())
+		if err != nil {
+			return s, err
+		}
+		if pushed != nil {
+			s.t, s.virtual, s.pushed = virtualTable(alias, tmp.cols, tmp.types, tmp.colls), notNil(tmp.rows), pushed
+			return s, nil
+		}
+	}
 	rows := def.rows
 	switch {
 	case def.running:
 		// A reference from inside its own (recursive) body.
 		if def.recPart == nil || x.curSelect != def.recPart {
-			return nil, nil, fmt.Errorf("bangdb: recursive reference to %s must be in the FROM clause of a recursive SELECT (not in a subquery)", def.name)
+			return s, fmt.Errorf("bangdb: recursive reference to %s must be in the FROM clause of a recursive SELECT (not in a subquery)", def.name)
 		}
-		rows = def.work
-	case !def.done:
-		if err := x.computeCTE(def); err != nil {
-			return nil, nil, err
+		rows, s.rec = def.work, def
+	case !def.done && !def.perRow:
+		dep, err := dependsOn(def.outer, func() error { return x.computeCTE(def) })
+		if err != nil {
+			return s, err
 		}
-		rows = def.rows
+		if rows = def.rows; dep {
+			def.done, def.rows, rows = false, nil, nil
+			if def.perRow = true; def.cols == nil {
+				if err := x.describeCTE(def); err != nil {
+					return s, err
+				}
+			}
+		}
 	}
-	t := &Table{Name: name, RowidCol: -1}
-	for _, c := range def.cols {
-		t.Columns = append(t.Columns, Column{Name: c, Type: value.Any})
+	if def.perRow {
+		y := *x
+		s.lazy = func() ([][]any, error) {
+			tmp := def.copy(def.sel)
+			err := y.computeCTE(tmp)
+			return notNil(tmp.rows), err
+		}
 	}
-	if rows == nil {
-		rows = [][]any{}
+	s.t, s.virtual = virtualTable(alias, def.cols, def.types, def.colls), notNil(rows)
+	return s, nil
+}
+
+// copy returns def with another body, not yet computed.
+func (def *cteDef) copy(sel *sql.Select) *cteDef {
+	copies := map[*cteDef]*cteDef{}
+	add := func(d *cteDef, sel *sql.Select) {
+		copies[d] = &cteDef{name: d.name, columns: d.columns, sel: sel, recursive: d.recursive, env: d.env, with: slices.Clone(d.with), outer: d.outer}
 	}
-	return t, rows, nil
+	add(def, sel)
+	// Where bodies name def, let them find the copy.
+	for _, d := range def.cycle() {
+		if d != def {
+			add(d, d.sel)
+		}
+	}
+	var replace func(s *cteScope) *cteScope
+	replace = func(s *cteScope) *cteScope {
+		if s == nil {
+			return nil
+		}
+		d, parent := copies[s.def], replace(s.parent)
+		if d == nil && parent == s.parent {
+			return s
+		} else if d == nil {
+			d = s.def
+		}
+		return &cteScope{name: s.name, def: d, parent: parent}
+	}
+	for _, c := range copies {
+		c.env = replace(c.env)
+		for i, d := range c.with {
+			if copies[d] != nil {
+				c.with[i] = copies[d]
+			}
+		}
+	}
+	return copies[def]
+}
+
+// describeCTE finds the columns of def by planning its first SELECT.
+func (x *execCtx) describeCTE(def *cteDef) error {
+	ctes, outer := x.ctes, x.outer
+	x.ctes, x.outer = def.env, def.outer
+	defer func() { x.ctes, x.outer = ctes, outer }()
+	head := *def.sel
+	head.Compound, head.OrderBy, head.Limit, head.Offset = nil, nil, nil, nil
+	run, err := x.prepareSelect(&head)
+	if err != nil {
+		return err
+	}
+	return def.describe(Result{Columns: run.p.cols, outTypes: run.p.outTypes, colls: run.p.colls})
+}
+
+// describe sets the columns of def from those of its body.
+func (def *cteDef) describe(res Result) (err error) {
+	def.types, def.colls = res.outTypes, res.colls
+	def.cols, err = def.columnNames(res.Columns)
+	return err
 }
 
 // computeCTE runs the body of def.
 func (x *execCtx) computeCTE(def *cteDef) error {
 	x.fkDepth++
 	ctes, outer, cur := x.ctes, x.outer, x.curSelect
-	x.ctes, x.outer = def.env, nil // the body does not see the enclosing query's row
+	x.ctes, x.outer = def.env, def.outer
 	defer func() {
 		x.fkDepth--
 		x.ctes, x.outer, x.curSelect = ctes, outer, cur
@@ -119,14 +263,18 @@ func (x *execCtx) computeCTE(def *cteDef) error {
 	if x.fkDepth > maxFKDepth {
 		return fmt.Errorf("bangdb: WITH table %s is nested too deeply", def.name)
 	}
-	if def.recursive && selectRefersTo(def.sel, def.name) {
+	switch cycle := def.cycle(); len(cycle) {
+	case 0:
+	case 1:
 		return x.computeRecursive(def)
+	default:
+		return x.computeMutual(cycle)
 	}
 	res, err := x.execSelect(def.sel)
 	if err != nil {
 		return err
 	}
-	if def.cols, err = def.columnNames(res.Columns); err != nil {
+	if err := def.describe(res); err != nil {
 		return err
 	}
 	def.rows, def.done = res.Rows, true
@@ -220,41 +368,16 @@ func (x *execCtx) computeRecursive(def *cteDef) error {
 	if err != nil {
 		return err
 	}
-	if def.cols, err = def.columnNames(res.Columns); err != nil {
+	if err := def.describe(res); err != nil {
 		return err
 	}
-
-	limit, offset := int64(-1), int64(0)
-	if body.Limit != nil {
-		if limit, err = evalInt(body.Limit, x.args, "LIMIT"); err != nil {
-			return err
-		}
+	limit, offset, err := x.limits(body)
+	if err != nil {
+		return err
 	}
-	if body.Offset != nil {
-		if offset, err = evalInt(body.Offset, x.args, "OFFSET"); err != nil {
-			return err
-		}
-	}
-	var order []compoundOrder
-	for _, o := range body.OrderBy {
-		col := -1
-		switch e := o.Expr.(type) {
-		case *sql.Literal:
-			if n, ok := e.Value.(int64); ok && n >= 1 && int(n) <= len(def.cols) {
-				col = int(n) - 1
-			}
-		case *sql.ColumnRef:
-			for i, name := range def.cols {
-				if e.Table == "" && strings.EqualFold(name, e.Name) {
-					col = i
-					break
-				}
-			}
-		}
-		if col < 0 {
-			return def.errf("ORDER BY term %s does not match any column of the recursive table", sql.FormatExpr(o.Expr))
-		}
-		order = append(order, compoundOrder{col, o.Desc})
+	order, err := compoundOrders(body.OrderBy, def.cols, def.colls)
+	if err != nil {
+		return def.errf("%v", trimBangdb(err))
 	}
 
 	// Plan the recursive parts; each reads the CTE through one level, whose
@@ -287,7 +410,7 @@ func (x *execCtx) computeRecursive(def *cteDef) error {
 		if seen == nil {
 			return true
 		}
-		k := rowKey(row)
+		k := rowKey(row, def.colls)
 		if seen[k] {
 			return false
 		}
@@ -376,6 +499,184 @@ func (x *execCtx) computeRecursive(def *cteDef) error {
 	return finish()
 }
 
+// computeMutual computes CTEs that name each other. Every SELECT of their
+// bodies names at most one of them, once and in its FROM clause; those that
+// name none give the first rows. The new rows of a CTE are then fed to the
+// SELECTs that name it until there are no more.
+func (x *execCtx) computeMutual(cycle []*cteDef) error {
+	plans, saved := x.plans, x.ctes
+	x.plans = nil // the copies of statements made here must not fill it
+	defer func() { x.plans, x.ctes = plans, saved }()
+
+	type part struct {
+		def, reads *cteDef
+		first      bool // of its body: it names the columns
+		sel        *sql.Select
+		run        *selectRun
+		level      *level // of reads
+	}
+	type table struct {
+		rows, fresh [][]any
+		seen        map[string]bool // UNION: the rows so far
+		width       int             // number of columns, once known
+	}
+	var parts []*part
+	tables := map[*cteDef]*table{}
+	for _, d := range cycle {
+		body, t := d.sel, &table{}
+		if len(body.OrderBy) > 0 || body.Limit != nil || body.Offset != nil {
+			return d.errf("ORDER BY and LIMIT are not possible in tables that refer to each other")
+		}
+		head := *body
+		head.With, head.Compound = nil, nil
+		sels := []*sql.Select{&head}
+		for _, op := range body.Compound {
+			sels = append(sels, op.Select)
+			switch op.Op {
+			case "UNION":
+				t.seen = map[string]bool{}
+			case "UNION ALL":
+			default:
+				return d.errf("a recursive SELECT must be combined with UNION or UNION ALL, not %s", op.Op)
+			}
+		}
+		for i, sel := range sels {
+			p := &part{def: d, first: i == 0, sel: sel}
+			for _, m := range cycle {
+				if !selectRefersTo(sel, m.name) {
+					continue
+				}
+				if p.reads != nil {
+					return d.errf("a recursive SELECT can only name one of the tables that refer to each other, not %s and %s", p.reads.name, m.name)
+				}
+				p.reads = m
+			}
+			parts = append(parts, p)
+		}
+		tables[d] = t
+		d.running, d.cols = true, outputNames(&head, d.columns) // nil if not known yet
+	}
+	defer func() {
+		for _, d := range cycle {
+			d.running, d.recPart, d.levels = false, nil, nil
+		}
+	}()
+	// add adds a row to the CTE.
+	add := func(d *cteDef, row []any) {
+		t := tables[d]
+		if t.seen != nil {
+			k := rowKey(row, d.colls)
+			if t.seen[k] {
+				return
+			}
+			t.seen[k] = true
+		}
+		t.rows, t.fresh = append(t.rows, row), append(t.fresh, row)
+	}
+	// describe notes the columns of a SELECT.
+	describe := func(p *part, res Result) error {
+		d, t, n := p.def, tables[p.def], len(res.Columns)
+		if t.width == 0 {
+			if _, err := d.columnNames(res.Columns); err != nil {
+				return err
+			}
+			t.width, d.types, d.colls = n, res.outTypes, res.colls
+		} else if n != t.width {
+			return d.errf("its SELECTs return %d and %d columns", t.width, n)
+		}
+		if p.first && d.cols == nil {
+			d.cols = res.Columns
+		}
+		return nil
+	}
+	in := func(d *cteDef, fn func() error) error { // with the names visible in d
+		x.ctes = d.env
+		defer x.pushCTEs(d.sel.With)()
+		return fn()
+	}
+	todo := []*part{}
+	for _, p := range parts {
+		if p.reads != nil {
+			todo = append(todo, p)
+			continue
+		}
+		err := in(p.def, func() error {
+			res, err := x.execSelect(p.sel)
+			if err == nil {
+				err = describe(p, res)
+			}
+			for _, row := range res.Rows {
+				add(p.def, row)
+			}
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	// Plan the others once the columns of the table they read are known.
+	recursive := todo
+	for len(todo) > 0 {
+		var later []*part
+		for _, p := range todo {
+			if p.reads.cols == nil || tables[p.reads].width == 0 {
+				later = append(later, p)
+				continue
+			}
+			n := len(p.reads.levels)
+			p.reads.recPart = p.sel
+			err := in(p.def, func() (err error) {
+				p.run, err = x.prepareSelect(p.sel)
+				return err
+			})
+			p.reads.recPart = nil
+			if err != nil {
+				return err
+			}
+			if len(p.reads.levels) != n+1 {
+				return p.def.errf("a recursive SELECT must name %s exactly once in its FROM clause", p.reads.name)
+			}
+			p.level = p.reads.levels[n]
+			if err := describe(p, Result{Columns: p.run.p.cols, outTypes: p.run.p.outTypes, colls: p.run.p.colls}); err != nil {
+				return err
+			}
+		}
+		if len(later) == len(todo) {
+			return todo[0].def.errf("circular reference: a non-recursive SELECT is needed to start with")
+		}
+		todo = later
+	}
+	for more := true; more; {
+		more = false
+		fresh := map[*cteDef][][]any{}
+		for d, t := range tables {
+			fresh[d], t.fresh = t.fresh, nil
+		}
+		for _, p := range recursive {
+			rows := fresh[p.reads]
+			if len(rows) == 0 {
+				continue
+			}
+			more = true
+			p.level.virtual = rows
+			if p.level.acc != nil && p.level.acc.kind == accHash {
+				p.level.acc.hash = nil
+			}
+			err := x.runSelect(p.run, func(row []any) (bool, error) {
+				add(p.def, row)
+				return true, nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	for d, t := range tables {
+		d.rows, d.done = t.rows, true
+	}
+	return nil
+}
+
 // rowQueue is the queue of an ordered recursive CTE: a heap by the ORDER
 // BY columns, then by arrival.
 type rowQueue struct {
@@ -408,10 +709,8 @@ func (q *rowQueue) Pop() any {
 
 func (q *rowQueue) Less(i, j int) bool {
 	a, b := q.rows[i], q.rows[j]
-	for _, o := range q.order {
-		if c := value.Compare(a.row[o.col], b.row[o.col]); c != 0 {
-			return (c < 0) != o.desc
-		}
+	if c := compareCompound(q.order, a.row, b.row); c != 0 {
+		return c < 0
 	}
 	return a.seq < b.seq
 }

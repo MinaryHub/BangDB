@@ -158,3 +158,58 @@ func TestVacuumMemoryAndConcurrency(t *testing.T) {
 		t.Fatalf("pages %d -> %d", pages, got)
 	}
 }
+
+func TestVacuumInto(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenWithOptions(filepath.Join(dir, "a.db"), &Options{EncryptionKey: []byte("0123456789abcdef")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec(t, db, `PRAGMA user_version = 7; PRAGMA application_id = 9;
+		CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT UNIQUE) USING btree`)
+	exec(t, db, `INSERT INTO t (v) SELECT 'value ' || value FROM generate_series(1, 5000)`)
+	exec(t, db, `DELETE FROM t WHERE id > 100`)
+	to := filepath.Join(dir, "it's.db")
+	exec(t, db, `VACUUM INTO ?`, to)
+	if _, err := db.Exec(`VACUUM INTO ?`, to); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Errorf("existing file: %v", err)
+	}
+	for _, q := range []string{`VACUUM INTO ''`, `VACUUM INTO 5`, `VACUUM INTO NULL`, `VACUUM INTO nofunc()`, `BEGIN; VACUUM INTO 'x.db'`} {
+		if _, err := db.Exec(q); err == nil {
+			t.Errorf("%s: no error", q)
+		}
+	}
+	if _, err := Open(to); err == nil {
+		t.Error("the copy is not encrypted")
+	}
+	c, err := OpenWithOptions(to, &Options{EncryptionKey: []byte("0123456789abcdef")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	expect(t, c, `SELECT count(*), max(v) FROM t`, "100|value 99")
+	expect(t, c, `PRAGMA user_version`, "7")
+	expect(t, c, `PRAGMA application_id`, "9")
+	exec(t, c, `INSERT INTO t (v) VALUES ('new')`)
+	expect(t, c, `SELECT max(id) FROM t`, "5001")
+	if problems, err := c.IntegrityCheck(); err != nil || len(problems) > 0 {
+		t.Error(problems, err)
+	}
+	if n := fileSize(t, to); n > 200<<10 {
+		t.Errorf("the copy has %d bytes", n)
+	}
+	// The original goes on, also as the source of a database in memory.
+	exec(t, db, `INSERT INTO t (v) VALUES ('old')`)
+	mem := open(t)
+	exec(t, mem, `CREATE TABLE m (a INT) USING btree; INSERT INTO m VALUES (1), (2)`)
+	if err := mem.VacuumInto(context.Background(), filepath.Join(dir, "m.db")); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Open(filepath.Join(dir, "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	expect(t, m, `SELECT sum(a) FROM m`, "3")
+}

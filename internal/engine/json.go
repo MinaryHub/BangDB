@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -40,65 +39,6 @@ func (o *jsonObj) index(k string) int {
 }
 
 var errMalformedJSON = errors.New("bangdb: malformed JSON")
-
-func parseJSON(s string) (any, error) {
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
-	v, err := decodeJSON(dec)
-	if err != nil {
-		return nil, errMalformedJSON
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, errMalformedJSON
-	}
-	return v, nil
-}
-
-func decodeJSON(dec *json.Decoder) (any, error) {
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	switch t := tok.(type) {
-	case json.Delim:
-		switch t {
-		case '[':
-			arr := []any{}
-			for dec.More() {
-				v, err := decodeJSON(dec)
-				if err != nil {
-					return nil, err
-				}
-				arr = append(arr, v)
-			}
-			_, err := dec.Token()
-			return arr, err
-		case '{':
-			obj := &jsonObj{}
-			for dec.More() {
-				kt, err := dec.Token()
-				if err != nil {
-					return nil, err
-				}
-				k, _ := kt.(string)
-				v, err := decodeJSON(dec)
-				if err != nil {
-					return nil, err
-				}
-				if i := obj.index(k); i >= 0 {
-					obj.vals[i] = v
-				} else {
-					obj.keys, obj.vals = append(obj.keys, k), append(obj.vals, v)
-				}
-			}
-			_, err := dec.Token()
-			return obj, err
-		}
-		return nil, errMalformedJSON
-	default:
-		return t, nil // nil, bool, json.Number, string
-	}
-}
 
 func writeJSON(b *strings.Builder, v any) {
 	switch x := v.(type) {
@@ -200,6 +140,9 @@ func toJSON(v any) (any, error) {
 		}
 		return json.Number(s), nil
 	case []byte:
+		if doc, ok := decodeJSONB(x); ok {
+			return doc, nil
+		}
 		return nil, errors.New("bangdb: JSON cannot hold BLOB values")
 	}
 	return nil, fmt.Errorf("bangdb: unsupported value %T in JSON", v)
@@ -260,7 +203,10 @@ func jsonDoc(v any) (doc any, ok bool, err error) {
 	case jsonText:
 		doc, err = parseJSON(string(x))
 	case []byte:
-		return nil, false, errors.New("bangdb: JSON cannot hold BLOB values")
+		if doc, ok = decodeJSONB(x); ok {
+			return doc, true, nil
+		}
+		doc, err = parseJSON(string(x)) // JSON text in a BLOB, as in SQLite
 	default:
 		doc, err = toJSON(v) // a number is a valid JSON document
 	}
@@ -390,6 +336,7 @@ const (
 	jsonSetMode     = iota // create or overwrite
 	jsonInsertMode         // create only
 	jsonReplaceMode        // overwrite only
+	jsonArrayMode          // insert before an array element
 )
 
 // jsonEdit sets the value at steps in doc and returns the new document.
@@ -401,6 +348,15 @@ func jsonEdit(doc any, steps []pathStep, val any, mode int) any {
 		return val
 	}
 	st, rest := steps[0], steps[1:]
+	if mode == jsonArrayMode && len(rest) == 0 {
+		x, ok := doc.([]any)
+		if i := st.arrayIndex(len(x)); ok && i >= 0 && i < int64(len(x)) {
+			x = append(x, nil)
+			copy(x[i+1:], x[i:])
+			x[i] = val
+			return x
+		}
+	}
 	// The value placed where nothing exists: rest creates nested containers.
 	fresh := func() (any, bool) {
 		if mode == jsonReplaceMode {
@@ -496,12 +452,15 @@ func jsonProducing(e sql.Expr) bool {
 // jsonValueArg reports whether argument i of function name is a JSON value
 // (as opposed to a document, path or key).
 func jsonValueArg(name string, i int) bool {
+	if rest, ok := strings.CutPrefix(name, "JSONB_"); ok {
+		name = "JSON_" + rest
+	}
 	switch name {
 	case "JSON_ARRAY", "JSON_GROUP_ARRAY":
 		return true
 	case "JSON_OBJECT", "JSON_GROUP_OBJECT":
 		return i%2 == 1
-	case "JSON_SET", "JSON_INSERT", "JSON_REPLACE":
+	case "JSON_SET", "JSON_INSERT", "JSON_REPLACE", "JSON_ARRAY_INSERT":
 		return i > 0 && i%2 == 0
 	case "JSON_PATCH":
 		return i == 1
@@ -522,7 +481,7 @@ func asJSONText(fn evalFn) evalFn {
 func init() {
 	for name, f := range map[string]scalarFunc{
 		"JSON":              {1, 1, fnJSON, nil},
-		"JSON_VALID":        {1, 1, fnJSONValid, nil},
+		"JSON_VALID":        {1, 2, fnJSONValid, nil},
 		"JSON_TYPE":         {1, 2, fnJSONType, nil},
 		"JSON_EXTRACT":      {2, -1, fnJSONExtract, nil},
 		"JSON_ARRAY_LENGTH": {1, 2, fnJSONArrayLength, nil},
@@ -532,8 +491,12 @@ func init() {
 		"JSON_INSERT":       {1, -1, func(a []any) (any, error) { return fnJSONEdit(a, jsonInsertMode) }, nil},
 		"JSON_REPLACE":      {1, -1, func(a []any) (any, error) { return fnJSONEdit(a, jsonReplaceMode) }, nil},
 		"JSON_REMOVE":       {1, -1, fnJSONRemove, nil},
+		"JSON_ARRAY_INSERT": {1, -1, func(a []any) (any, error) { return fnJSONEdit(a, jsonArrayMode) }, nil},
+		"JSON_PRETTY":       {1, 2, fnJSONPretty, nil},
 		"JSON_PATCH":        {2, 2, fnJSONPatch, nil},
 		"JSON_QUOTE":        {1, 1, fnJSONQuote, nil},
+
+		"JSON_ERROR_POSITION": {1, 1, fnJSONErrorPosition, nil},
 	} {
 		scalarFuncs[name] = f
 	}
@@ -547,13 +510,37 @@ func fnJSON(a []any) (any, error) {
 	return jsonString(doc), nil
 }
 
+// validJSONText checks a text for json_valid().
+func validJSONText(s string, flags int64) any {
+	_, extended, bad := scanJSON(s)
+	return boolVal(bad < 0 && (flags&2 != 0 || flags&1 != 0 && !extended))
+}
+
+// fnJSONValid is json_valid(x [, flags]). The flags say what is valid: 1 is
+// JSON text, 2 JSON5 text, 4 and 8 are JSONB.
 func fnJSONValid(a []any) (any, error) {
+	flags := int64(1)
+	if len(a) == 2 {
+		f, ok := a[1].(int64)
+		if !ok || f < 1 || f > 15 {
+			return nil, errors.New("bangdb: the flags of json_valid() must be between 1 and 15")
+		}
+		flags = f
+	}
+	if x, ok := a[0].([]byte); ok {
+		if _, ok := decodeJSONB(x); ok {
+			return boolVal(flags&12 != 0), nil
+		}
+		return validJSONText(string(x), flags), nil
+	}
+	if flags&3 == 0 && a[0] != nil {
+		return int64(0), nil
+	}
 	switch x := a[0].(type) {
 	case nil:
 		return nil, nil
 	case string:
-		_, err := parseJSON(x)
-		return boolVal(err == nil), nil
+		return validJSONText(x, flags), nil
 	case jsonText:
 		return int64(1), nil
 	case int64, float64:
@@ -695,18 +682,14 @@ func fnJSONObject(a []any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if j := obj.index(k); j >= 0 {
-			obj.vals[j] = v
-		} else {
-			obj.keys, obj.vals = append(obj.keys, k), append(obj.vals, v)
-		}
+		obj.keys, obj.vals = append(obj.keys, k), append(obj.vals, v)
 	}
 	return jsonString(obj), nil
 }
 
 func fnJSONEdit(a []any, mode int) (any, error) {
 	if len(a)%2 != 1 {
-		return nil, errors.New("bangdb: json_set(), json_insert() and json_replace() take a document and path/value pairs")
+		return nil, errors.New("bangdb: json_set(), json_insert(), json_replace() and json_array_insert() take a document and path/value pairs")
 	}
 	doc, ok, err := jsonDoc(a[0])
 	if !ok {
@@ -719,6 +702,9 @@ func fnJSONEdit(a []any, mode int) (any, error) {
 		steps, err := parsePath(a[i])
 		if err != nil {
 			return nil, err
+		}
+		if mode == jsonArrayMode && (len(steps) == 0 || steps[len(steps)-1].isKey) {
+			return nil, fmt.Errorf("bangdb: json_array_insert: not an array element: %v", a[i])
 		}
 		v, err := toJSON(a[i+1])
 		if err != nil {
@@ -799,51 +785,82 @@ func fnJSONQuote(a []any) (any, error) {
 
 // ---- aggregates ----
 
-// jsonPair is the argument of json_group_object.
-type jsonPair struct{ k, v any }
-
-func (st *aggState) stepJSON(v any) error {
-	switch st.spec.name {
-	case "JSON_GROUP_ARRAY":
-		j, err := toJSON(v)
-		if err != nil {
-			return err
-		}
-		st.items = append(st.items, j)
-	case "JSON_GROUP_OBJECT":
-		p := v.(jsonPair)
-		k, ok := p.k.(string)
-		if !ok {
-			if p.k == nil {
-				return errors.New("bangdb: json_group_object() labels must not be NULL")
-			}
-			return errors.New("bangdb: json_group_object() labels must be TEXT")
-		}
-		j, err := toJSON(p.v)
-		if err != nil {
-			return err
-		}
-		if st.obj == nil {
-			st.obj = &jsonObj{}
-		}
-		if i := st.obj.index(k); i >= 0 {
-			st.obj.vals[i] = j
-		} else {
-			st.obj.keys, st.obj.vals = append(st.obj.keys, k), append(st.obj.vals, j)
+// fnJSONPretty is json_pretty(x [, indent]): x with a line per element.
+func fnJSONPretty(a []any) (any, error) {
+	doc, ok, err := jsonDoc(a[0])
+	if !ok {
+		return nil, err
+	}
+	indent := "    "
+	if len(a) == 2 && a[1] != nil {
+		indent = value.ToString(a[1])
+	}
+	var b strings.Builder
+	line := func(depth int) {
+		b.WriteByte('\n')
+		for ; depth > 0; depth-- {
+			b.WriteString(indent)
 		}
 	}
-	return nil
+	var write func(v any, depth int)
+	write = func(v any, depth int) {
+		switch x := v.(type) {
+		case []any:
+			if len(x) == 0 {
+				b.WriteString("[]")
+				return
+			}
+			b.WriteByte('[')
+			for i, e := range x {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				line(depth + 1)
+				write(e, depth+1)
+			}
+			line(depth)
+			b.WriteByte(']')
+		case *jsonObj:
+			if len(x.keys) == 0 {
+				b.WriteString("{}")
+				return
+			}
+			b.WriteByte('{')
+			for i, k := range x.keys {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				line(depth + 1)
+				writeJSONString(&b, k)
+				b.WriteString(": ")
+				write(x.vals[i], depth+1)
+			}
+			line(depth)
+			b.WriteByte('}')
+		default:
+			writeJSON(&b, v)
+		}
+	}
+	write(doc, 0)
+	return b.String(), nil
 }
 
-func (st *aggState) resultJSON() any {
-	if st.spec.name == "JSON_GROUP_ARRAY" {
-		if st.items == nil {
-			return "[]"
+// fnJSONErrorPosition returns the position (in characters, from 1) of the
+// first syntax error in a text, or 0 if it is valid JSON.
+func fnJSONErrorPosition(a []any) (any, error) {
+	if a[0] == nil {
+		return nil, nil
+	}
+	s := value.ToString(a[0])
+	if x, ok := a[0].([]byte); ok {
+		if _, ok := decodeJSONB(x); ok {
+			return int64(0), nil
 		}
-		return jsonString(st.items)
+		s = string(x)
 	}
-	if st.obj == nil {
-		return "{}"
+	_, _, bad := scanJSON(s)
+	if bad < 0 {
+		return int64(0), nil
 	}
-	return jsonString(st.obj)
+	return int64(utf8.RuneCountInString(s[:bad]) + 1), nil
 }

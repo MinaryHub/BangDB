@@ -1,0 +1,892 @@
+# Nested queries made up by a random generator: aggregates that belong to an
+# enclosing query, IN (SELECT ...) in joins, WITH tables used before their
+# definition, json_each((SELECT ...)).
+# max-rows 4
+> CREATE TABLE t1 (id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL, d)
+> CREATE TABLE t2 (id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE NOCASE, e INT)
+> CREATE TABLE t3 (a INT, k TEXT, f REAL, UNIQUE (a, k))
+> CREATE INDEX t1a ON t1 (a)
+> CREATE INDEX t1ba ON t1 (b, a)
+> CREATE INDEX t2b ON t2 (b)
+> CREATE INDEX t2ae ON t2 (a, e DESC)
+> CREATE INDEX t1p ON t1 (c) WHERE a > 2
+> CREATE INDEX t1x ON t1 (a + id)
+> CREATE INDEX t3f ON t3 (f)
+> INSERT INTO t1 VALUES (1,0,'y',1.75,3)
+> INSERT INTO t1 VALUES (2,4,'x',0.0,NULL)
+> INSERT INTO t1 VALUES (3,-2,'x',1.0,'x')
+> INSERT INTO t1 VALUES (4,5,'',-0.25,NULL)
+> INSERT INTO t1 VALUES (5,NULL,'',3.5,1.5)
+> INSERT INTO t1 VALUES (6,5,'z z',-1.75,'12')
+> INSERT INTO t1 VALUES (7,8,'y',NULL,3.0)
+> INSERT INTO t1 VALUES (8,-2,'Abd',2.75,'abc')
+> INSERT INTO t1 VALUES (9,1,'z z',2.0,x'6162')
+> INSERT INTO t1 VALUES (10,8,'x',3.75,'z z')
+> INSERT INTO t1 VALUES (11,-2,'',-0.5,x'6162')
+> INSERT INTO t1 VALUES (12,6,'q',NULL,'abc')
+> INSERT INTO t1 VALUES (13,6,NULL,NULL,6)
+> INSERT INTO t1 VALUES (14,2,'y',-0.75,1.25)
+> INSERT INTO t1 VALUES (15,0,'Abd',0.5,x'6162')
+> INSERT INTO t1 VALUES (16,1,'Abd',2.0,NULL)
+> INSERT INTO t1 VALUES (17,NULL,'abc',2.0,x'6162')
+> INSERT INTO t1 VALUES (18,NULL,'q',3.25,'Abd')
+> INSERT INTO t1 VALUES (19,NULL,'y',0.25,NULL)
+> INSERT INTO t1 VALUES (20,-2,'ABC',2.5,6)
+> INSERT INTO t1 VALUES (21,NULL,'q',1.25,3.0)
+> INSERT INTO t1 VALUES (22,-2,'12',-2.0,'')
+> INSERT INTO t1 VALUES (23,1,'y',2.25,NULL)
+> INSERT INTO t1 VALUES (24,NULL,'abc',2.25,4.75)
+> INSERT INTO t1 VALUES (25,NULL,'ABC',2.75,5)
+> INSERT INTO t1 VALUES (26,NULL,'abc',NULL,'12')
+> INSERT INTO t1 VALUES (27,2,'Abd',-1.25,NULL)
+> INSERT INTO t1 VALUES (28,NULL,NULL,-1.75,NULL)
+> INSERT INTO t1 VALUES (29,0,'abc',-1.25,2.25)
+> INSERT INTO t1 VALUES (30,NULL,NULL,-2.0,x'6162')
+> INSERT INTO t2 VALUES (2,NULL,'',NULL)
+> INSERT INTO t2 VALUES (4,1,'z z',7)
+> INSERT INTO t2 VALUES (6,2,'ABC',3)
+> INSERT INTO t2 VALUES (8,NULL,NULL,9)
+> INSERT INTO t2 VALUES (10,1,NULL,2)
+> INSERT INTO t2 VALUES (12,7,'Abd',1)
+> INSERT INTO t2 VALUES (14,7,'y',0)
+> INSERT INTO t2 VALUES (16,NULL,'z z',NULL)
+> INSERT INTO t2 VALUES (18,-2,'',NULL)
+> INSERT INTO t2 VALUES (20,NULL,'abc',2)
+> INSERT INTO t2 VALUES (22,3,'z z',9)
+> INSERT INTO t2 VALUES (24,NULL,'x',9)
+> INSERT INTO t2 VALUES (26,6,'ABC',6)
+> INSERT INTO t2 VALUES (28,-2,'ABC',1)
+> INSERT INTO t2 VALUES (30,5,'z z',7)
+> INSERT INTO t2 VALUES (32,NULL,'',NULL)
+> INSERT INTO t2 VALUES (34,8,NULL,5)
+> INSERT INTO t2 VALUES (36,NULL,'Abd',4)
+> INSERT INTO t2 VALUES (38,4,'y',0)
+> INSERT INTO t2 VALUES (40,3,'3',3)
+> INSERT INTO t2 VALUES (42,5,'ABC',5)
+> INSERT INTO t2 VALUES (44,8,NULL,1)
+> INSERT INTO t2 VALUES (46,8,'abc',3)
+> INSERT INTO t2 VALUES (48,2,'',7)
+> INSERT INTO t2 VALUES (50,-1,'z z',2)
+> INSERT INTO t3 VALUES (6,'Abd',-1.75)
+> INSERT INTO t3 VALUES (6,'abc',-0.75)
+> INSERT INTO t3 VALUES (0,'x',NULL)
+> INSERT INTO t3 VALUES (1,'y',2.75)
+> INSERT INTO t3 VALUES (6,'ABC',0.5)
+> INSERT INTO t3 VALUES (7,'x',2.25)
+> INSERT INTO t3 VALUES (1,'abc',3.75)
+> INSERT INTO t3 VALUES (3,NULL,3.0)
+> INSERT INTO t3 VALUES (3,NULL,-1.0)
+> INSERT INTO t3 VALUES (4,'abc',1.5)
+> INSERT INTO t3 VALUES (2,'ABC',-1.25)
+> INSERT INTO t3 VALUES (6,'x',NULL)
+> INSERT INTO t3 VALUES (0,'',NULL)
+> INSERT INTO t3 VALUES (8,'abc',3.25)
+> INSERT INTO t3 VALUES (8,'x',1.5)
+> INSERT INTO t3 VALUES (8,'',NULL)
+> INSERT INTO t3 VALUES (6,NULL,0.0)
+> INSERT INTO t3 VALUES (NULL,'ABC',2.0)
+> INSERT INTO t3 VALUES (4,'ABC',NULL)
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT id FROM t2 WHERE a > 2) AND CAST(8 AS INTEGER) > (m.e % -3) ORDER BY m.id
+rows 11 md5 09a76ef7a497ec87b27db99bc928bc4d
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT b FROM t1) AND m.b <> m.id ORDER BY m.id DESC LIMIT 3
+12 | 7
+>~ SELECT (SELECT total(DISTINCT r0.id) IS NULL), 6 IN (SELECT coalesce(count(q57.id), -1) FROM t1 q57) FROM t2 r0 JOIN t1 r1 ON r1.a = r0.a
+0 | 0
+>~ SELECT x.id, y.rowid FROM t2 x RIGHT JOIN t1 y ON x.a = y.a WHERE y.b IN (SELECT max(q95.a) FROM t1 q95 WHERE q95.a = x.id) AND (y.c NOT IN (6, 3, 3, 0) OR x.id IS NOT NULL)
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (5, 3, 9, 3, 1) AND (m.id NOT IN () AND m.c IS NOT NULL) ORDER BY m.id
+1 | 0
+3 | -2
+5 | NULL
+9 | 1
+>~ SELECT r0.b, r0.b, (SELECT min(r0.b) IS NULL FROM t1 q22), (SELECT max(DISTINCT coalesce(-2, r0.a)) IS NULL FROM t1 q22) FROM t2 r0 GROUP BY r0.b, r0.b HAVING (SELECT sum(DISTINCT r0.e) FILTER (WHERE ((r0.a | 4) = CASE WHEN '3' >= 'X' THEN r0.e ELSE r0.e END AND r0.b = r0.b)) FROM t1 q22) IS NOT NULL
+'ABC' | 'ABC' | 0 | 0
+>~ SELECT m.id, j.value FROM t2 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 36 md5 4363a22450dbf677d5e98feb8d00d7a7
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT b FROM t1) AND abs(m.id) >= m.a ORDER BY m.id LIMIT 3
+12 | 6
+>~ SELECT r0.id BETWEEN r0.a AND r0.c AS k0, round(0.0, 2) AS k1 FROM t1 r0 WHERE (SELECT k1) IS NOT NULL
+rows 30 md5 1821cd3b176a16a8110c81e1861afb46
+>~ SELECT r0.a, r0.b, (SELECT coalesce(max(DISTINCT r0.a), -1) FROM t3 q71 WHERE 3), (SELECT min(DISTINCT -q71.a) FROM t3 q71 WHERE (q71.a * q71.f) < coalesce(q71.a, q71.f)) FROM t1 r0 WHERE 'X' = r0.b GROUP BY r0.a, r0.b
+>~ SELECT r0.f, r0.f IN (SELECT count(r0.k) IS NULL FROM t2 q59) FROM t3 r0 GROUP BY r0.f HAVING (SELECT max(DISTINCT r0.f) FROM t2 q59) IS NOT NULL
+rows 13 md5 4550c33e7f76ed4ca11f6a97a7e248e0
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t2 y ON y.b IN (SELECT x.b FROM t2 q12 WHERE NOT x.b IS x.e) AND (CASE WHEN x.e IS NOT NULL THEN 8 ELSE x.id END IS NULL AND y.e IS NOT NULL)
+rows 25 md5 d15c61d47cd5dee55d3a182975266d7a
+>~ SELECT r0.b, r0.a, (SELECT total(r0.id) IS NULL FROM t3 q37 WHERE (q37.k NOT IN ('x') AND q37.a IS NOT NULL)) FROM t2 r0 LEFT JOIN t3 r1 ON r1.a = r0.a AND ((r0.id + r0.a) AND r0.a >= CAST(1 AS INTEGER)) GROUP BY r0.b, r0.a
+rows 23 md5 51434da0646812f4552c70463b58dc16
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+2 | 2
+4 | 1
+6 | 2
+8 | 2
+>~ SELECT r0.e, r0.a, (SELECT total(r0.a)) FROM t2 r0 WHERE (r0.id * r0.id) >= (r0.id % 1) GROUP BY r0.e, r0.a
+rows 22 md5 cba8e30cba2309027476b8df8114501d
+>~ SELECT m.id, j.value FROM t1 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 111 md5 f450acfa5650abf764bc08009112e52e
+>~ SELECT x.id, y.rowid FROM t1 x JOIN t1 y ON y.a IN (SELECT q23.a FROM t1 q23) AND y.c NOT IN (3.75, NULL, 9)
+>~ SELECT (SELECT count(DISTINCT length(r0.b)) IS NULL FROM t3 q55 WHERE q55.a), (SELECT coalesce(max(DISTINCT q55.f), -1) FROM t3 q55 WHERE q55.k GLOB 'a%') FROM t2 r0 CROSS JOIN t1 r1
+0 | -1
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a, b FROM t1) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 8 md5 5b04c676cf4082b84a297d92ecf9c9d7
+>~ SELECT r0.id IN (SELECT q23.f FROM t3 q23 WHERE q23.k < q23.a) AS k0, (r0.id * r0.e) AS k1 FROM t2 r0 WHERE r0.a IN (SELECT q92.id FROM t2 q92 WHERE q92.id <> k1)
+rows 7 md5 b4f3e2dda69b86fbe2389467ef1dc85f
+>~ SELECT m.id, j.value FROM t2 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 144 md5 c353cbbe90e3ca36b4d98f3dc3a6dd76
+>~ SELECT EXISTS (SELECT coalesce(total(r0.id), -1) FROM t1 q77 WHERE q77.id IN (1.75)), (SELECT count(r1.k) IS NULL FROM t1 q77) FROM t2 r0 LEFT JOIN t3 r1 ON r1.k = r0.b WHERE r1.k NOT IN ('abc', 'abc', '3')
+0 | 0
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (5, 3, 9, 3, 1) AND (m.a IS m.c OR trim(m.b, 'x') IS CASE m.a WHEN 1 THEN m.b WHEN 1 THEN 'ABC' END) ORDER BY m.id
+9 | 1
+>~ SELECT (SELECT count(q86.a) IS NULL FROM t2 q86 WHERE (q86.e IS NOT NULL AND q86.b GLOB '?')), (SELECT count(r0.b) IS NULL FROM t2 q86), count(*) FROM (SELECT * FROM t2 z WHERE z.id IN ()) r0 WHERE (r0.e = r0.e OR r0.b IS NOT 'z z')
+0 | 0 | 0
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t2) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 24 md5 d89b546f8e0ccd491079f90742e38de6
+>~ SELECT r0.b, (SELECT coalesce(count(DISTINCT (r0.a / r0.a)), -1) FROM t3 q57 WHERE q57.a IS NOT NULL), (SELECT coalesce(max(r0.a), -1) FROM t3 q57 WHERE (round(q57.a, 1) IS NULL AND (q57.f + q57.f) IS (q57.f - NULL))) FROM t1 r0 GROUP BY r0.b
+rows 10 md5 cc31dfac424223f68f090d2c6bb44f82
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 24 md5 d89b546f8e0ccd491079f90742e38de6
+>~ SELECT r0.e AS k0, r0.a AS k1 FROM t2 r0 WHERE r0.e IN (SELECT q61.a FROM t3 q61 WHERE q61.f <> k1)
+rows 12 md5 8c8a2faadb239908c9a50210aaf7ae7f
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (5, 3, 9, 3, 1) AND 2.5 NOT BETWEEN m.id AND m.e ORDER BY m.id
+>~ SELECT x.id, y.rowid FROM t1 x CROSS JOIN t3 y  WHERE y.rowid NOT IN (SELECT max(q13.e) FROM t2 q13 WHERE q13.id = x.id) AND (1 NOT BETWEEN x.id AND x.id OR y.a IS NOT NULL)
+rows 217 md5 f90a963fb0c1658beab66b00f46ec7fe
+>~ SELECT x.id, y.rowid FROM t1 x CROSS JOIN t1 y  WHERE y.a IN (SELECT max(q26.f) FROM t3 q26 WHERE q26.a = x.id) AND y.a = x.a
+>~ SELECT r0.a, r0.a, (SELECT count(r0.id) FILTER (WHERE (r0.b NOT IN ('X', 'y', 'Abd', 'Abd') OR r0.b NOT GLOB 'A*')) IS NULL FROM t2 q48) FROM (SELECT * FROM t1 z WHERE (z.a NOT BETWEEN z.id AND z.a OR length(z.b) >= abs(z.a))) r0 GROUP BY r0.a, r0.a
+rows 7 md5 4c2560b4901897d027170f4aa6d3c973
+>~ SELECT r0.c, (SELECT coalesce(min(r0.id) FILTER (WHERE NOT r0.b > upper(r0.b)), -1)), (SELECT min(r0.c) IS NULL FROM t3 q95) FROM t1 r0 WHERE (r0.b <= r0.b AND r0.c <= r0.c) GROUP BY r0.c HAVING (SELECT min(q95.k) FROM t3 q95) IS NOT NULL
+rows 19 md5 801823b913a4ea565155a1a0e92c0bf4
+>~ SELECT m.id, j.value FROM t1 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 33 md5 e40349564f334263a83e7c37cc20d0ce
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 14 md5 5513c0b4bf92d81a9c7b0775ad86bc8e
+>~ SELECT m.id, j.value FROM t2 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 36 md5 4363a22450dbf677d5e98feb8d00d7a7
+>~ SELECT r0.b, r0.b, (SELECT coalesce(total(q25.a), -1) FROM t2 q25) FROM t2 r0 GROUP BY r0.b, r0.b HAVING (SELECT max(q25.e) FROM t2 q25) IS NOT NULL
+rows 8 md5 f3c56d3cb203af497dec0bea817a5595
+>~ SELECT m.id, j.value FROM t1 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 33 md5 e40349564f334263a83e7c37cc20d0ce
+>~ SELECT (0 - -1) AS k0, (r0.f / r0.f) AS k1 FROM t3 r0 WHERE (SELECT k0) IS NOT NULL
+rows 19 md5 38b7b69a3d3b0e22a24d18b4b5c4a5db
+>~ SELECT r0.a, r0.f, (SELECT coalesce(count(DISTINCT r0.k), -1) FROM t2 q95 WHERE length('x') > q95.a), (SELECT count(r0.f) IS NULL FROM t2 q95 WHERE upper('x') IS NOT q95.b) FROM (SELECT * FROM t3 z WHERE z.k < CAST(z.a AS TEXT)) r0 GROUP BY r0.a, r0.f
+0 | NULL | 1 | 0
+8 | NULL | 1 | 0
+>~ SELECT x.id, y.rowid FROM t1 x FULL JOIN t3 y ON y.a IN (SELECT max(q11.a) FROM t1 q11 WHERE q11.a = x.id) AND y.a = x.a
+rows 49 md5 3eafd53d75c3abe0f563a86799fe9f86
+>~ SELECT 1 IN (SELECT max(r1.b) IS NULL FROM t2 q92) FROM t2 r0 FULL JOIN t2 r1 ON r1.id < r0.e
+0
+>~ SELECT m.id, j.value FROM t2 m LEFT JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 153 md5 402e9eacf16b08ad9b54d0f29f0838bb
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a FROM t2) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 10 md5 ea242ebedd6b8dc6f8f7ea77ca5462dc
+>~ SELECT m.id, j.value FROM t2 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 144 md5 c353cbbe90e3ca36b4d98f3dc3a6dd76
+>~ SELECT x.id, y.rowid FROM t1 x JOIN t3 y ON y.k IN (SELECT q39.k FROM t3 q39 WHERE q39.a = x.id)
+rows 44 md5 e5bb8e900cd8784b82550a927eaa5a0d
+>~ SELECT r0.a, r0.a IN (SELECT coalesce(count((q49.id % -2)), -1) FROM t2 q49 WHERE q49.b IN ('x', 'ABC', 'X', '3')), (SELECT min(q49.b) FILTER (WHERE (q49.b IN ('ABC') AND (q49.e - 0.0))) FROM t2 q49 WHERE NOT q49.e IS round(q49.id, 1)) FROM t1 r0 GROUP BY r0.a
+rows 9 md5 e6dbd810737d9eda4c6da3cff903298f
+>~ SELECT m.id, j.value FROM t1 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 111 md5 f450acfa5650abf764bc08009112e52e
+>~ SELECT (SELECT coalesce(total(q30.id), -1) FROM t1 q30), (SELECT coalesce(count(DISTINCT r0.f), -1) FROM t1 q30), count(*) FROM t3 r0
+465.0 | 13 | 19
+>~ SELECT (SELECT max(DISTINCT r0.k) FILTER (WHERE r0.a IS NOT NULL) IS NULL FROM t2 q6), (SELECT count(r1.id) IS NULL FROM t2 q6 WHERE q6.id NOT IN (9, 0.5, -1)) FROM t3 r0 RIGHT JOIN t1 r1 ON r1.a = r0.a
+0 | 0
+>~ SELECT m.id, j.value FROM t2 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 144 md5 c353cbbe90e3ca36b4d98f3dc3a6dd76
+>~ SELECT r0.a, r0.id, (SELECT count(DISTINCT q60.k) IS NULL FROM t3 q60) FROM t2 r0 WHERE ((r0.a * -1.5) = r0.e AND r0.e IS NOT NULL) GROUP BY r0.a, r0.id
+>~ SELECT r0.id, r0.b, (SELECT total(r0.id) IS NULL FROM t3 q95), (SELECT sum(DISTINCT r0.id) IS NULL FROM t3 q95 WHERE (q95.a - q95.f) >= CAST(q95.a AS REAL)) FROM t2 r0 GROUP BY r0.id, r0.b HAVING (SELECT total(q95.a) FROM t3 q95) IS NOT NULL
+rows 25 md5 bffc90bd45fcbd2b9ce77ee3eac9a1e5
+>~ SELECT r0.id, r0.e, (SELECT count(r0.e) IS NULL FROM t1 q30) FROM t2 r0 GROUP BY r0.id, r0.e HAVING (SELECT max(q30.id) FILTER (WHERE (q30.id & 5) NOT BETWEEN q30.c AND 1) FROM t1 q30) IS NOT NULL
+rows 25 md5 f7158bdccbc008133117e6681df7ded1
+>~ SELECT r0.b, EXISTS (SELECT coalesce(count(DISTINCT abs(NULL)), -1) FROM t1 q85), r0.b IN (SELECT coalesce(sum(DISTINCT q85.id), -1) FROM t1 q85 WHERE NOT q85.b LIKE 'a%') FROM t2 r0 GROUP BY r0.b HAVING (SELECT count(coalesce(r0.a, r0.id)) FROM t1 q85) IS NOT NULL
+rows 8 md5 4f7154b563f1b460e19e89e295a83385
+>~ SELECT (SELECT coalesce(total(r0.e), -1) FROM t3 q43) FROM t2 r0 JOIN (SELECT * FROM t1 z WHERE (z.b IN ('X', '12') AND z.b NOT IN ('abc', '', 'z z', 'ABC'))) r1 ON r1.b = r0.b WHERE (r1.a IS NOT NULL AND r0.b NOT GLOB 'a%')
+0.0
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t2) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 24 md5 d89b546f8e0ccd491079f90742e38de6
+>~ SELECT round(r0.e, 1) AS k0, r0.id AS k1 FROM (SELECT * FROM t2 z WHERE (z.a, z.id) < (4, z.e)) r0 WHERE EXISTS (SELECT 1 FROM t2 q78 WHERE q78.e = k1)
+3.0 | 6
+7.0 | 4
+>~ SELECT r1.e AS k0, r0.a AS k1 FROM t1 r0 LEFT JOIN t2 r1 ON r1.a = r0.id WHERE r1.a IN (SELECT q46.f FROM t3 q46 WHERE q46.a <> k1)
+3 | -2
+9 | -2
+>~ SELECT x.id, y.rowid FROM t2 x CROSS JOIN t1 y ON x.a = y.a WHERE y.a IN (SELECT q97.a FROM t3 q97)
+rows 19 md5 191b13b485d1b08a30c63ab952b3ad9e
+>~ SELECT x.id, y.rowid FROM t1 x LEFT JOIN t2 y ON y.a IN (SELECT max(q48.c) FROM t1 q48 WHERE (q48.b NOT IN (NULL) OR q48.b NOT LIKE 'A*'))
+rows 30 md5 fc3f01f87f597b1f137d93ee6b41a6d1
+>~ SELECT r1.c AS k0, -r1.a AS k1 FROM t1 r0, t1 r1 WHERE EXISTS (SELECT 1 FROM t2 q99 WHERE q99.a = k1)
+rows 300 md5 44abb7d9f01040eed124431ad3850c70
+>~ SELECT r0.a, (SELECT coalesce(min(length(r0.b)), -1) FROM t2 q79), r0.a IN (SELECT sum(DISTINCT r0.id) IS NULL FROM t2 q79) FROM t1 r0 GROUP BY r0.a
+rows 9 md5 ede90b470d5031b03a33a1c071ac99ee
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT a, b FROM t2) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 6 md5 631a6635b7e4366d7ea46465397d82a1
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t3 y ON y.a NOT IN (SELECT q75.f FROM t3 q75 WHERE x.a BETWEEN q75.a AND x.e)
+rows 313 md5 0020102086436872bcc98cb2481ddc8b
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT c FROM t1) AND NOT (m.a, m.a) <> (5, m.c) ORDER BY m.id LIMIT 3
+>~ SELECT r0.a, (SELECT total(DISTINCT r0.a) IS NULL FROM t2 q39) FROM t3 r0 WHERE (r0.k IS NOT r0.k AND r0.f IS abs(r0.a)) GROUP BY r0.a
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t1 y  WHERE y.a NOT IN (SELECT q21.a FROM t3 q21 WHERE nullif(0, q21.f) IS NULL)
+rows 450 md5 fa2e3ef5a65fca8b71f3f89c9cf024f5
+>~ SELECT (SELECT count(q62.a) FROM t2 q62 WHERE q62.b >= q62.b), (SELECT min(r0.a) IS NULL FROM t2 q62 WHERE 5 IS NOT (q62.id % 4)) FROM t1 r0
+15 | 0
+>~ SELECT m.id, j.value FROM t2 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 36 md5 4363a22450dbf677d5e98feb8d00d7a7
+>~ SELECT substr(r1.k, 2) AS k0, (r0.id % 3) AS k1 FROM t2 r0 JOIN t3 r1 ON r1.f = r0.e WHERE EXISTS (SELECT 1 FROM t3 q25 WHERE q25.a = k0)
+>~ SELECT x.id, y.rowid FROM t1 x LEFT JOIN t3 y ON y.rowid IN (SELECT q88.id FROM t1 q88 WHERE x.c <= x.id)
+rows 480 md5 810b5258738520ece436e9bb44aa2583
+>~ SELECT r0.b AS k0, r0.id AS k1 FROM t1 r0 WHERE (SELECT k1) IS NOT NULL
+rows 30 md5 a8bc3022d0d5c83b5f291f08084790f9
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 14 md5 5513c0b4bf92d81a9c7b0775ad86bc8e
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT id FROM t2 WHERE a > 2) AND (m.a, m.a) >= (1, m.a) ORDER BY m.id DESC LIMIT 3
+14 | 2
+12 | 6
+>~ SELECT x.id, y.rowid FROM t1 x LEFT JOIN t2 y ON y.a IN (SELECT q76.a FROM t3 q76 WHERE NOT (x.id, q76.a) = (5, x.a))
+rows 378 md5 c199f7413b7f44f8d53cfde9153d39c8
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a, b FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+2 | 2
+4 | 1
+6 | 2
+8 | 2
+>~ SELECT r0.a, (SELECT coalesce(min(q94.k), -1) FROM t3 q94), (SELECT max((q94.a * q94.a)) FROM t3 q94) FROM t2 r0 GROUP BY r0.a
+rows 11 md5 55fdd20c38023fe0c87cffe4ba924ed4
+>~ SELECT x.id, y.rowid FROM t2 x JOIN t1 y  WHERE y.a IN (SELECT max(q38.id) FROM t2 q38 WHERE (typeof(x.e) = replace(q38.b, 'x', 'yy') OR x.a IS NOT NULL)) AND x.a IN ()
+>~ SELECT r0.f, (SELECT coalesce(min(DISTINCT (q22.id | 3)), -1) FROM t1 q22) FROM t3 r0 GROUP BY r0.f
+rows 14 md5 10f311aa5311d349772f0ff1fcd4966e
+>~ SELECT (SELECT max(r0.b) FROM t3 q8 WHERE q8.k IN ('x', '12', 'y', NULL)) FROM t1 r0
+'z z'
+>~ SELECT r0.f, (SELECT count(r0.k) FROM t1 q97 WHERE NOT (q97.id, q97.id) <> (2, q97.a)) FROM (SELECT * FROM t3 z WHERE ('Abd' < z.f OR z.a <> (z.a * z.a))) r0 GROUP BY r0.f HAVING (SELECT sum(DISTINCT r0.a) FROM t1 q97) IS NOT NULL
+rows 11 md5 a02923ad4863391da136392d9240aba0
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a FROM t1) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 8 md5 5b04c676cf4082b84a297d92ecf9c9d7
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT a, b FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+4 | 1
+6 | 1
+8 | 3
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 24 md5 d89b546f8e0ccd491079f90742e38de6
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT id AS a FROM t2) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 25 md5 3a080b2f80af5c3c60f1e23cc9be9f90
+>~ SELECT (SELECT max(s20.a) FROM t2 s20 WHERE (s20.id IS NOT NULL OR 0 IS NOT abs(r0.id))) AS k0, r0.id AS k1 FROM t2 r0 WHERE EXISTS (SELECT 1 FROM t3 q56 WHERE q56.f = k1)
+8 | 2
+>~ SELECT r0.c, (SELECT sum(q66.a) IS NULL FROM t3 q66), (SELECT coalesce(total(q66.a) FILTER (WHERE (nullif(9, -1.5) IS q66.f AND q66.f IN (0.25))), -1) FROM t3 q66) FROM t1 r0 GROUP BY r0.c
+rows 20 md5 5049a7fdb5f6dc04f6a0cf856537358b
+>~ SELECT r0.b, (SELECT coalesce(sum(r0.a), -1) FROM t2 q53), (SELECT coalesce(min(4), -1) FROM t2 q53) FROM t2 r0 WHERE (r0.e * r0.a) = nullif(r0.a, r0.id) GROUP BY r0.b
+'ABC' | -2 | 4
+'Abd' | 7 | 4
+NULL | 8 | 4
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT c FROM t1) AND EXISTS (SELECT 1 FROM t2 q5 WHERE m.e NOT IN ()) ORDER BY m.id DESC
+2 | NULL
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+3 | 1
+>~ SELECT x.id, y.rowid FROM t2 x FULL JOIN t3 y ON y.a IN (SELECT q64.id FROM t2 q64 WHERE q64.a = x.id) AND y.a = x.a
+rows 44 md5 d5755e6aaca5ed5043f8f517ea9ed08b
+>~ SELECT r1.k, r1.k, (SELECT total(r0.a) FILTER (WHERE r1.k = r0.c) FROM t1 q47 WHERE q47.d > q47.id) FROM t1 r0 FULL JOIN t3 r1 ON r1.k = r0.b WHERE (r0.id AND (5 + r1.f) IS NOT NULL) GROUP BY r1.k, r1.k HAVING (SELECT count(DISTINCT r1.k) FROM t1 q47) IS NOT NULL
+rows 5 md5 e9176bea557ada8748b60a539d82ef01
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (5, 3, 9, 3, 1) AND '' = m.id ORDER BY m.id DESC
+>~ SELECT r0.k AS k0, r0.f AS k1 FROM t3 r0 WHERE (SELECT k0) IS NOT NULL
+rows 16 md5 a2788ef34e7e4f75408bafe0138cea2a
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT b FROM t1) AND (m.id IS coalesce(m.a, m.a) OR (m.a, m.id) < (3, m.a)) ORDER BY m.id DESC LIMIT 3
+>~ SELECT (r0.a / r0.f) AS k0, CASE WHEN r0.k NOT LIKE '?' THEN 6 ELSE r0.f END AS k1 FROM (SELECT * FROM t3 z WHERE (z.k || z.k) <> typeof(z.k)) r0 WHERE r0.f IN (SELECT q84.c FROM t1 q84 WHERE q84.c <> k1)
+rows 9 md5 65b5b14ac18e65fe31b27a6d1acd7c2e
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a, b FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+2 | 2
+4 | 1
+6 | 1
+8 | 3
+>~ SELECT x.id, y.rowid FROM t2 x FULL JOIN t3 y ON y.a IN (SELECT q67.e FROM t2 q67 WHERE coalesce(q67.a, q67.a) NOT BETWEEN q67.id AND NULL) AND y.a = x.a
+rows 41 md5 0af802f02d9b654dc86704c86dcf3cd4
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT c FROM t1) AND length('3') IS CASE WHEN (m.id, m.e) < (5, m.id) THEN m.id ELSE m.id END ORDER BY m.id DESC
+>~ SELECT x.id, y.rowid FROM t1 x JOIN t1 y ON x.a = y.a WHERE y.id IN (SELECT q91.a FROM t3 q91)
+rows 20 md5 cec93d7237311dd5cea890181288c996
+>~ SELECT (SELECT total(DISTINCT r0.id) FILTER (WHERE (r0.b IN (NULL) AND CASE r0.a WHEN 4 THEN r0.b WHEN 0 THEN r0.b END <= r0.b)) IS NULL FROM t1 q6 WHERE (CASE WHEN q6.c <> abs(2) THEN 0.25 ELSE q6.a END = (q6.c + q6.id) OR q6.a NOT IN (-1.0, 1, NULL, NULL))), (SELECT max(DISTINCT q6.a) IS NULL FROM t1 q6) FROM t2 r0 WHERE (r0.e IN (3.5) AND r0.a IS NOT NULL)
+NULL | 0
+>~ SELECT r0.e, r0.b, (SELECT count(r0.id) IS NULL FROM t3 q88), (SELECT count(DISTINCT (q88.a % 0)) FILTER (WHERE ((q88.a / -1.75) NOT BETWEEN 8 AND q88.a OR q88.k LIKE '?')) IS NULL FROM t3 q88) FROM t2 r0 GROUP BY r0.e, r0.b
+rows 20 md5 98e5f1dcfcfebf50d61ffad536320cc1
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 28 md5 668ffb0d32a290c68cc7ab97e2f87e84
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT a FROM t2) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 6 md5 631a6635b7e4366d7ea46465397d82a1
+>~ SELECT substr(r0.b, 3, 2) AS k0, length(r0.b) AS k1 FROM t2 r0 WHERE r0.a IN (SELECT q53.f FROM t3 q53 WHERE q53.a <> k1)
+'' | 1
+>~ SELECT (SELECT coalesce(total(DISTINCT r0.a) FILTER (WHERE (r0.a * 1) IS NOT NULL), -1) FROM t2 q88 WHERE q88.b >= substr(q88.b, 3)), (SELECT coalesce(max(length(r0.k)), -1) FROM t2 q88 WHERE (q88.b = -2.0 AND q88.b LIKE '?')) FROM t3 r0
+31.0 | NULL
+>~ SELECT r0.a, (SELECT coalesce(max(DISTINCT r0.c), -1) FROM t2 q28) FROM t1 r0 GROUP BY r0.a HAVING (SELECT min(r0.a) FROM t2 q28) IS NOT NULL
+rows 8 md5 1de84f465d9efcdd0d0afcd054ba1504
+>~ SELECT r0.id, (SELECT min(r0.id) FROM t1 q71) FROM (SELECT * FROM t1 z WHERE (z.id % -3) IS NOT NULL) r0, t2 r1 GROUP BY r0.id
+rows 30 md5 d2f25435cd12f12172965a4460901025
+>~ SELECT r0.id, r0.b, r0.id IN (SELECT coalesce(sum(r0.a), -1) FROM t3 q3 WHERE 7 = round(6, 1)), (SELECT coalesce(min(r0.a), -1) FROM t3 q3 WHERE (replace(q3.k, 'x', 'yy') = trim('x', 'x') OR (q3.a, q3.a) = (3, q3.f))) FROM t2 r0 GROUP BY r0.id, r0.b
+rows 25 md5 1a02f1d1d8d9f72d793b41d4d4b7ae77
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a, b FROM t2) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 10 md5 ea242ebedd6b8dc6f8f7ea77ca5462dc
+>~ SELECT r0.b, r0.b, (SELECT sum(r0.id) FROM t2 q77), r0.b IN (SELECT coalesce(count(DISTINCT (r0.id >> 0)), -1) FROM t2 q77 WHERE length(q77.b) <> q77.a) FROM t1 r0 GROUP BY r0.b, r0.b
+rows 10 md5 1d13658a158b94a5eb6aa59d92df6f89
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+3 | 1
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT id AS a FROM t2) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 25 md5 3a080b2f80af5c3c60f1e23cc9be9f90
+>~ SELECT x.id, y.rowid FROM t2 x RIGHT JOIN t3 y ON y.a IN (SELECT max(q42.f) FROM t3 q42)
+rows 19 md5 a58b236e9782c9147eda84a7cd4ee8b4
+>~ SELECT m.id, j.value FROM t1 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 33 md5 e40349564f334263a83e7c37cc20d0ce
+>~ SELECT EXISTS (SELECT max(DISTINCT r0.b) IS NULL FROM t2 q24), (SELECT sum(DISTINCT q24.id) FILTER (WHERE (q24.a IS NOT NULL AND q24.b NOT GLOB 'a%')) FROM t2 q24 WHERE ((q24.a - q24.id) IS length('') AND q24.b LIKE 'A*')) FROM t1 r0 LEFT JOIN (SELECT * FROM t2 z WHERE ((8 - NULL) IS 9 OR -z.e IS NOT z.e)) r1 ON r1.id < r0.a WHERE (5 = (r1.a % 5) OR r1.e IN ())
+1 | NULL
+>~ SELECT x.id, y.rowid FROM t1 x JOIN t3 y  WHERE y.rowid IN (SELECT max(q87.id) FROM t2 q87)
+>~ SELECT x.id, y.rowid FROM t2 x JOIN t1 y ON true WHERE y.id IN (SELECT q16.a FROM t3 q16 WHERE q16.a = x.id) AND y.a = x.a
+>~ SELECT (SELECT min(DISTINCT q61.b) IS NULL FROM t1 q61 WHERE NOT CAST(q61.id AS TEXT) >= CASE q61.a WHEN 0 THEN q61.b WHEN 1 THEN q61.b END), count(*) FROM t1 r0 CROSS JOIN t3 r1 WHERE (r0.d = 'ABC' AND (r1.a - r0.a) >= NULL)
+0 | 0
+>~ SELECT (SELECT count((3.0 + 4)) FROM t2 q37) FROM t1 r0 WHERE coalesce(r0.a, r0.c) >= length(r0.b)
+rows 11 md5 ad2383ce94b6731f39039a46f523eba6
+>~ SELECT r0.a, r0.a IN (SELECT coalesce(count(DISTINCT q26.a), -1) FROM t3 q26 WHERE (5 = q26.a OR ('ABC' || q26.k) = q26.k)) FROM t1 r0 GROUP BY r0.a
+rows 9 md5 610d52c46a4d6d1150179564f454ae16
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 24 md5 d89b546f8e0ccd491079f90742e38de6
+>~ SELECT coalesce(r0.b, r0.b) AS k0, r0.e AS k1 FROM t2 r0 WHERE (SELECT k0) IS NOT NULL
+rows 21 md5 f021833d9235eb2864e82334f7b89d97
+>~ SELECT m.id, j.value FROM t2 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 36 md5 4363a22450dbf677d5e98feb8d00d7a7
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT id AS a FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ SELECT r0.k, (SELECT coalesce(total(DISTINCT r0.a), -1) FROM t2 q40 WHERE 3 BETWEEN q40.id AND q40.e) FROM (SELECT * FROM t3 z WHERE (length(z.k) = (z.f * -2) AND z.k NOT IN ('X'))) r0 GROUP BY r0.k HAVING (SELECT total(r0.a) FROM t2 q40) IS NOT NULL
+>~ SELECT r0.b, r0.id, r0.b IN (SELECT coalesce(max(r0.a), -1) FROM t3 q67), (SELECT coalesce(total(r0.a), -1) FROM t3 q67 WHERE q67.k LIKE '_b%') FROM t1 r0 WHERE (r0.a IS NOT NULL OR coalesce(r0.id, 3.5) BETWEEN r0.id AND r0.c) GROUP BY r0.b, r0.id HAVING (SELECT max(q67.k) FILTER (WHERE (q67.a, q67.a) = (0, 3.75)) FROM t3 q67) IS NOT NULL
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a, b FROM t2) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 10 md5 ea242ebedd6b8dc6f8f7ea77ca5462dc
+>~ SELECT x.id, y.rowid FROM t2 x JOIN t3 y  WHERE y.a IN (SELECT q65.id FROM t2 q65 WHERE q65.a = x.id)
+rows 5 md5 c7af4be549146dd85d9b27b20681954b
+>~ SELECT r0.f, (SELECT count(DISTINCT r0.a) FILTER (WHERE NOT r0.f IS NULL) FROM t1 q18 WHERE (q18.b > q18.id AND (q18.c / 0.5) IS NOT nullif(q18.a, q18.c))), (SELECT sum(q18.a) FILTER (WHERE nullif(q18.c, q18.a) IS NULL) IS NULL FROM t1 q18) FROM t3 r0 WHERE r0.a IN (SELECT q98.e FROM t2 q98 WHERE q98.b = 2.0) GROUP BY r0.f HAVING (SELECT total(DISTINCT q18.a) FROM t1 q18) IS NOT NULL
+>~ SELECT r0.id AS k0, coalesce(1, r0.c) AS k1 FROM t1 r0 FULL JOIN t1 r1 ON r1.a = r0.a WHERE (SELECT k1) IS NOT NULL
+rows 80 md5 0f8750081590ab763ba2e17859383c60
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+4 | 1
+6 | 2
+8 | 2
+>~ SELECT 3 IN (SELECT total(q91.id) FROM t1 q91), (SELECT coalesce(count(r0.f), -1) FROM t1 q91) FROM t3 r0 WHERE (r0.f IS NOT coalesce(r0.a, r0.a) AND 1.25)
+0 | 13
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+4 | 1
+6 | 2
+8 | 2
+>~ SELECT r0.b, r0.id, (SELECT count(r0.b) FILTER (WHERE r0.e IS NOT NULL) FROM t3 q70 WHERE (q70.f / r0.id) = (r0.id * -2)) FROM t2 r0 WHERE CASE WHEN (r0.a * NULL) IS (NULL + r0.e) THEN r0.a ELSE NULL END = r0.id GROUP BY r0.b, r0.id HAVING (SELECT total(DISTINCT r0.a) FROM t3 q70) IS NOT NULL
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT a FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ SELECT m.id, j.value FROM t1 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 111 md5 f450acfa5650abf764bc08009112e52e
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT a FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ SELECT r0.f, r0.f IN (SELECT coalesce(total(q8.a) FILTER (WHERE q8.a NOT BETWEEN q8.f AND q8.a), -1) FROM t3 q8 WHERE -3 >= NULL), (SELECT total(DISTINCT q8.a) FILTER (WHERE (0.25 / q8.a) IS NOT NULL) FROM t3 q8) FROM t3 r0 GROUP BY r0.f
+rows 14 md5 9af228ca9a1a1801eece68fa0e922a8b
+>~ SELECT x.id, y.rowid FROM t2 x FULL JOIN t2 y ON y.id NOT IN (SELECT x.id FROM t2 q65 WHERE (q65.id, q65.id) <> (5, q65.e)) AND y.a = x.a
+rows 38 md5 713cca2bd24aa39e4dd4b852c9e0b778
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT a FROM t1) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ SELECT CAST(r1.a AS TEXT) AS k0, -2 AS k1 FROM (SELECT * FROM t2 z WHERE ((z.e << 2) IS NULL OR abs(z.a))) r0, t3 r1 WHERE (SELECT k1) IS NOT NULL
+rows 399 md5 76c7c74efb2e609d11d950c4b880c40a
+>~ SELECT (SELECT coalesce(count(DISTINCT r0.b) FILTER (WHERE r0.a IS NOT NULL), -1) FROM t1 q45 WHERE (q45.id, q45.id) < (2, q45.c)) FROM (SELECT * FROM t2 z WHERE (z.a * 8) <= (z.id * -1)) r0 WHERE r0.b IN ('', 'ABC', 'abc', 'z z')
+0
+>~ SELECT (SELECT max(r0.e) IS NULL FROM t2 q39), count(*) FROM t2 r0 JOIN t2 r1 ON r1.e = r0.e WHERE -r1.e IS NULL
+1 | 0
+>~ SELECT (SELECT max(DISTINCT r0.c) IS NULL FROM t2 q13 WHERE (length('Abd') NOT BETWEEN q13.id AND 3 AND (q13.a, q13.e) >= (0, q13.e))), EXISTS (SELECT max(DISTINCT r0.b) FROM t2 q13 WHERE typeof(q13.e) <= q13.b) FROM t1 r0 JOIN t3 r1 ON r1.a = r0.a
+0 | 1
+>~ SELECT m.id, j.value FROM t2 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 144 md5 c353cbbe90e3ca36b4d98f3dc3a6dd76
+>~ SELECT x.id, y.rowid FROM t2 x JOIN t2 y ON y.id IN (SELECT x.e FROM t1 q11 WHERE x.id = length('3'))
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT id FROM t2 WHERE a > 2) AND coalesce(-1, m.e) IS (m.a / 7) ORDER BY m.id DESC
+>~ SELECT r1.c, (SELECT coalesce(max(r1.b) FILTER (WHERE NOT r1.c = (r1.id % -1)), -1)), (SELECT total(DISTINCT r0.a) FILTER (WHERE (r0.a + r1.id) BETWEEN NULL AND 3) FROM t2 q55) FROM t3 r0 FULL JOIN t1 r1 ON r1.a = r0.a AND (r0.f + r0.f) IS (r0.a - r1.c) WHERE ((r1.id, r0.a) <> (6, r1.c) AND r0.k = r1.c) GROUP BY r1.c
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT a FROM t1) AND (m.a IS (m.id + 1) AND m.id = (m.c / m.id)) ORDER BY m.id DESC
+>~ SELECT trim(r1.k) AS k0, NULL AS k1 FROM t1 r0 LEFT JOIN t3 r1 ON r1.a = r0.a WHERE EXISTS (SELECT 1 FROM t2 q75 WHERE q75.e = k1)
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT id FROM t2 WHERE a > 2) AND (m.b < 'z z' OR m.a IN (1.75)) ORDER BY m.id DESC LIMIT 3
+46 | 8
+42 | 5
+40 | 3
+>~ SELECT r0.a, r0.a IN (SELECT sum(r0.a) FROM t1 q66) FROM (SELECT * FROM t3 z WHERE z.a BETWEEN z.a AND 8) r0 GROUP BY r0.a
+rows 8 md5 1fe6ababd0b5078529ceba8fc8acb24a
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 15 md5 ae1105c15800e2e93007892aa1eccfd6
+>~ SELECT r0.f, r0.a, (SELECT count(q92.k) FILTER (WHERE q92.k NOT IN (NULL, 'y', NULL)) IS NULL FROM t3 q92 WHERE ((q92.a, q92.a) >= (2, q92.f) AND q92.a IS NULL)), (SELECT total(r0.a) IS NULL) FROM t3 r0 GROUP BY r0.f, r0.a HAVING (SELECT sum(q92.a) FILTER (WHERE (q92.f IS NOT NULL AND 2.0 < q92.f)) FROM t3 q92) IS NOT NULL
+rows 18 md5 efafd5ebfab81e6232937914720ed41e
+>~ SELECT r0.a, (SELECT count(q31.id) FROM t1 q31) FROM (SELECT * FROM t1 z WHERE z.d > z.b) r0 GROUP BY r0.a HAVING (SELECT max((r0.a % 4)) FROM t1 q31) IS NOT NULL
+-2 | 30
+0 | 30
+1 | 30
+8 | 30
+>~ SELECT r0.b, (SELECT coalesce(max(r0.e), -1) FROM t1 q75 WHERE (q75.b IS typeof(q75.b) AND q75.c >= q75.id)) FROM t2 r0 GROUP BY r0.b
+rows 8 md5 69625c97c7673a95a1155b50961cf1bd
+>~ SELECT m.id, j.value FROM t2 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 36 md5 4363a22450dbf677d5e98feb8d00d7a7
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 14 md5 5513c0b4bf92d81a9c7b0775ad86bc8e
+>~ SELECT x.id, y.rowid FROM t1 x LEFT JOIN t2 y  WHERE y.a IN (SELECT x.id FROM t3 q53 WHERE q53.f = (q53.a & 2))
+>~ SELECT r0.c, (SELECT count((r0.a / r0.id)) IS NULL FROM t1 q8) FROM t1 r0 GROUP BY r0.c
+rows 20 md5 f392e6551e1823e2c10d3c2406c4068d
+>~ SELECT x.id, y.rowid FROM t1 x JOIN t1 y ON y.id IN (SELECT x.a FROM t1 q23 WHERE ((q23.c + q23.id) IS NULL OR round(q23.id, 0) IS NOT q23.a)) AND y.a = x.a
+>~ SELECT x.id, y.rowid FROM t2 x RIGHT JOIN t3 y ON x.a = y.a WHERE y.k IN (SELECT max(q16.b) FROM t1 q16) AND y.a = x.a
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT a, b FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ SELECT m.id, j.value FROM t1 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 33 md5 e40349564f334263a83e7c37cc20d0ce
+>~ SELECT r0.c, (SELECT coalesce(count(q53.id) FILTER (WHERE (q53.a, q53.a) = (5, r0.c)), -1) FROM t1 q53 WHERE r0.c NOT BETWEEN q53.c AND q53.c), (SELECT coalesce(min(r0.b), -1) FROM t1 q53 WHERE q53.d < 'z z') FROM (SELECT * FROM t1 z WHERE NOT length(z.b) >= abs(z.a)) r0 GROUP BY r0.c HAVING (SELECT sum(q53.id) FROM t1 q53) IS NOT NULL
+rows 8 md5 ac2932ac9edb3332d88e5461ad5b1a79
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 14 md5 5513c0b4bf92d81a9c7b0775ad86bc8e
+>~ SELECT r0.k, r0.a, (SELECT coalesce(min(DISTINCT r1.c), -1) FROM t3 q32) FROM t3 r0 CROSS JOIN t1 r1 GROUP BY r0.k, r0.a
+rows 18 md5 ed90a97090e781a57caa34f11c1a172a
+>~ SELECT r1.a, r0.b, r0.b IN (SELECT sum(q25.a) FROM t3 q25), (SELECT count(r0.id) IS NULL FROM t3 q25) FROM t2 r0 RIGHT JOIN t2 r1 ON r1.a = r0.a AND (r0.b > substr(r0.b, 3, 0) OR r1.a BETWEEN r0.id AND r1.e) GROUP BY r1.a, r0.b
+rows 14 md5 bb4e94a4b7600d9d3a50262dfd096cce
+>~ SELECT m.id, j.value FROM t1 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 33 md5 e40349564f334263a83e7c37cc20d0ce
+>~ SELECT CASE r0.a WHEN 3 THEN r0.b WHEN 3 THEN '3' END AS k0, r0.e AS k1 FROM t2 r0 WHERE r0.id IN (SELECT q17.a FROM t1 q17 WHERE q17.c <> k1)
+NULL | 7
+NULL | 9
+>~ SELECT (SELECT sum(r1.id) FROM t3 q12), count(*) FROM t1 r0 CROSS JOIN t1 r1
+13950 | 900
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ SELECT r0.id, (SELECT count(r0.a) FILTER (WHERE (CASE WHEN (1 - r0.c) NOT BETWEEN r0.a AND r0.id THEN r0.c ELSE r0.id END = r0.id OR r0.c IS r0.a)) IS NULL FROM t2 q58) FROM t1 r0 GROUP BY r0.id
+rows 30 md5 5f3c4bbc6e1500a777036736ca03f468
+>~ SELECT x.id, y.rowid FROM t1 x JOIN t3 y ON y.k NOT IN (SELECT x.b FROM t2 q9 WHERE (NULL >= q9.b OR abs(q9.a) > length(q9.b)))
+rows 381 md5 a1d119d10b2663842d08fe5b135260a6
+>~ SELECT x.id, y.rowid FROM t2 x JOIN t2 y ON y.a NOT IN (SELECT max(q71.id) FROM t1 q71 WHERE q71.a = x.id) AND (y.a IS NOT NULL OR y.id IN (9, 2, 5))
+rows 70 md5 51a6d6aea87a2c0823ee3d8d091dbe5b
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (5, 3, 9, 3, 1) AND (m.id IS NOT NULL OR coalesce(m.b, m.b) <= m.b) ORDER BY m.id
+>~ SELECT (SELECT coalesce(total(r0.a), -1) FROM t3 q59 WHERE 'abc' > q59.k), (SELECT max(r0.a) IS NULL FROM t3 q59) FROM t3 r0
+79.0 | 0
+>~ SELECT x.id, y.rowid FROM t1 x CROSS JOIN t3 y ON true WHERE y.a IN (SELECT max(q45.c) FROM t1 q45)
+>~ SELECT 8 IN (SELECT min(r1.b) FILTER (WHERE (r0.b >= 'x' AND r0.c IS nullif(r0.a, r0.id))) IS NULL FROM t2 q15), (SELECT count(r0.c) FILTER (WHERE (r0.c IS NOT NULL OR r0.id IS NOT NULL)) FROM t2 q15 WHERE 0.25 BETWEEN q15.e AND q15.id), count(*) FROM t1 r0 RIGHT JOIN t2 r1 ON r1.id = r0.id AND (r0.b <= substr(r0.b, -1) OR r1.b NOT IN ('12', ''))
+0 | 13 | 25
+>~ SELECT x.id, y.rowid FROM t1 x LEFT JOIN t3 y ON y.rowid IN (SELECT x.a FROM t1 q27 WHERE NOT q27.id IS NULL)
+rows 30 md5 0c7dad57e2329efd3617169f89e42a10
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT a, b FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT a FROM t1) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ SELECT x.id, y.rowid FROM t1 x LEFT JOIN t3 y ON y.a NOT IN (SELECT q58.id FROM t1 q58 WHERE q58.id = x.id) AND y.a = x.a
+rows 49 md5 f4b08e192a6b72e616d79fde18443edf
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t1 y ON x.a = y.a WHERE y.b IN (SELECT max(q72.k) FROM t3 q72) AND y.a = x.a
+rows 7 md5 9fd6a34eb26598628421fda7039d7095
+>~ SELECT r0.f, (SELECT sum(q4.a) FROM t3 q4) FROM t3 r0 GROUP BY r0.f
+rows 14 md5 d021a4be13cc69ab348d821abe2ce095
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT b FROM t1) AND abs(m.a) IS NULL ORDER BY m.id DESC
+>~ SELECT r0.b AS k0, (r0.a / r0.e) AS k1 FROM t2 r0 WHERE EXISTS (SELECT 1 FROM t2 q89 WHERE q89.a = k0)
+'3' | 1
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT a FROM t1) AND m.b NOT GLOB 'a%' ORDER BY m.id LIMIT 3
+2 | NULL
+4 | 1
+6 | 2
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT id FROM t2 WHERE a > 2) AND m.b IN ('', 'y', '3') ORDER BY m.id
+14 | 7
+38 | 4
+40 | 3
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT c FROM t1) AND m.b NOT IN (NULL, 'x', '3', 'y') ORDER BY m.id DESC LIMIT 3
+>~ SELECT r0.b, (SELECT count(6) FILTER (WHERE r0.a BETWEEN r0.a AND r0.c) FROM t2 q42 WHERE q42.a BETWEEN q42.e AND q42.e) FROM t1 r0 GROUP BY r0.b
+rows 10 md5 a2f75c69eb4dce771891c50e06185983
+>~ SELECT 9 IN (SELECT count(DISTINCT NULL) IS NULL FROM t2 q37), count(*) FROM t2 r0
+0 | 25
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+2 | 2
+4 | 1
+6 | 2
+8 | 2
+>~ SELECT m.id, j.value FROM t2 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 36 md5 4363a22450dbf677d5e98feb8d00d7a7
+>~ SELECT (6 * r1.id) AS k0, (r1.id * r1.a) AS k1 FROM t1 r0 JOIN (SELECT * FROM t2 z WHERE (z.a, z.e) = (3, 7)) r1 ON r1.b = r0.b WHERE EXISTS (SELECT 1 FROM t3 q20 WHERE q20.a = k0)
+>~ SELECT r0.b, (SELECT coalesce(sum(DISTINCT r0.id), -1) FROM t2 q57), r0.b IN (SELECT count(DISTINCT r0.b) FROM t2 q57 WHERE 0 <> CAST(q57.a AS INTEGER)) FROM t2 r0 WHERE length(r0.b) GROUP BY r0.b
+rows 6 md5 ab626a913008f05fe6f851cec221b251
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT c FROM t1) AND '12' >= -2 ORDER BY m.id DESC LIMIT 3
+2 | NULL
+>~ SELECT (SELECT sum(q3.e) FROM t2 q3) FROM t3 r0 LEFT JOIN t1 r1 ON r1.b = r0.k
+rows 54 md5 4e7db2f4ea4b98f7664b2fe7dcd27a71
+>~ SELECT r0.a, r0.b, (SELECT coalesce(count(DISTINCT r1.f), -1)), (SELECT count((q23.a % -2)) IS NULL FROM t2 q23 WHERE (coalesce(q23.b, q23.b) <> q23.b OR -q23.id IS q23.a)) FROM (SELECT * FROM t2 z WHERE coalesce(z.id, z.a) = (z.id >> 1)) r0 LEFT JOIN (SELECT * FROM t3 z WHERE abs(z.a) IS NULL) r1 ON r1.k = r0.b GROUP BY r0.a, r0.b
+>~ SELECT r1.f, r1.k, (SELECT min(q71.b) IS NULL FROM t1 q71 WHERE ((q71.id % 5) AND q71.a <= (q71.id - 3))) FROM t1 r0 RIGHT JOIN t3 r1 ON r1.f = r0.a GROUP BY r1.f, r1.k HAVING (SELECT count(q71.a) FROM t1 q71) IS NOT NULL
+rows 17 md5 34154bc7be5c4eee2a6bcbbabe048861
+>~ SELECT r0.b AS k0, r0.a AS k1 FROM t1 r0 WHERE EXISTS (SELECT 1 FROM t1 q16 WHERE q16.id = k1)
+rows 12 md5 9f78932ae96eccb52862333686ded3c1
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT a, b FROM t2) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 6 md5 631a6635b7e4366d7ea46465397d82a1
+>~ SELECT coalesce(r0.id, r0.a) AS k0, (r0.a | 0) AS k1 FROM t1 r0 WHERE (SELECT k0) IS NOT NULL
+rows 30 md5 60470da639435f23315ada30dd23844c
+>~ SELECT x.id, y.rowid FROM t2 x RIGHT JOIN t2 y  WHERE y.a NOT IN (SELECT q19.c FROM t1 q19) AND NOT (x.id - 9) IS CAST(y.id AS REAL)
+>~ SELECT (SELECT sum(q12.a) FILTER (WHERE (6 + q12.a) IS NULL) FROM t3 q12) FROM t1 r0 WHERE substr(r0.b, 0) = CAST(r0.c AS TEXT)
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (5, 3, 9, 3, 1) AND (max(m.b, m.b) < substr(m.b, -3, -2) AND m.a = m.c) ORDER BY m.id
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT id FROM t2 WHERE a > 2) AND (m.b NOT IN ('x', 'abc', '') OR m.d >= NULL) ORDER BY m.id DESC
+22 | -2
+14 | 2
+12 | 6
+>~ SELECT ((r0.b || NULL) = coalesce(r0.b, 'z z') AND upper(r0.b) >= r0.b) AS k0, r0.a AS k1 FROM t2 r0 WHERE (SELECT k1) IS NOT NULL
+rows 18 md5 f74d7aad3d7d40a253fca2e6bebacb7d
+>~ SELECT r0.a, (SELECT coalesce(count(r0.b), -1) FROM t1 q4 WHERE q4.c NOT IN (-0.25, 0.5, 8, 5)), (SELECT count(DISTINCT coalesce(q4.id, r0.a)) IS NULL FROM t1 q4) FROM t1 r0 WHERE NULL <> r0.c GROUP BY r0.a
+>~ SELECT 'z z' AS k0, (r0.a - r0.a) AS k1 FROM t1 r0 WHERE (SELECT k1) IS NOT NULL
+rows 20 md5 3d6c44e50bf746ae69c6a4bb54f575a1
+>~ SELECT EXISTS (SELECT count(DISTINCT (0 + r0.c)) FILTER (WHERE (replace(r0.b, 'x', 'yy') = substr(r0.b, 1, -1) OR (r0.a, r0.id) = (2, r0.a))) FROM t2 q6) FROM t1 r0
+1
+>~ SELECT m.id, j.value FROM t2 m LEFT JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 153 md5 402e9eacf16b08ad9b54d0f29f0838bb
+>~ SELECT 1 IN (SELECT count(DISTINCT r1.a) IS NULL FROM t1 q17) FROM (SELECT * FROM t1 z WHERE (abs(NULL) IS coalesce(NULL, 1) AND trim(z.b) <> replace('3', 'x', 'yy'))) r0, t1 r1
+0
+>~ SELECT x.id, y.rowid FROM t2 x CROSS JOIN t3 y ON true WHERE y.k IN (SELECT max(q30.k) FROM t3 q30) AND (x.a, y.a) >= (4, 1.25)
+rows 8 md5 271c230324409709386054115108f00c
+>~ SELECT x.id, y.rowid FROM t2 x RIGHT JOIN t3 y ON y.rowid NOT IN (SELECT q19.a FROM t3 q19 WHERE q19.a NOT IN (NULL, 3.0, 3)) AND y.a = x.a
+rows 31 md5 0deb957748638893de86c783066b92a3
+>~ SELECT (SELECT min(r0.e) FROM t2 q40 WHERE ('12' || q40.b) <> (q40.b || q40.b)), count(*) FROM t2 r0 FULL JOIN t1 r1 ON r1.a = r0.a AND (r1.c OR r1.id IS NOT NULL)
+0 | 58
+>~ SELECT r0.b, (SELECT sum(q31.a) FILTER (WHERE r0.b IS NOT q31.id) FROM t2 q31), (SELECT coalesce(count(r0.id), -1) FROM t2 q31 WHERE 2.25 = q31.a) FROM t2 r0 GROUP BY r0.b HAVING (SELECT count(r0.b) FILTER (WHERE ((r0.a, r0.id) >= (5, r0.e) AND r0.a < abs(r0.a))) FROM t2 q31) IS NOT NULL
+rows 8 md5 9047787a78513f627726728f6d2ef4d4
+>~ SELECT CAST(0 AS TEXT) AS k0, (r0.a - r0.c) AS k1 FROM t1 r0 WHERE (SELECT k1) IS NOT NULL
+rows 17 md5 ddc649ba2a1b616606b090dbcbbda4a5
+>~ SELECT (SELECT coalesce(count(DISTINCT r0.id), -1) FROM t2 q70 WHERE (q70.b LIKE 'A*' AND q70.b IN ('ABC', '12', 'z z'))), count(*) FROM t2 r0 WHERE (r0.a % 1) < (r0.id % -3)
+NULL | 12
+>~ SELECT (SELECT max(r0.b) IS NULL FROM t3 q14 WHERE q14.f = (q14.f * -1)), 6 IN (SELECT total(r0.id) FROM t3 q14 WHERE q14.a NOT IN (2, NULL, 5)) FROM t1 r0 LEFT JOIN t1 r1 ON r1.c = r0.a WHERE (r1.b = r0.b OR r1.b IS max(r0.b, r1.b))
+0 | 0
+>~ SELECT (SELECT coalesce(max(DISTINCT q68.id), -1) FROM t1 q68 WHERE q68.id IS NOT NULL), 9 IN (SELECT coalesce(total(r0.id), -1) FROM t1 q68) FROM t1 r0 WHERE ((r0.a << 2) = (r0.id / r0.c) AND r0.id >= (r0.id + r0.a))
+30 | 0
+>~ SELECT r0.id, r0.e, (SELECT total(DISTINCT q20.a) FROM t3 q20) FROM t2 r0 JOIN (SELECT * FROM t2 z WHERE (CASE WHEN round(z.id, 1) IS z.e THEN 1 ELSE z.e END IS NULL OR z.e)) r1 ON r1.a = r0.a GROUP BY r0.id, r0.e
+rows 17 md5 79bf7fd9932ed06fc9184136e4449d66
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT b FROM t1) AND -m.e ORDER BY m.id DESC
+12 | 7
+>~ SELECT r0.id AS k0, (r0.a % -2) AS k1 FROM t2 r0 WHERE EXISTS (SELECT 1 FROM t2 q86 WHERE q86.id = k0)
+rows 25 md5 551bc50f1ad2584cbdef99ba60b876bc
+>~ SELECT m.id, j.value FROM t1 m LEFT JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 46 md5 2d9cd01af61c23ed4e1e236a1dc4249b
+>~ SELECT x.id, y.rowid FROM t1 x RIGHT JOIN t1 y ON x.a = y.a WHERE y.b IN (SELECT q21.f FROM t3 q21 WHERE (q21.a >> 4)) AND y.a = x.a
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t2 y ON true WHERE y.a IN (SELECT q92.f FROM t3 q92 WHERE q92.a = x.id)
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT c FROM t1) AND (m.b NOT IN ('x') AND m.id = nullif(m.id, m.id)) ORDER BY m.id
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT a, b FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+4 | 1
+6 | 2
+8 | 2
+>~ SELECT r0.id, r0.id IN (SELECT sum(DISTINCT q65.id) FROM t1 q65 WHERE r0.id = (r0.id + q65.id)), (SELECT total(q65.a) FROM t1 q65) FROM t2 r0 WHERE r0.b NOT LIKE 'A*' GROUP BY r0.id HAVING (SELECT count(DISTINCT q65.b) FROM t1 q65) IS NOT NULL
+rows 21 md5 b7ea242f3e9c295f9368023c879955b0
+>~ SELECT r0.b, r0.b, (SELECT sum(q75.a) FROM t2 q75) FROM t1 r0 GROUP BY r0.b, r0.b
+rows 10 md5 387ae1a4db97c8af52ed6954ee5fb070
+>~ SELECT x.id, y.rowid FROM t1 x LEFT JOIN t3 y ON true WHERE y.a IN (SELECT max(q92.f) FROM t3 q92)
+>~ SELECT m.id, j.value FROM t1 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 111 md5 f450acfa5650abf764bc08009112e52e
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT id FROM t2 WHERE a > 2) AND nullif(m.e, m.id) <> CASE WHEN m.b = '' THEN m.e ELSE m.id END ORDER BY m.id LIMIT 3
+12 | 7
+14 | 7
+22 | 3
+>~ SELECT (r1.c IS NOT NULL OR r1.c IN (-1.25, 4, 7)) AS k0, CAST(r1.id AS TEXT) AS k1 FROM (SELECT * FROM t3 z WHERE z.f IN (NULL, 0)) r0 JOIN t1 r1 ON r1.a = r0.a WHERE (SELECT k0) IS NOT NULL
+>~ SELECT r0.a, r0.a, (SELECT coalesce(count(DISTINCT q54.a), -1) FROM t3 q54) FROM (SELECT * FROM t1 z WHERE ((z.a, z.id) <> (4, z.c) OR z.b > z.b)) r0 GROUP BY r0.a, r0.a
+rows 9 md5 363a6c04ce1cbbd1ea206159944c21fd
+>~ SELECT r0.c, r0.c IN (SELECT sum(r0.a) IS NULL FROM t3 q75 WHERE substr(q75.k, -2, -2) = '12'), (SELECT min(r0.b)) FROM t1 r0 GROUP BY r0.c
+rows 20 md5 4560ecaaef714babfc28f3105210f0ec
+>~ SELECT r0.b, (SELECT coalesce(min(DISTINCT r0.id), -1) FROM t2 q67 WHERE q67.a < (3 / q67.a)), (SELECT min((r0.a % 5)) IS NULL FROM t2 q67 WHERE (2 + q67.id) IS NULL) FROM t1 r0 GROUP BY r0.b
+rows 10 md5 c2d2207d7f12b61f0d6c0754f50340c0
+>~ SELECT m.id, j.value FROM t2 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 144 md5 c353cbbe90e3ca36b4d98f3dc3a6dd76
+>~ SELECT (SELECT count(r0.k) IS NULL FROM t2 q24), count(*) FROM (SELECT * FROM t3 z WHERE (z.f IS NOT NULL OR z.k = z.f)) r0 WHERE ((r0.a, r0.a) <> (2, 1.5) OR r0.f IN (NULL))
+0 | 13
+>~ SELECT (SELECT coalesce(sum(r0.a) FILTER (WHERE NOT r0.id < r0.c), -1) FROM t1 q35), (SELECT coalesce(count(r0.a) FILTER (WHERE r0.a NOT IN (1, 4.0, -1)), -1) FROM t1 q35 WHERE (q35.b > q35.b AND abs(q35.id) = nullif(q35.a, 2))), count(*) FROM t1 r0
+19 | NULL | 30
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 28 md5 668ffb0d32a290c68cc7ab97e2f87e84
+>~ SELECT x.id, y.rowid FROM t1 x JOIN t2 y ON x.a = y.a WHERE y.a IN (SELECT max(q31.a) FROM t2 q31) AND y.a = x.a
+rows 6 md5 f48bd48fd583fc6ce5426255c47c674f
+>~ SELECT r0.b AS k0, (5 * r0.id) AS k1 FROM t1 r0 WHERE EXISTS (SELECT 1 FROM t1 q2 WHERE q2.id = k0)
+'12' | 110
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t2 y ON y.id IN (SELECT max(q18.f) FROM t3 q18 WHERE q18.a = x.id) AND y.a = x.a
+rows 25 md5 d15c61d47cd5dee55d3a182975266d7a
+>~ SELECT (SELECT coalesce(count(r0.c), -1) FROM t3 q34), count(*) FROM t1 r0
+26 | 30
+>~ SELECT r0.a, (SELECT count(DISTINCT r0.f) FILTER (WHERE (r0.a >= -r0.f OR CASE WHEN r0.k IS r0.f THEN r0.a ELSE r0.a END BETWEEN r0.f AND r0.a)) FROM t1 q21) FROM t3 r0 WHERE (r0.k = r0.k OR r0.k IN ('12')) GROUP BY r0.a
+rows 8 md5 e79fc797d1640250f85c0063258d534e
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (5, 3, 9, 3, 1) AND (m.a IS NOT NULL OR (m.id * m.a) > m.a) ORDER BY m.id DESC LIMIT 3
+>~ SELECT r0.e AS k0, abs(r0.a) AS k1 FROM t2 r0 WHERE (SELECT k0) IS NOT NULL
+rows 21 md5 2255d3d5c237aa079a6db857d57ca337
+>~ SELECT x.id, y.rowid FROM t2 x JOIN t2 y ON y.a IN (SELECT q71.e FROM t2 q71 WHERE q71.b IS NOT upper(q71.b)) AND y.a = x.a
+>~ SELECT r1.a AS k0, (r1.id % 5) AS k1 FROM t2 r0 JOIN t1 r1 ON r1.b = r0.b WHERE r1.c IN (SELECT q30.a FROM t3 q30 WHERE q30.a <> k1)
+rows 9 md5 e16a3c54af54ad6f1a8aa555457dcad0
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+4 | 1
+6 | 2
+8 | 2
+>~ SELECT r0.id, r0.a, (SELECT coalesce(max(DISTINCT q87.b), -1) FROM t1 q87 WHERE NULL IS NULL) FROM t1 r0 WHERE NOT EXISTS (SELECT 1 FROM t1 q63 WHERE (q63.id, q63.id) <> (3, q63.a)) GROUP BY r0.id, r0.a
+>~ SELECT m.id, j.value FROM t1 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 111 md5 f450acfa5650abf764bc08009112e52e
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 30 md5 8bc200108c519e33e8a0b5c3a3b734f1
+>~ SELECT r0.id, (SELECT coalesce(count(3.25), -1)) FROM t1 r0 GROUP BY r0.id
+rows 30 md5 8bc200108c519e33e8a0b5c3a3b734f1
+>~ SELECT r0.b AS k0, r0.c AS k1 FROM t1 r0 WHERE (SELECT k1) IS NOT NULL
+rows 26 md5 711d1513848119b3030d6adfb2ae27e5
+>~ SELECT (r0.f + r0.f) AS k0, 2 AS k1 FROM t3 r0 JOIN t1 r1 ON r1.a = r0.a WHERE r0.f IN (SELECT q17.c FROM t1 q17 WHERE q17.id <> k0)
+rows 18 md5 f35172432405c050c53bdece738c9162
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t2 y ON y.b IN (SELECT max(q37.k) FROM t3 q37 WHERE q37.a NOT IN (NULL, NULL, NULL, NULL)) AND x.id
+rows 25 md5 d15c61d47cd5dee55d3a182975266d7a
+>~ SELECT r0.e, r0.id, (SELECT count(q4.a) IS NULL FROM t3 q4) FROM (SELECT * FROM t2 z WHERE z.b NOT IN ('Abd', '3', NULL)) r0 WHERE (r0.id = (r0.e / 1) OR 5 >= r0.e) GROUP BY r0.e, r0.id
+>~ SELECT (SELECT total(DISTINCT r0.a) FILTER (WHERE substr(r0.k, -2) < r0.k) FROM t3 q86), (SELECT coalesce(count(DISTINCT q86.f), -1) FROM t3 q86 WHERE (q86.a >> 5) > (q86.a & 5)), count(*) FROM t3 r0 CROSS JOIN t1 r1
+0.0 | 0 | 570
+>~ SELECT x.id, y.rowid FROM t1 x CROSS JOIN t1 y ON x.a = y.a WHERE y.a IN (SELECT q11.f FROM t3 q11 WHERE q11.a = x.id)
+>~ SELECT r0.a, r0.a, (SELECT total(r0.id) IS NULL FROM t1 q39) FROM t2 r0 GROUP BY r0.a, r0.a HAVING (SELECT count(length(r0.b)) FROM t1 q39) IS NOT NULL
+rows 11 md5 53e6eae5658e7919171afae92215c664
+>~ SELECT r0.a, r0.a IN (SELECT total(DISTINCT r0.a) FROM t3 q48 WHERE q48.k <> 2.5), EXISTS (SELECT total(r0.a) FROM t3 q48 WHERE q48.a IS (q48.f / q48.a)) FROM t3 r0 GROUP BY r0.a
+rows 9 md5 c63fc10775f5990d273ed49e4bb938e8
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT a FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ SELECT x.id, y.rowid FROM t1 x JOIN t2 y ON true WHERE y.a NOT IN (SELECT q62.c FROM t1 q62) AND (CASE WHEN y.a > y.id THEN y.a ELSE y.a END = (y.id / x.c) AND x.id BETWEEN y.e AND y.id)
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT b FROM t1) AND CASE WHEN m.e NOT IN (4) THEN 0.75 ELSE m.e END NOT BETWEEN m.a AND -1 ORDER BY m.id
+12 | 7
+>~ SELECT r0.a, r0.c, (SELECT min((q10.id + r0.a)) FILTER (WHERE (q10.b < q10.e AND (r0.a, q10.e) >= (6, NULL))) FROM t2 q10) FROM t1 r0 WHERE r0.b = upper(r0.b) GROUP BY r0.a, r0.c
+rows 6 md5 86f746c843dfd209ccbad3c9fd1556b4
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t1 y  WHERE y.a NOT IN (SELECT x.a FROM t3 q88 WHERE (round(q88.a, 1) IS NOT CASE WHEN q88.f NOT IN (0, NULL, 4) THEN 1.0 ELSE q88.a END AND q88.k <= q88.k))
+rows 750 md5 0ab837c786e88381d47864f6d5be053b
+>~ SELECT r1.b IN ('12', 'Abd', 'y', 'z z') AS k0, (r1.id * r1.e) AS k1 FROM t2 r0 FULL JOIN t2 r1 ON r1.a = r0.a WHERE r1.a IN (SELECT q2.a FROM t1 q2 WHERE q2.a <> k0)
+rows 17 md5 6a12cb3afa404ac7f91d023dea87b228
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT b FROM t1) AND m.b IS NOT typeof(m.id) ORDER BY m.id LIMIT 3
+12 | 6
+>~ SELECT x.id, y.rowid FROM t2 x CROSS JOIN t3 y  WHERE y.rowid NOT IN (SELECT q65.id FROM t2 q65 WHERE q65.e = x.id) AND ((x.e % 0) BETWEEN -1.5 AND x.e AND length(y.k) = -y.a)
+>~ SELECT m.id, j.value FROM t1 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 33 md5 e40349564f334263a83e7c37cc20d0ce
+>~ SELECT x.id, y.rowid FROM t2 x RIGHT JOIN t1 y ON x.a = y.a WHERE y.a NOT IN (SELECT max(q70.a) FROM t1 q70 WHERE (q70.a - q70.c) = q70.id)
+>~ SELECT r0.id, r0.id, (SELECT max(r0.id) FROM t1 q78), r0.id IN (SELECT sum(DISTINCT q78.a) FROM t1 q78) FROM t1 r0 GROUP BY r0.id, r0.id
+rows 30 md5 31f98c06cd40dca8e49946ddd828be2b
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a, b FROM t1) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 8 md5 5b04c676cf4082b84a297d92ecf9c9d7
+>~ SELECT x.id, y.rowid FROM t2 x RIGHT JOIN t3 y ON y.a IN (SELECT x.id FROM t1 q33) AND (coalesce(y.k, x.b) IS y.k OR length(y.k) > (2 / x.a))
+rows 19 md5 0458de26005da93475a17796672867db
+>~ SELECT r1.id, r1.id, (SELECT total(DISTINCT r0.a) IS NULL FROM t2 q88) FROM t3 r0 RIGHT JOIN t1 r1 ON r1.a = r0.a GROUP BY r1.id, r1.id
+rows 30 md5 832d5fb0734055c9bc0a01e096d92396
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ SELECT x.id, y.rowid FROM t2 x JOIN t2 y ON y.b IN (SELECT q17.b FROM t1 q17 WHERE typeof(x.b) = CASE q17.a WHEN 2 THEN x.b WHEN 1 THEN x.b END) AND (x.e + x.id) IS NOT (2 - y.id)
+>~ SELECT (SELECT coalesce(count(q49.k), -1) FROM t3 q49 WHERE ((q49.a - 1.25) IS NOT -q49.f OR q49.k NOT IN ('3', '', 'y'))), (SELECT max(r0.id) IS NULL FROM t3 q49 WHERE q49.f IS NULL), count(*) FROM t1 r0
+16 | 0 | 30
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+2 | 2
+4 | 1
+6 | 2
+8 | 2
+>~ SELECT m.id, j.value FROM t2 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 36 md5 4363a22450dbf677d5e98feb8d00d7a7
+>~ SELECT x.id, y.rowid FROM t1 x RIGHT JOIN t1 y ON x.a = y.a WHERE y.a NOT IN (SELECT q56.a FROM t2 q56 WHERE (q56.b IN ('ABC', 'X', NULL) AND x.c NOT IN (2.0)))
+rows 22 md5 64d32038878fd9b488893720d18876d1
+>~ SELECT r1.id, (SELECT count(q13.k) FROM t3 q13) FROM t2 r0 JOIN t1 r1 ON r1.id = r0.e AND r0.a < r1.a GROUP BY r1.id
+1 | 16
+2 | 16
+7 | 16
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT b FROM t1) AND m.b GLOB '_b%' ORDER BY m.id LIMIT 3
+>~ SELECT x.id, y.rowid FROM t1 x JOIN t1 y ON true WHERE y.a IN (SELECT q64.a FROM t2 q64 WHERE q64.a <= (q64.e % 5)) AND y.a = x.a
+rows 38 md5 d44465405e13e11cc684796d64f7af5b
+>~ SELECT m.id, j.value FROM t1 m LEFT JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 126 md5 67a4bd860333f0cb3f6a944f0cf5429a
+>~ SELECT x.id, y.rowid FROM t1 x RIGHT JOIN t3 y ON y.a NOT IN (SELECT q31.f FROM t3 q31) AND y.a IS NOT (y.a << 5)
+rows 19 md5 a58b236e9782c9147eda84a7cd4ee8b4
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ SELECT (SELECT total(r0.a) IS NULL), count(*) FROM t3 r0
+0 | 19
+>~ SELECT r0.e, r0.e IN (SELECT min(DISTINCT coalesce(r0.e, r0.a)) FROM t1 q62 WHERE q62.b NOT GLOB 'A*'), (SELECT sum(r0.e) FROM t1 q62 WHERE (q62.a NOT BETWEEN q62.c AND q62.a AND q62.b > typeof(q62.id))) FROM t2 r0 WHERE round(r0.a, 2) < r0.a GROUP BY r0.e
+>~ SELECT 7 IN (SELECT max(q48.k) IS NULL FROM t3 q48), (SELECT coalesce(max(q48.k), -1) FROM t3 q48) FROM t2 r0
+rows 25 md5 4ef9860af274c7b41538f8886b1a2d31
+>~ SELECT (SELECT coalesce(sum(r1.id), -1) FROM t1 q57 WHERE q57.b IS trim(q57.b, 'x')) FROM (SELECT * FROM t3 z WHERE z.f IS NOT NULL) r0, t1 r1 WHERE coalesce(r1.id, r1.id)
+6510
+>~ SELECT x.id, y.rowid FROM t1 x JOIN t1 y ON y.a IN (SELECT max(q60.a) FROM t1 q60) AND x.b NOT IN ('x', 'X')
+rows 48 md5 6f52deefc599c1beeb5c6c5ca9f0a8dd
+>~ SELECT x.id, y.rowid FROM t1 x FULL JOIN t3 y ON y.a IN (SELECT max(q8.a) FROM t3 q8 WHERE NOT q8.a NOT IN ())
+rows 49 md5 3eafd53d75c3abe0f563a86799fe9f86
+>~ SELECT x.id, y.rowid FROM t2 x RIGHT JOIN t3 y ON y.a NOT IN (SELECT q41.c FROM t1 q41) AND 6
+rows 19 md5 a58b236e9782c9147eda84a7cd4ee8b4
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT c FROM t1) AND (m.b IN ('x', 'x', '', NULL) OR m.e <> (m.a << 3)) ORDER BY m.id LIMIT 3
+2 | NULL
+>~ SELECT m.id, j.value FROM t2 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 36 md5 4363a22450dbf677d5e98feb8d00d7a7
+>~ SELECT m.id, j.value FROM t2 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 144 md5 c353cbbe90e3ca36b4d98f3dc3a6dd76
+>~ SELECT r0.f, r0.f, (SELECT max(r0.a) FROM t2 q93), (SELECT count(r0.a) FROM t2 q93 WHERE (q93.b IS NOT r0.f OR 'ABC' = 2.75)) FROM t3 r0 GROUP BY r0.f, r0.f HAVING (SELECT count(q93.b) FROM t2 q93) IS NOT NULL
+rows 14 md5 21917841f932bcbaf9f8373a95a02954
+>~ SELECT x.id, y.rowid FROM t1 x CROSS JOIN t2 y  WHERE y.b IN (SELECT q57.a FROM t1 q57) AND (y.a, x.id) < (3, -1.25)
+>~ SELECT r1.a, r0.id, (SELECT sum(r0.a) FROM t1 q22) FROM t1 r0 JOIN t3 r1 ON r1.k = r0.b WHERE r0.b NOT IN (NULL, 'z z', 'Abd') GROUP BY r1.a, r0.id
+>~ SELECT r0.id, r0.id, (SELECT coalesce(count(DISTINCT coalesce(r0.e, r0.id)) FILTER (WHERE ('ABC' = r0.b OR r0.e BETWEEN r0.a AND 6)), -1) FROM t3 q22 WHERE (-r0.id <= q22.a OR q22.k = replace(NULL, 'x', 'yy'))) FROM t2 r0 GROUP BY r0.id, r0.id
+rows 25 md5 c826f4d9bdccf78d4e3e05b877bb0ee4
+>~ SELECT r1.a, r0.id, (SELECT max((q39.a + q39.a)) FROM t1 q39 WHERE 'Abd' = CASE q39.a WHEN 4 THEN q39.b WHEN 2 THEN q39.b END), EXISTS (SELECT coalesce(count(r0.b) FILTER (WHERE r1.id IS NOT NULL), -1) FROM t1 q39 WHERE (q39.d IS r1.a OR (q39.a / r1.a) > -r0.id)) FROM t2 r0 JOIN t2 r1 ON r1.a = r0.a GROUP BY r1.a, r0.id
+rows 18 md5 68a2b1e7abd67ece8b811edb6a4909d9
+>~ SELECT CAST(r1.id AS TEXT) AS k0, CASE WHEN r0.a IS NOT NULL THEN 0 ELSE r1.e END AS k1 FROM t3 r0, t2 r1 WHERE r0.a IN (SELECT q66.id FROM t2 q66 WHERE q66.id <> k0)
+rows 264 md5 d317c5e74325afef42b0fb51cd73cf15
+>~ SELECT m.id, j.value FROM t1 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 111 md5 f450acfa5650abf764bc08009112e52e
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT a FROM t1) AND (CASE m.id WHEN 1 THEN m.b WHEN 0 THEN m.b END > CASE m.e WHEN 0 THEN m.b WHEN 0 THEN m.b END OR m.a <> (m.a + m.id)) ORDER BY m.id DESC LIMIT 3
+6 | 2
+4 | 1
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (5, 3, 9, 3, 1) AND (m.b < -0.5 OR m.c < -m.id) ORDER BY m.id LIMIT 3
+5 | NULL
+>~ SELECT (r0.a >= (r1.a % 3) OR (r1.e, r0.a) = (4, r1.e)) AS k0, (r1.id * r1.a) AS k1 FROM t1 r0 JOIN t2 r1 ON r1.a = r0.a WHERE (SELECT k1) IS NOT NULL
+rows 33 md5 01da6d6ec28e60ae9a3b24621e5c97f3
+>~ SELECT r0.f, (SELECT total(q20.a) FILTER (WHERE abs(3) < q20.a) IS NULL FROM t3 q20 WHERE (q20.f * r0.f) <= round(r0.f, 1)), EXISTS (SELECT max(r0.a) FILTER (WHERE (r0.a - NULL) >= coalesce(r0.a, 1.75)) FROM t3 q20 WHERE NULL = 2.0) FROM t3 r0 GROUP BY r0.f
+rows 14 md5 f165f379f059660663e3092479be0bc4
+>~ SELECT m.id, j.value FROM t2 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 36 md5 4363a22450dbf677d5e98feb8d00d7a7
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT c FROM t1) AND m.id IS NOT NULL ORDER BY m.id
+1 | 0
+2 | 4
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 14 md5 5513c0b4bf92d81a9c7b0775ad86bc8e
+>~ SELECT 1 AS k0, r0.c AS k1 FROM t1 r0 WHERE (SELECT k0) IS NOT NULL
+rows 30 md5 4bee2d06d5b0b062c5eb0abc6f6bd1bb
+>~ SELECT (SELECT min(s67.f) FROM t3 s67 WHERE (s67.a, r1.a) <> (4, r0.id)) AS k0, CAST(1.0 AS NUMERIC) AS k1 FROM t1 r0 LEFT JOIN t3 r1 ON r1.k = r0.b AND (r0.c + r1.a) IS NOT r0.id WHERE r0.a IN (SELECT q49.a FROM t1 q49 WHERE q49.c <> k1)
+rows 35 md5 d3ce75fa08f02f6e488a5ecec424ff8f
+>~ SELECT (SELECT min(NULL) IS NULL FROM t2 q76 WHERE (q76.e >= q76.a OR (q76.a - -1) = (q76.id * q76.id))), (SELECT coalesce(count(DISTINCT q76.a), -1) FROM t2 q76) FROM t2 r0
+rows 25 md5 cf26d2947a6291ad36e408bbeae9c925
+>~ SELECT r0.e, (SELECT min(r0.id) FILTER (WHERE (-3 = (r0.a + r0.e) OR (2.75 / -0.75) > -r0.e)) IS NULL FROM t2 q51 WHERE (q51.b || '12') > q51.b), (SELECT coalesce(total(r0.e), -1) FROM t2 q51) FROM t2 r0 WHERE ((r0.a % 1) = 1.0 OR r0.a IS NOT NULL) GROUP BY r0.e
+rows 9 md5 c0f562cd0c6c5e14306c65e1607b102c
+>~ SELECT (r0.b IN ('ABC', NULL) AND -r1.a IS NOT NULL) AS k0, abs(-2) AS k1 FROM t1 r0 CROSS JOIN (SELECT * FROM t3 z WHERE (2.75 = 0.75 AND z.f <= z.a)) r1 WHERE r1.f IN (SELECT q70.a FROM t3 q70 WHERE q70.a <> k0)
+>~ SELECT (SELECT sum(r0.a) IS NULL FROM t1 q80) FROM t1 r0
+0
+>~ SELECT (SELECT min(DISTINCT CAST(r0.a AS TEXT)) FROM t1 q28), count(*) FROM t1 r0
+'-2' | 30
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT a FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a, b FROM t2) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+2 | 2
+4 | 1
+6 | 1
+8 | 3
+>~ SELECT x.id, y.rowid FROM t2 x RIGHT JOIN t1 y ON y.a IN (SELECT max(q83.a) FROM t1 q83) AND y.a = x.a
+rows 34 md5 7c373dbcbe391dbad113e2ed8674cc8c
+>~ SELECT (SELECT coalesce(sum(DISTINCT r0.a) FILTER (WHERE r0.b NOT IN (NULL)), -1) FROM t3 q7 WHERE q7.a IS NOT NULL), 9 IN (SELECT total(DISTINCT r0.id) IS NULL FROM t3 q7), count(*) FROM t2 r0 WHERE EXISTS (SELECT 1 FROM t3 q11 WHERE r0.a < CAST(q11.a AS TEXT))
+-1 | 0 | 15
+>~ SELECT r0.id, (SELECT total(DISTINCT r1.id) FROM t1 q31), (SELECT min(q31.id) IS NULL FROM t1 q31 WHERE (r0.id, r0.id) < (2, q31.a)) FROM t1 r0 RIGHT JOIN t1 r1 ON r1.a = r0.a AND (CASE WHEN r0.b <= CAST(r0.a AS TEXT) THEN r1.id ELSE -1.25 END <> (-2 * r1.c) OR r1.d = r0.b) GROUP BY r0.id
+rows 19 md5 e2be45e0942aa5cbcd323ca638c7337e
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t2 y ON y.id IN (SELECT x.id FROM t2 q56 WHERE (q56.b <= CAST(q56.id AS TEXT) OR q56.b <> 'abc'))
+rows 25 md5 8cd27c9620cf02c1f2d532b64f7716a5
+>~ SELECT r0.a, r0.a IN (SELECT count(DISTINCT q17.b) FROM t2 q17), (SELECT max(DISTINCT r0.a) IS NULL FROM t2 q17 WHERE (q17.e / q17.id) NOT BETWEEN q17.a AND 9) FROM t2 r0 WHERE ((r0.a % 4) BETWEEN r0.id AND r0.a AND typeof(r0.id) <= CASE r0.id WHEN 3 THEN r0.b WHEN 5 THEN r0.b END) GROUP BY r0.a HAVING (SELECT sum(DISTINCT r0.a) FROM t2 q17) IS NOT NULL
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT c FROM t1) AND m.a IN (SELECT q31.c FROM t1 q31 WHERE m.b LIKE 'A*') ORDER BY m.id DESC LIMIT 3
+>~ SELECT x.id, y.rowid FROM t1 x LEFT JOIN t3 y ON x.a = y.a WHERE y.rowid NOT IN (SELECT x.id FROM t1 q96 WHERE coalesce(0.5, 2.75) IS NOT q96.a) AND y.a = x.a
+rows 31 md5 dcdb682a0235531823c8ec4ea224ec1e
+>~ SELECT (r1.id * r1.a) AS k0, -0.25 AS k1 FROM t1 r0 RIGHT JOIN t2 r1 ON r1.a = r0.a AND (replace(r0.b, 'x', 'yy') = trim(r0.b, 'x') AND coalesce(r1.a, r0.c) = (r0.id + r0.a)) WHERE (SELECT k1) IS NOT NULL
+rows 25 md5 db5bb7e4360fee4e5b33e58783c3ddb9
+>~ SELECT m.id, j.value FROM t2 m LEFT JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 153 md5 402e9eacf16b08ad9b54d0f29f0838bb
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT c FROM t1) AND (CASE m.id WHEN 5 THEN m.b WHEN 2 THEN m.b END = m.b OR m.c = (m.c / m.c)) ORDER BY m.id DESC
+2 | 4
+>~ SELECT r0.b, r0.id, (SELECT min(DISTINCT (r0.a + r0.id)) FILTER (WHERE NOT r0.a IS NULL) IS NULL) FROM t1 r0 GROUP BY r0.b, r0.id HAVING (SELECT min(q68.f) FILTER (WHERE ('z z' < typeof(q68.a) OR q68.a IS NOT NULL)) FROM t3 q68) IS NOT NULL
+rows 30 md5 af31df5ab5dd1c1c411a53acba877f19
+>~ SELECT r0.id, r0.id, r0.id IN (SELECT coalesce(sum(DISTINCT r0.a), -1) FROM t2 q25) FROM t1 r0 WHERE r0.b IN ('X', '12', 'y', '3') GROUP BY r0.id, r0.id
+rows 6 md5 7742392ed601e4d6c84556a1b8f6a2f8
+>~ SELECT (SELECT max(r1.a) FROM t3 q9), (SELECT max(r0.b) FROM t3 q9), count(*) FROM t1 r0 FULL JOIN t2 r1 ON r1.a < r0.id WHERE r1.id <= (r0.c / r0.c)
+NULL | NULL | 0
+>~ SELECT (SELECT total(q27.a) FROM t2 q27 WHERE 'Abd' <> q27.b), (SELECT count(r0.k) IS NULL FROM t2 q27 WHERE q27.a IN (NULL, -2.0, -2.0, -0.75)) FROM t3 r0
+41.0 | 0
+>~ SELECT x.id, y.rowid FROM t2 x RIGHT JOIN t3 y ON x.a = y.a WHERE y.a NOT IN (SELECT max(q28.id) FROM t1 q28 WHERE CASE WHEN x.b IN ('X', 'y') THEN x.a ELSE q28.id END IS NULL)
+>~ SELECT r0.b, r0.e, (SELECT coalesce(max(DISTINCT r0.e) FILTER (WHERE coalesce(r0.id, r0.a) >= CASE WHEN r0.e IS NOT NULL THEN r0.id ELSE 0 END), -1) FROM t3 q59 WHERE (r0.e IS NOT NULL OR r0.b IS NOT (q59.k || r0.b))), r0.b IN (SELECT total(DISTINCT r0.e) IS NULL FROM t3 q59 WHERE abs(q59.f) = 1.0) FROM t2 r0 GROUP BY r0.b, r0.e
+rows 20 md5 598d3ab4135b11ae9d2f3098c8acce03
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t1 y ON y.id IN (SELECT max(q23.f) FROM t3 q23) AND y.a IS NOT NULL
+rows 25 md5 d15c61d47cd5dee55d3a182975266d7a
+>~ SELECT (SELECT count(DISTINCT r0.id) FROM t3 q73), count(*) FROM (SELECT * FROM t2 z WHERE z.b NOT GLOB '_b%') r0 WHERE EXISTS (SELECT 1 FROM t2 q90 WHERE q90.b LIKE 'a%')
+21 | 21
+>~ SELECT m.id, j.value FROM t1 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 33 md5 e40349564f334263a83e7c37cc20d0ce
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (5, 3, 9, 3, 1) AND (6 - 4) < (m.e % -3) ORDER BY m.id
+>~ WITH p AS (SELECT * FROM r WHERE a > 2), r AS (SELECT id AS a FROM t1) SELECT p.a, count(*) FROM p JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 14 md5 5513c0b4bf92d81a9c7b0775ad86bc8e
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (5, 3, 9, 3, 1) AND 7 NOT BETWEEN m.a AND m.a ORDER BY m.id DESC LIMIT 3
+>~ SELECT trim(r0.b, 'x') AS k0, 0 AS k1 FROM t1 r0 WHERE EXISTS (SELECT 1 FROM t3 q51 WHERE q51.a = k0)
+>~ SELECT (SELECT coalesce(count(q68.e), -1) FROM t2 q68) FROM t1 r0
+rows 30 md5 1179c89c0cce90f019e4e52f6d725d65
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT a FROM t1) AND (m.id * m.a) IS (m.c - m.c) ORDER BY m.id LIMIT 3
+1 | 0
+>~ SELECT r0.b, (SELECT min(DISTINCT r0.id) FILTER (WHERE r0.a IN (9)) FROM t2 q19), (SELECT min(round(r0.id, 2)) IS NULL FROM t2 q19) FROM t1 r0 WHERE (r0.a + r0.a) <> abs(4) GROUP BY r0.b
+rows 10 md5 9b225add52f7baf6dfe35080ba0750a5
+>~ SELECT r0.a, (SELECT coalesce(min(r1.a), -1) FROM t1 q59) FROM t3 r0 RIGHT JOIN t1 r1 ON r1.a = r0.a WHERE (r0.a, r0.a) = (5, r1.a) GROUP BY r0.a
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT b FROM t1) AND ((m.id, m.a) < (3, 1) AND m.b NOT LIKE 'A*') ORDER BY m.id DESC LIMIT 3
+>~ SELECT r0.e, (SELECT count(DISTINCT q86.id) FILTER (WHERE (q86.id % -2) = coalesce(r0.e, q86.a)) FROM t2 q86), (SELECT count(q86.a) FROM t2 q86 WHERE ((q86.id * r0.e) BETWEEN r0.e AND q86.id AND -q86.e NOT BETWEEN 1 AND r0.e)) FROM t2 r0 WHERE EXISTS (SELECT 1 FROM t2 q16 WHERE (q16.e, r0.e) <> (1, q16.a)) GROUP BY r0.e HAVING (SELECT sum(r0.id) FROM t2 q86) IS NOT NULL
+rows 10 md5 30be4f10bab170620b6768a37a3e1dce
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT id FROM t2 WHERE a > 2) AND ((m.id, m.a) <> (5, m.a) OR m.c IS NULL) ORDER BY m.id
+rows 5 md5 4bda8c69325f6120a6b48be003b40567
+>~ SELECT (SELECT coalesce(max(r0.b) FILTER (WHERE NOT (r0.id * r0.a) < round(r0.a, 2)), -1) FROM t1 q63), (SELECT count((r0.id - r0.id)) FROM t1 q63) FROM (SELECT * FROM t2 z WHERE (z.id <> z.e AND ('Abd' || 'z z') >= 'X')) r0 WHERE NULL = abs(r0.e)
+-1 | 0
+>~ SELECT (SELECT coalesce(total(DISTINCT r0.a), -1) FROM t1 q65 WHERE q65.c IS NOT NULL) FROM t3 r0 LEFT JOIN t2 r1 ON r1.a = r0.a
+31.0
+>~ SELECT r0.k, (SELECT coalesce(sum(DISTINCT r0.a), -1) FROM t2 q98) FROM t3 r0 GROUP BY r0.k
+rows 7 md5 8e51b4ce366d4e1ceca820567b1c6eed
+>~ SELECT x.id, y.rowid FROM t2 x RIGHT JOIN t3 y ON x.a = y.a WHERE y.a IN (SELECT q64.id FROM t1 q64 WHERE (CAST(1 AS TEXT) >= (q64.id >> 5) OR x.e = (q64.id - x.a))) AND (x.a = y.a OR -3 NOT BETWEEN y.a AND y.f)
+rows 28 md5 9229588762badbc6d4c4de16be5d3a8e
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t2 y ON y.id IN (SELECT q57.a FROM t3 q57 WHERE (x.a, q57.a) < (6, 2.75))
+rows 61 md5 6f393dc44e9268a1c03f28b1a22e39e6
+>~ SELECT x.id, y.rowid FROM t1 x RIGHT JOIN t1 y ON true WHERE y.b IN (SELECT x.b FROM t3 q27 WHERE q27.a = x.id) AND y.a = x.a
+rows 7 md5 0511ba9eb57cbd5ce9c2b9980070bcde
+>~ SELECT (SELECT count(r0.b) FROM t1 q68 WHERE q68.id BETWEEN q68.id AND q68.c), count(*) FROM t2 r0
+21 | 25
+>~ SELECT '' AS k0, (NULL / r0.f) AS k1 FROM t3 r0 WHERE r0.f IN (SELECT q93.a FROM t3 q93 WHERE q93.f <> k0)
+'' | NULL
+'' | NULL
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT id FROM t2 WHERE a > 2) AND (m.a IS NOT NULL OR m.e IS NOT NULL) ORDER BY m.id DESC
+rows 11 md5 c8e0df3ae3398512d4650a86566807e5
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a, b FROM t2) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 10 md5 ea242ebedd6b8dc6f8f7ea77ca5462dc
+>~ SELECT m.id, j.value FROM t1 m LEFT JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 46 md5 2d9cd01af61c23ed4e1e236a1dc4249b
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t2 y ON y.a IN (SELECT q82.a FROM t3 q82 WHERE q82.a = x.id) AND length(y.b) IS NULL
+rows 26 md5 48b0460e17202d80214dc50ddede644f
+>~ SELECT m.id, j.value FROM t1 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 33 md5 e40349564f334263a83e7c37cc20d0ce
+>~ WITH p AS (SELECT * FROM r WHERE a IS NOT NULL), r AS (SELECT a FROM t2) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+rows 10 md5 ea242ebedd6b8dc6f8f7ea77ca5462dc
+>~ SELECT r0.b, (SELECT max((q38.id * q38.id)) FILTER (WHERE (q38.e IS NOT NULL AND round(q38.a, 1) IS NULL)) IS NULL FROM t2 q38) FROM t2 r0 GROUP BY r0.b
+rows 8 md5 e73f1a7c0b2a740dd0c65ac5a8932fa9
+>~ SELECT x.id, y.rowid FROM t1 x CROSS JOIN t2 y ON true WHERE y.a IN (SELECT q15.a FROM t3 q15 WHERE (q15.a, q15.a) < (4, q15.f)) AND y.a = x.a
+rows 10 md5 13be799de16f4fff315614ae2cb2d85f
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t2 y ON x.a = y.a WHERE y.a IN (SELECT max(q45.a) FROM t2 q45 WHERE (q45.e IS NOT NULL OR q45.b LIKE 'a%')) AND x.e IN (-2, NULL, NULL, 7)
+>~ SELECT r1.b, r0.e, (SELECT coalesce(max(q28.k) FILTER (WHERE ((q28.a - q28.a) IS NOT CASE WHEN abs(NULL) = CAST(q28.f AS NUMERIC) THEN q28.f ELSE q28.a END OR q28.f IS NULL)), -1) FROM t3 q28 WHERE (q28.f * q28.f) = CASE WHEN length(r1.b) = r0.e THEN r0.e ELSE r0.e END) FROM (SELECT * FROM t2 z WHERE z.b = z.b) r0 JOIN t2 r1 ON r1.e < r0.a GROUP BY r1.b, r0.e
+rows 42 md5 56f06ca131b2fde688377ada47c93518
+>~ SELECT coalesce(r0.a, r0.e) AS k0, r0.a AS k1 FROM t2 r0 WHERE (SELECT k1) IS NOT NULL
+rows 18 md5 99ac477e782a21c63621a63f0ceb7350
+>~ SELECT x.id, y.rowid FROM t2 x FULL JOIN t2 y ON y.b IN (SELECT x.b FROM t2 q33)
+rows 95 md5 8a9ed668a7d2cd413f00c8d2af95873c
+>~ SELECT x.id, y.rowid FROM t1 x RIGHT JOIN t1 y ON y.a IN (SELECT q88.a FROM t1 q88 WHERE q88.id = x.id) AND CASE WHEN (NULL * x.id) = nullif(y.a, -1) THEN y.c ELSE y.c END IS NOT NULL
+rows 67 md5 a716b0979a5a4dc5f9c8cd0a2c28444e
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT a FROM t1) AND length(m.b) <= (m.id - m.e) ORDER BY m.id DESC
+6 | 2
+>~ SELECT m.id, j.value FROM t2 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 144 md5 c353cbbe90e3ca36b4d98f3dc3a6dd76
+>~ SELECT r0.id, (SELECT max((r1.e % 5)) FILTER (WHERE -1.25) IS NULL FROM t2 q73 WHERE (q73.id, q73.a) < (2, q73.e)) FROM t1 r0 RIGHT JOIN t2 r1 ON r1.a = r0.a GROUP BY r0.id HAVING (SELECT sum(DISTINCT r0.id) FROM t2 q73) IS NOT NULL
+rows 17 md5 add1c755b0e4ccac8bb7583a7cf3f081
+>~ SELECT (SELECT max(DISTINCT q61.b) FROM t2 q61 WHERE q61.e), count(*) FROM t2 r0, t1 r1 WHERE r1.c IN (2.5)
+'z z' | 25
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT b FROM t1) AND ((m.a / m.a) <= nullif(m.id, m.id) AND (m.e, m.id) >= (2, 3)) ORDER BY m.id
+>~ SELECT m.id, j.value FROM t2 m LEFT JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a < m.a)) j
+rows 153 md5 402e9eacf16b08ad9b54d0f29f0838bb
+>~ SELECT (SELECT coalesce(count(CAST(r1.f AS REAL)), -1) FROM t2 q60), count(*) FROM t3 r0 CROSS JOIN t3 r1 WHERE -2 BETWEEN r1.a AND r1.a
+0 | 0
+>~ WITH p AS (SELECT * FROM r WHERE a = 3), r AS (SELECT a FROM t1) SELECT p.a, count(*) FROM p LEFT JOIN t2 ON t2.id = p.a GROUP BY p.a
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT c FROM t1) AND (m.id < nullif(m.e, m.id) AND abs(m.a) NOT BETWEEN m.e AND 2) ORDER BY m.id LIMIT 3
+>~ SELECT x.id, y.rowid FROM t1 x RIGHT JOIN t1 y  WHERE y.id IN (SELECT q51.f FROM t3 q51 WHERE round(q51.f, 2) IS NULL)
+>~ SELECT r0.k, r0.a, (SELECT coalesce(count(DISTINCT r0.k), -1) FROM t2 q96 WHERE r0.k > coalesce('abc', q96.b)) FROM t3 r0 GROUP BY r0.k, r0.a
+rows 18 md5 f4503c32522327b0cab9f12799b1f2f5
+>~ SELECT length(r0.b) AS k0, r0.e AS k1 FROM t2 r0 JOIN t3 r1 ON r1.a = r0.a WHERE EXISTS (SELECT 1 FROM t3 q77 WHERE q77.a = k1)
+rows 23 md5 ce1547336d608b955d1b3210ab3011b9
+>~ SELECT m.id, j.value FROM t2 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 36 md5 4363a22450dbf677d5e98feb8d00d7a7
+>~ SELECT r0.b, (SELECT count(length(r0.b)) IS NULL FROM t1 q9), r0.b IN (SELECT coalesce(count(1.25), -1) FROM t1 q9 WHERE q9.a IS NOT NULL) FROM t2 r0 GROUP BY r0.b
+rows 8 md5 4758527e0283e667d156fc87c59abb29
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t1 y ON x.a = y.a WHERE y.id IN (SELECT q84.id FROM t1 q84 WHERE (7 IS NOT NULL OR q84.id IS NOT NULL))
+rows 33 md5 93b62f3b5cb90bd83fc33e9783456a4b
+>~ SELECT r0.k, r0.f, (SELECT sum(r0.a) IS NULL FROM t3 q1 WHERE '3' <> CASE q1.a WHEN 3 THEN r0.k WHEN 1 THEN q1.k END) FROM t3 r0 WHERE r0.k <> r0.f GROUP BY r0.k, r0.f
+rows 11 md5 065ca5af174aacefa2a4ce081c7fdc3e
+>~ SELECT r1.a, (SELECT coalesce(min(r0.a), -1) FROM t3 q1) FROM t1 r0 JOIN t3 r1 ON r1.a = r0.a WHERE NOT r0.id = abs(-1.0) GROUP BY r1.a
+rows 6 md5 12e832cb0e707103f93021ab175cbd07
+>~ SELECT r0.id, (SELECT sum(q85.a) IS NULL FROM t3 q85) FROM t1 r0 GROUP BY r0.id HAVING (SELECT min(DISTINCT -q85.a) FILTER (WHERE (q85.f IS NOT NULL OR (q85.a % 0) = length(q85.k))) FROM t3 q85) IS NOT NULL
+rows 30 md5 5f3c4bbc6e1500a777036736ca03f468
+>~ SELECT r0.e, (SELECT count(DISTINCT r0.b) FROM t1 q4 WHERE (q4.b NOT IN (NULL) OR q4.a = q4.a)) FROM t2 r0 GROUP BY r0.e
+rows 10 md5 f7cb73a848693cdd859d1171fb3400cc
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT id FROM t2 WHERE a > 2) AND (3 + -3) ORDER BY m.id LIMIT 3
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT c FROM t1) AND (m.b > m.b OR m.a IN (NULL, 1)) ORDER BY m.id
+>~ SELECT typeof(r0.b) AS k0, (r0.id | 5) AS k1 FROM (SELECT * FROM t1 z WHERE ((z.id * z.a) IS NULL AND z.b GLOB 'A*')) r0 RIGHT JOIN (SELECT * FROM t1 z WHERE (z.a, z.a) >= (5, z.c)) r1 ON r1.a = r0.a WHERE EXISTS (SELECT 1 FROM t2 q38 WHERE q38.a = k0)
+>~ SELECT x.id, y.rowid FROM t2 x JOIN t2 y ON x.a = y.a WHERE y.b IN (SELECT max(q23.b) FROM t1 q23 WHERE q23.c IS NOT NULL)
+rows 7 md5 0592259c7de88e9a66e48394c4ddf11e
+>~ SELECT r0.k, (SELECT total(r0.a) FROM t1 q1) FROM t3 r0 LEFT JOIN t1 r1 ON r1.a = r0.a AND 0 < r0.a WHERE (-r1.id > abs(r1.a) OR r1.a NOT IN (1, 1.5, NULL)) GROUP BY r0.k
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT id FROM t2 WHERE a > 2) AND m.a <> CASE WHEN CAST(m.c AS REAL) BETWEEN m.c AND m.id THEN -3 ELSE m.a END ORDER BY m.id DESC LIMIT 3
+22 | -2
+14 | 2
+>~ SELECT r1.id, (SELECT sum(r1.e) FILTER (WHERE r1.b < 'x') IS NULL FROM t3 q73 WHERE NOT q73.k >= 3) FROM t2 r0 CROSS JOIN t2 r1 WHERE (r1.a > r1.a OR r1.b LIKE '?') GROUP BY r1.id
+>~ SELECT x.id, y.rowid FROM t2 x LEFT JOIN t3 y ON true WHERE y.a IN (SELECT x.id FROM t1 q12 WHERE q12.id = x.id)
+rows 11 md5 650f10dab253288655190867d37822f5
+>~ SELECT r1.b, (SELECT total(DISTINCT r0.id) FROM t2 q96), (SELECT count(DISTINCT r1.id) FROM t2 q96 WHERE CASE WHEN q96.e = NULL THEN q96.e ELSE 0.75 END) FROM t2 r0 CROSS JOIN t2 r1 WHERE (r0.id BETWEEN r1.e AND r0.a AND r0.a <> r0.e) GROUP BY r1.b HAVING (SELECT max((-1.5 + r1.a)) FILTER (WHERE (r1.id IS NOT NULL AND r1.e IS NOT NULL)) FROM t2 q96) IS NOT NULL
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (SELECT id FROM t2 WHERE a > 2) AND NOT NULL BETWEEN NULL AND m.a ORDER BY m.id DESC LIMIT 3
+>~ SELECT x.id, y.rowid FROM t1 x RIGHT JOIN t2 y ON y.b NOT IN (SELECT q4.b FROM t2 q4 WHERE q4.e = x.id) AND y.a = x.a
+rows 39 md5 8b1addfde693da25a95a667988ebc701
+>~ SELECT x.id, y.rowid FROM t2 x CROSS JOIN t3 y ON true WHERE y.rowid IN (SELECT x.id FROM t1 q43 WHERE q43.a = x.id) AND y.a = x.a
+4 | 4
+>~ SELECT m.id, j.value FROM t2 m JOIN json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 36 md5 4363a22450dbf677d5e98feb8d00d7a7
+>~ SELECT r0.a, (SELECT min(DISTINCT q45.b) FILTER (WHERE -1.0) FROM t1 q45 WHERE q45.a NOT IN (0)) FROM t3 r0 WHERE NOT r0.k NOT IN ('', 'abc', 'x') GROUP BY r0.a HAVING (SELECT max(q45.b) FILTER (WHERE trim(q45.b, 'x') < trim(q45.b, 'x')) FROM t1 q45) IS NOT NULL
+>~ SELECT x.id, y.rowid FROM t1 x RIGHT JOIN t1 y ON y.id IN (SELECT q93.f FROM t3 q93 WHERE q93.a = x.id)
+rows 30 md5 f08e18f9c188bcefd4694c4e65d584d6
+>~ SELECT m.id, j.value FROM t2 m , json_each((SELECT json_group_array(z.id) FROM t2 z WHERE z.a = m.a)) j
+rows 36 md5 4363a22450dbf677d5e98feb8d00d7a7
+>~ SELECT 5 IN (SELECT coalesce(count(q3.id), -1) FROM t2 q3) FROM t2 r0 WHERE (r0.e IS NOT NULL OR r0.b <> trim('Abd'))
+rows 25 md5 fb75e5e7c62f0ccd570d8b33f19fcdd5
+> SELECT m.id, m.a FROM t1 m WHERE m.id IN (5, 3, 9, 3, 1) AND -1.25 >= CAST(m.c AS REAL) ORDER BY m.id
+>~ SELECT (r0.id * r0.id) AS k0, (r0.e / r0.id) AS k1 FROM t2 r0 WHERE EXISTS (SELECT 1 FROM t3 q93 WHERE q93.f = k1)
+rows 19 md5 1e4f7efb71f1855a1d22c6311df4962a
+>~ SELECT (SELECT coalesce(total(r0.e), -1) FROM t3 q70), (SELECT count(q70.a) FROM t3 q70), count(*) FROM t2 r0 WHERE (r0.a IS NOT nullif(r0.id, NULL) OR r0.id >= r0.e)
+86.0 | 18 | 25
+>~ SELECT x.id, y.rowid FROM t2 x JOIN t1 y ON y.b NOT IN (SELECT q72.b FROM t2 q72 WHERE q72.e NOT BETWEEN q72.id AND q72.a) AND (y.b <= CASE y.id WHEN 1 THEN y.b WHEN 1 THEN y.b END OR round(x.a, 0) > x.a)
+> SELECT m.id, m.a FROM t2 m WHERE m.id IN (SELECT c FROM t1) AND (m.id % 5) ORDER BY m.id DESC LIMIT 3
+2 | NULL
+>~ SELECT (SELECT max(DISTINCT q24.c) FILTER (WHERE (q24.id, q24.a) >= (3, 0)) FROM t1 q24 WHERE (q24.a >> 1) <> (-1.25 * q24.a)) FROM t3 r0 WHERE typeof(r0.a) <= NULL
+>~ SELECT x.id, y.rowid FROM t1 x FULL JOIN t1 y ON y.a IN (SELECT max(q4.c) FROM t1 q4 WHERE q4.a = x.id) AND y.a = x.a
+rows 60 md5 02c28d1db325ee5c735ccd6eb480e689

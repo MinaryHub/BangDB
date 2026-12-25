@@ -19,7 +19,7 @@ func (x *execCtx) deleteByTime(t *Table, where sql.Expr) (int64, bool, error) {
 	}
 	var lo, hi any
 	var loInc, hiInc, hasLo, hasHi bool
-	e := &env{args: x.args}
+	e := &env{args: x.args, x: x}
 	c := &compiler{x: x}
 	for _, cj := range conjuncts(where) {
 		b, ok := cj.(*sql.Binary)

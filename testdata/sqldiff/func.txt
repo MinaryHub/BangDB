@@ -1,0 +1,160 @@
+# Scalar functions.
+> SELECT printf('%05d|%-5s|%.2f|%x|%X|%%|%o|%c|%+d|% d', 42, 'ab', 3.14159, 255, 255, 8, 'xyz', 5, 5)
+'00042|ab   |3.14|ff|FF|%|10|x|+5| 5'
+> SELECT format('%s-%d', 'a', 1), format('%,d', 1234567), format('%e', 12345.678), format('%g', 0.0001), format('%q', 'it''s'), format('%Q', 'it''s'), format('%Q', NULL)
+'a-1' | '1,234,567' | '1.234568e+04' | '0.0001' | 'it''s' | ''it''s'' | 'NULL'
+> SELECT format('%10.3f|%-10d|%010d', 3.14159, 42, 42), format('%.3s', 'abcdef'), format('%*d', 5, 42), format('%d'), format('%s', NULL)
+'     3.142|42        |0000000042' | 'abc' | '   42' | '0' | ''
+> SELECT hex('abc'), hex(12), unhex('616263'), unhex('61-62', '-'), unhex('6'), quote('it''s'), quote(NULL), quote(1.5), quote(x'00ff'), quote(1e100)
+'616263' | '3132' | x'616263' | x'6162' | NULL | ''it''s'' | 'NULL' | '1.5' | 'X'00FF'' | '1.0e+100'
+> SELECT char(65, 66), char(), unicode('A'), unicode(''), sign(-3), sign(0), sign(2.5), sign('x'), sign(NULL)
+'AB' | '' | 65 | NULL | -1 | 0 | 1 | NULL | NULL
+> SELECT length('한글'), length(x'0102'), length(NULL), length(12.5), octet_length('한글'), length('')
+2 | 2 | NULL | 4 | 6 | 0
+> SELECT upper('abc'), lower('ABC'), trim('  a '), ltrim('xxa', 'x'), rtrim('axx', 'x'), trim('xyaxy', 'xy'), replace('aaa', 'a', 'bb'), replace('abc', '', 'x')
+'ABC' | 'abc' | 'a' | 'a' | 'a' | 'a' | 'bbbbbb' | 'abc'
+> SELECT substr('hello', 2, 3), substr('hello', -3), substr('hello', -3, 2), substr('hello', 2, -1), substr('hello', 0), substr('hello', 0, 2), substr('hello', 10), substr(x'010203', 2, 1), substring('hello', 2)
+'ell' | 'llo' | 'll' | 'h' | 'hello' | 'h' | '' | x'02' | 'ello'
+> SELECT instr('hello', 'l'), instr('hello', 'z'), instr('hello', ''), instr(NULL, 'a'), instr(x'010203', x'02')
+3 | 0 | 1 | NULL | 2
+> SELECT round(2.5), round(-2.5), round(2.567, 2), round(1234), round(0.15, 1), round(1.005, 2), round(NULL), round('1.6')
+3.0 | -3.0 | 2.57 | 1234.0 | 0.1 | 1.0 | NULL | 2.0
+> SELECT sqrt(16), pow(2, 10), power(2, 0.5), ceil(1.2), ceiling(-1.2), floor(1.8), floor(-1.2), mod(7, 3), trunc(1.9), trunc(-1.9), ceil(3), sqrt(-1)
+4.0 | 1024.0 | 1.41421356237 | 2.0 | -1.0 | 1.0 | -2.0 | 1.0 | 1.0 | -1.0 | 3 | NULL
+> SELECT exp(0), ln(1), log(100), log10(1000), log2(8), log(2, 8), pi(), ln(0), ln(-1)
+1.0 | 0.0 | 2.0 | 3.0 | 3.0 | 3.0 | 3.14159265359 | NULL | NULL
+> SELECT sin(0), cos(0), tan(0), asin(0), acos(1), atan(0), atan2(0, 1), degrees(pi()), radians(180), sinh(0), cosh(0), tanh(0), atanh(0), asinh(0), acosh(1)
+0.0 | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 180.0 | 3.14159265359 | 0.0 | 1.0 | 0.0 | 0.0 | 0.0 | 0.0
+> SELECT concat('a', NULL, 1, 2.0), concat_ws('-', 'a', NULL, 'b'), concat_ws(NULL, 'a'), concat(NULL)
+'a12.0' | 'a-b' | NULL | ''
+> SELECT nullif(1, 1), nullif(1, 2), ifnull(NULL, 2), coalesce(NULL, NULL, 3), likely(1), unlikely(0), max(1, 'a'), min(1, NULL), max(1, 2, 3)
+NULL | 1 | 2 | 3 | 1 | 0 | 'a' | NULL | 3
+> SELECT glob('a*', 'abc'), like('a%', 'abc'), like('a\%', 'a%', '\'), typeof(random()), length(randomblob(4)), zeroblob(3)
+1 | 1 | 1 | 'integer' | 4 | x'000000'
+> SELECT abs(NULL), abs('-3.5')
+NULL | 3.5
+> SELECT nosuchfunc(1)
+error
+> SELECT length()
+error
+> SELECT upper('a', 'b')
+error
+
+# Dates and times.
+> SELECT date('2024-01-31', '+1 month'), datetime('2024-01-01 00:00', '-1 second'), date('2024-05-15', 'weekday 0'), date(0, 'unixepoch'), datetime('2024-01-01', '+01:30')
+'2024-03-02' | '2023-12-31 23:59:59' | '2024-05-19' | '1970-01-01' | '2024-01-01 01:30:00'
+> SELECT date('2024-02-29', '+1 year'), date('2024-03-31', '-1 month'), date('2024-01-31', '+1 month', 'floor'), date('2024-02-29', '-4 years'), date('2024-07-04', 'start of month', '+1 month', '-1 day')
+'2025-03-01' | '2024-03-02' | '2024-02-29' | '2020-02-29' | '2024-07-31'
+> SELECT time('12:30'), time('12:30:45.678', 'subsec'), datetime('2024-06-01T10:20:30Z'), datetime('2024-06-01 10:20:30+09:00'), julianday('2000-01-01 12:00'), unixepoch('2024-01-01')
+'12:30:00' | '12:30:45.678' | '2024-06-01 10:20:30' | '2024-06-01 01:20:30' | 2451545.0 | 1704067200
+> SELECT strftime('%Y-%m-%d %H:%M:%f %j %W %w %s %e %I %p %P %R %T %u %G %V %U %F %k %l %%', '2024-02-29 13:05:06.789')
+'2024-02-29 13:05:06.789 060 09 4 1709211906 29 01 PM pm 13:05 13:05:06 4 2024 09 08 2024-02-29 13  1 %'
+> SELECT date('2024-13-01'), date('2024-02-30'), date('nonsense'), date(NULL), date('2024-01-01', 'nonsense'), time('25:00')
+NULL | '2024-03-01' | NULL | NULL | NULL | NULL
+> SELECT datetime(1e9, 'unixepoch'), datetime(2451545), datetime(1700000000, 'auto'), datetime('2024-01-01', 'start of year', '+3 days', '+5 hours', '+10 minutes')
+'2001-09-09 01:46:40' | '2000-01-01 12:00:00' | '2023-11-14 22:13:20' | '2024-01-04 05:10:00'
+> SELECT timediff('2024-03-01', '2024-02-01'), timediff('2024-01-01', '2024-03-15 12:00'), timediff('2024-02-29', '2023-02-28')
+'+0000-01-00 00:00:00.000' | '-0000-02-14 12:00:00.000' | '+0001-00-01 00:00:00.000'
+> SELECT date('now') = date(), CURRENT_DATE = date(), CURRENT_TIMESTAMP = datetime(), length(CURRENT_TIME)
+1 | 1 | 1 | 8
+> SELECT strftime('%Y', '2024-01-01') + 1, date('2024-01-01', '+' || 5 || ' days'), date('0000-01-01'), date('9999-12-31', '+1 day')
+2025 | '2024-01-06' | '0000-01-01' | NULL
+
+# JSON.
+> SELECT json('{"a": [1, 2.50, true, null, "x"]}'), json_valid('{"a":1}'), json_valid('{a')
+'{"a":[1,2.50,true,null,"x"]}' | 1 | 0
+> SELECT json_extract('{"a":{"b":[10,20]}}', '$.a.b[1]'), json_extract('{"a":1}', '$.x'), json_extract('{"a":"s","b":2}', '$.a', '$.b'), json_extract('[1,2,3]', '$[#-1]')
+20 | NULL | '["s",2]' | 3
+> SELECT '{"a":{"b":5}}' -> 'a', '{"a":{"b":"x"}}' ->> '$.a.b', '[1,2]' -> 1, '[1,2]' ->> 1, '{"a":"q"}' -> '$.a'
+'{"b":5}' | 'x' | '2' | 2 | '"q"'
+> SELECT json_array(1, 'a', NULL, 2.5), json_object('a', 1, 'b', json('[1]')), json_quote('a"b'), json_quote(1), json_array(json_array(1))
+'[1,"a",null,2.5]' | '{"a":1,"b":[1]}' | '"a\\"b"' | '1' | '[[1]]'
+> SELECT json_set('{"a":1}', '$.a', 2, '$.b', 3), json_insert('{"a":1}', '$.a', 2, '$.b', 3), json_replace('{"a":1}', '$.a', 2, '$.b', 3), json_remove('{"a":1,"b":2}', '$.a')
+'{"a":2,"b":3}' | '{"a":1,"b":3}' | '{"a":2}' | '{"b":2}'
+> SELECT json_type('{"a":[1]}'), json_type('{"a":[1]}', '$.a'), json_type('1.5'), json_type('null'), json_array_length('[1,2,3]'), json_array_length('{"a":[1,2]}', '$.a')
+'object' | 'array' | 'real' | 'null' | 3 | 2
+> SELECT json_patch('{"a":1,"b":2}', '{"a":null,"c":3}'), json_error_position('{"a":1'), json_error_position('[1]'), json_pretty('{"a":[1,2],"b":{}}')
+'{"b":2,"c":3}' | 7 | 0 | '{\n    "a": [\n        1,\n        2\n    ],\n    "b": {}\n}'
+> SELECT key, value, type, atom, fullkey, path FROM json_each('{"a":1,"b":[2,3]}')
+'a' | 1 | 'integer' | 1 | '$.a' | '$'
+'b' | '[2,3]' | 'array' | NULL | '$.b' | '$'
+> SELECT key, value, type, fullkey, path FROM json_tree('{"a":1,"b":[2,{"c":null}]}')
+NULL | '{"a":1,"b":[2,{"c":null}]}' | 'object' | '$' | '$'
+'a' | 1 | 'integer' | '$.a' | '$'
+'b' | '[2,{"c":null}]' | 'array' | '$.b' | '$'
+0 | 2 | 'integer' | '$.b[0]' | '$.b'
+1 | '{"c":null}' | 'object' | '$.b[1]' | '$.b'
+'c' | NULL | 'null' | '$.b[1].c' | '$.b[1]'
+> SELECT json_group_array(value ORDER BY value DESC), json_group_object(key, value) FROM json_each('[3,1,2]')
+'[3,2,1]' | '{"0":3,"1":1,"2":2}'
+> SELECT json_extract('{bad', '$')
+error
+# Values and functions at the edges.
+# new database
+> CREATE TABLE a (id INTEGER PRIMARY KEY, k INT, s TEXT COLLATE NOCASE)
+> CREATE TABLE b (k INT, id INT, v TEXT)
+> CREATE TABLE c (k INT, w TEXT)
+> INSERT INTO a VALUES (1, 10, 'x'), (2, 20, 'Y'), (3, NULL, 'z')
+> INSERT INTO b VALUES (10, 1, 'b1'), (30, 2, 'b2'), (NULL, 3, 'b3')
+> INSERT INTO c VALUES (10, 'c1'), (30, 'c3'), (40, 'c4')
+> CREATE UNIQUE INDEX as1 ON a (s)
+> CREATE INDEX ak ON a (k)
+> SELECT id FROM a INDEXED BY ak WHERE k > 5
+1
+2
+> SELECT id FROM a INDEXED BY ak WHERE k = 20
+2
+> SELECT id FROM a INDEXED BY ak ORDER BY id
+1
+2
+3
+> SELECT id FROM a INDEXED BY as1 WHERE k = 20
+2
+> SELECT id FROM a NOT INDEXED WHERE k = 20
+2
+> SELECT a.id, b.v FROM b JOIN a INDEXED BY ak ON a.k = b.k
+1 | 'b1'
+> SELECT a.id, b.v FROM b LEFT JOIN a NOT INDEXED ON a.k = b.k ORDER BY 2
+1 | 'b1'
+NULL | 'b2'
+NULL | 'b3'
+> UPDATE a INDEXED BY ak SET s = s || '!' WHERE k = 10
+> DELETE FROM a INDEXED BY ak WHERE k = 20
+> UPDATE a INDEXED BY nosuch SET s = 1
+error
+> INSERT INTO a VALUES (9, 9, 'X!') ON CONFLICT (s COLLATE NOCASE) DO UPDATE SET k = 99
+> INSERT INTO a VALUES (9, 9, 'X!') ON CONFLICT (s COLLATE BINARY) DO UPDATE SET k = 98
+error
+> INSERT INTO a VALUES (9, 9, 'X!') ON CONFLICT (s) DO UPDATE SET k = 97
+> INSERT INTO a VALUES (1, 9, 'q') ON CONFLICT (rowid) DO UPDATE SET k = 96
+> INSERT INTO a VALUES (1, 9, 'q') ON CONFLICT (nosuch) DO UPDATE SET k = 95
+error
+> SELECT * FROM a ORDER BY id
+1 | 96 | 'x!'
+3 | NULL | 'z'
+> SELECT sum(x), total(x), avg(x) FROM (SELECT 9223372036854775807 AS x UNION ALL SELECT -5) t
+9223372036854775802 | 9.22337203685e+18 | 4.61168601843e+18
+> SELECT sum(x) FROM (SELECT 9223372036854775807 AS x UNION ALL SELECT 5 UNION ALL SELECT -10) t
+error
+> SELECT sum(x) FROM (SELECT 9223372036854775807 AS x UNION ALL SELECT 5 UNION ALL SELECT 1.5) t
+9.22337203685e+18
+> SELECT sum(x) OVER (ORDER BY x ROWS 1 PRECEDING) FROM (SELECT 9223372036854775807 AS x UNION ALL SELECT -5 UNION ALL SELECT 3) t
+error
+> SELECT count(DISTINCT s) FROM a
+2
+> SELECT octet_length('é'), octet_length(12), octet_length(NULL), octet_length(x'0102')
+2 | 2 | NULL | 2
+> SELECT length(12.0), length(x'010203'), length(NULL), sign(-2.5), sign('a'), sign(NULL)
+4 | 3 | NULL | -1 | NULL | NULL
+> SELECT 1 WHERE 0.0
+> SELECT 1 WHERE '0.5'
+1
+> SELECT 1 WHERE 'abc'
+> SELECT 1 WHERE x'31'
+1
+> SELECT NOT 0.1, NOT '0', NOT NULL, 5 AND 0.0, NULL OR 1
+0 | 1 | NULL | 0 | 1
+> SELECT 9007199254740993 = 9007199254740992.0, 9007199254740993 > 9007199254740992.0, 9223372036854775807 < 9223372036854775808.0, -1 < -0.5, 1 = 1.0
+0 | 1 | 1 | 1 | 1
+> SELECT max(9007199254740993, 9007199254740992.0), min(9007199254740993, 9007199254740992.0)
+9007199254740993 | 9.00719925474e+15

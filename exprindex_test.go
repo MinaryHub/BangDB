@@ -148,7 +148,7 @@ func TestExpressionIndex(t *testing.T) {
 		`CREATE INDEX bad ON users (datetime('now'))`,
 		`CREATE INDEX bad ON users (date())`,
 		`CREATE INDEX bad ON users (current_timestamp)`,
-		`CREATE INDEX bad ON users (mail COLLATE NOCASE)`,
+		`CREATE INDEX bad ON users (mail COLLATE NOPE)`,
 		`CREATE INDEX bad ON users (users.mail)`,
 		`CREATE INDEX bad ON users (lower(rowid))`,
 	} {
@@ -199,10 +199,9 @@ func TestGeneratedColumns(t *testing.T) {
 		`UPDATE items SET slug = 'x'`,
 		`INSERT INTO items (id, name) VALUES (1, 'q') ON CONFLICT (id) DO UPDATE SET total = 1`,
 		`INSERT INTO items VALUES (9, 'a', 1, 1, 1, 'a', 'a')`,
-		`ALTER TABLE items ADD COLUMN g INT AS (qty * 2)`,
 		`ALTER TABLE items DROP COLUMN qty`, // used by total
 		`CREATE TABLE bad (a INT, b INT AS (b + 1))`,
-		`CREATE TABLE bad (a INT, b INT AS (a + 1), c INT AS (b + 1))`,
+		`CREATE TABLE bad (a INT, b INT AS (c + 1), c INT AS (b + 1))`,
 		`CREATE TABLE bad (a INT, b INT AS (nope))`,
 		`CREATE TABLE bad (a INT, b TEXT AS (datetime('now')))`,
 		`CREATE TABLE bad (a INT, b INT AS (a) PRIMARY KEY)`,

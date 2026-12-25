@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"runtime/debug"
 	"strings"
+
+	"github.com/knoxxr/bangdb/internal/engine"
 )
 
 // Version, Commit and BuildTime describe the build. The build script
@@ -17,6 +19,8 @@ var (
 	Commit    = ""
 	BuildTime = ""
 )
+
+func init() { engine.Version = VersionString }
 
 // VersionString returns a one-line description of the build, such as
 // "0.6.43 (a94717d, 2026-10-26T23:30:00Z)".

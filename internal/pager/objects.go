@@ -62,17 +62,16 @@ func (v *View) objSavepoint() {
 	clear(v.objSeen)
 }
 
-func (v *View) objRestore() {
-	for i := len(v.objUndo) - 1; i >= 0; i-- {
-		u := v.objUndo[i]
+// undoObjs returns the slots in log to their recorded values.
+func (v *View) undoObjs(log []objUndo) {
+	for i := len(log) - 1; i >= 0; i-- {
+		u := log[i]
 		if u.had {
 			v.dirtyObjs[u.id] = u.prev
 		} else {
 			delete(v.dirtyObjs, u.id)
 		}
 	}
-	v.objUndo = v.objUndo[:0]
-	clear(v.objSeen)
 }
 
 // mergedObjs returns the slots of the view's commit, or nil if the view

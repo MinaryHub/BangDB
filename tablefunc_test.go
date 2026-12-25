@@ -74,8 +74,8 @@ func TestJSONEach(t *testing.T) {
 		`SELECT * FROM json_each('[]', 'nope')`,
 		`SELECT * FROM no_such_fn(1)`,
 		`SELECT * FROM json_each(p.tags) j, posts p`, // the argument's table comes later
-		`SELECT * FROM json_each((SELECT tags FROM posts LIMIT 1))`,
-		`SELECT * FROM json_each(x'00')`,
+		`SELECT * FROM json_each((SELECT p.tags)) j, posts p`,
+		`SELECT * FROM json_each(x'ff')`,
 	} {
 		if _, err := db.Exec(q); err == nil { // Exec runs the query to its end
 			t.Errorf("%s: expected error", q)

@@ -3,9 +3,9 @@ package bangdb
 import (
 	"bytes"
 	"context"
-	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -70,13 +70,7 @@ func TestFormatCompatibility(t *testing.T) {
 				}
 				writeCompatFixture(t, src, f.key)
 			}
-			// Work on a copy: opening may recover or write.
-			path := filepath.Join(t.TempDir(), f.name)
-			in, _ := os.Open(src)
-			out, _ := os.Create(path)
-			io.Copy(out, in)
-			in.Close()
-			out.Close()
+			path := copyFixture(t, src)
 			db, err := OpenWithOptions(path, &Options{EncryptionKey: f.key})
 			if err != nil {
 				t.Fatalf("cannot open a file of an earlier release: %v", err)
@@ -95,5 +89,79 @@ func TestFormatCompatibility(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// copyFixture returns a copy of a fixture: opening may recover or write.
+func copyFixture(t *testing.T, src string) string {
+	t.Helper()
+	b, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), filepath.Base(src))
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// expression-indexes.db was written by 0.7 before expressions followed
+// SQLite's rules: the text of a REAL 1.0 was '1'. Its indexes hold entries
+// that queries would no longer find, so they are not used until the first
+// write has rebuilt them.
+func TestIndexesWithOlderRules(t *testing.T) {
+	durableOnly(t)
+	db, err := Open(copyFixture(t, filepath.Join("testdata", "compat", "expression-indexes.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const byText, bySub = `SELECT id FROM t WHERE r || '' = '1.0'`, `SELECT id FROM t WHERE substr(s, 0, 3) = 'Ab' AND i = 1`
+	results := func(plan1, plan2 string) {
+		t.Helper()
+		expect(t, db, "EXPLAIN "+byText, plan1)
+		expect(t, db, byText, "1")
+		expect(t, db, "EXPLAIN "+bySub, plan2)
+		expect(t, db, bySub, "1")
+		// The rules for lower(text) are the same as before.
+		expect(t, db, `EXPLAIN SELECT id FROM t WHERE lower(s) = 'abc'`, "SEARCH t USING INDEX t_lower (LOWER(s)=?)")
+		expect(t, db, `SELECT id FROM t WHERE lower(s) = 'abc'`, "1;4")
+		checkIntegrity(t, db)
+	}
+	results("SCAN t", "SCAN t")
+	expect(t, db, `SELECT * FROM v`, "1|1.0;2|2.5;4|40.0")
+	expect(t, db, `SELECT id, g FROM t`, "1|1!;2|2.5!;3|NULL;4|40!") // stored values stay
+	exec(t, db, `CREATE TABLE other (x)`)                            // the first write
+	results("SEARCH t USING INDEX t_text ((r || '')=?)", "SEARCH t USING INDEX t_sub (SUBSTR(s, 0, 3)=? AND i=?)")
+	exec(t, db, `UPDATE t SET s = 'q' WHERE id = 2; UPDATE t SET i = 101 WHERE id = 4`)
+	expect(t, db, `SELECT * FROM lg`, "4>101")
+	expect(t, db, `SELECT id, g FROM t WHERE id IN (2, 4)`, "2|2.5!;4|40.0!")
+}
+
+// lost-unique.db was written by 0.7, which left out the index of UNIQUE on a
+// column that is also the first one of a composite primary key: the table
+// has duplicates. integrity_check finds that, and REINDEX adds the index.
+func TestUniqueLostByOlderVersion(t *testing.T) {
+	durableOnly(t)
+	db, err := Open(copyFixture(t, filepath.Join("testdata", "compat", "lost-unique.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	expect(t, db, "SELECT * FROM t ORDER BY a, b", "1|1;1|2;2|1")
+	expect(t, db, "SELECT count(*), min(integrity_check LIKE '%UNIQUE%(a)%REINDEX t%') FROM pragma_integrity_check", "1|1")
+	exec(t, db, "INSERT INTO t VALUES (2, 2)") // as before
+	if _, err := db.Exec("REINDEX t"); err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed: t.a") {
+		t.Fatalf("REINDEX with duplicates: %v", err)
+	}
+	exec(t, db, "DELETE FROM t WHERE b = 2; REINDEX t")
+	checkIntegrity(t, db)
+	if _, err := db.Exec("INSERT INTO t VALUES (2, 2)"); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+		t.Fatalf("duplicate after REINDEX: %v", err)
+	}
+	expect(t, db, "SELECT name FROM pragma_index_list('t') ORDER BY 1", "bangdb_autoindex_t_a;bangdb_autoindex_t_pk")
+	if _, err := db.Exec("INSERT INTO ok VALUES (1, 2, 2)"); err == nil {
+		t.Fatal("UNIQUE (pk) is not enforced")
 	}
 }

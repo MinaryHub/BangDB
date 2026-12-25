@@ -18,6 +18,7 @@ import (
 //
 //	json_each(json [, path])   the members of an array or object (one level)
 //	json_tree(json [, path])   the element and everything below it
+//	jsonb_each, jsonb_tree     the same with arrays and objects as JSONB
 //	generate_series(start, stop [, step])   the integers from start to stop
 //	graph_walk, graph_path                  traversals of an edge table (graphfunc.go)
 //
@@ -39,9 +40,15 @@ var jsonEachCols = []string{"key", "value", "type", "atom", "id", "parent", "ful
 
 var tableFuncs = map[string]*tableFunc{
 	"json_each": {name: "json_each", cols: jsonEachCols, minArgs: 1, maxArgs: 2,
-		rows: func(args []any, emit func([]any) (bool, error)) error { return jsonRows(args, false, emit) }},
+		rows: func(args []any, emit func([]any) (bool, error)) error { return jsonRows(args, false, fromJSON, emit) }},
 	"json_tree": {name: "json_tree", cols: jsonEachCols, minArgs: 1, maxArgs: 2,
-		rows: func(args []any, emit func([]any) (bool, error)) error { return jsonRows(args, true, emit) }},
+		rows: func(args []any, emit func([]any) (bool, error)) error { return jsonRows(args, true, fromJSON, emit) }},
+	"jsonb_each": {name: "jsonb_each", cols: jsonEachCols, minArgs: 1, maxArgs: 2,
+		rows: func(args []any, emit func([]any) (bool, error)) error {
+			return jsonRows(args, false, jsonbResult, emit)
+		}},
+	"jsonb_tree": {name: "jsonb_tree", cols: jsonEachCols, minArgs: 1, maxArgs: 2,
+		rows: func(args []any, emit func([]any) (bool, error)) error { return jsonRows(args, true, jsonbResult, emit) }},
 	"generate_series": {name: "generate_series", cols: []string{"value"}, minArgs: 2, maxArgs: 3, rows: seriesRows},
 }
 
@@ -65,8 +72,9 @@ func (fn *tableFunc) table(name string) *Table {
 	return t
 }
 
-// jsonRows implements json_each (tree = false) and json_tree.
-func jsonRows(args []any, tree bool, emit func([]any) (bool, error)) error {
+// jsonRows implements json_each (tree = false) and json_tree; result makes
+// the value column.
+func jsonRows(args []any, tree bool, result func(any) any, emit func([]any) (bool, error)) error {
 	doc, ok, err := jsonDoc(args[0])
 	if !ok {
 		return err // NULL: no rows
@@ -114,7 +122,7 @@ func jsonRows(args []any, tree bool, emit func([]any) (bool, error)) error {
 	visit = func(key any, v any, parent any, fullkey, path string, descend bool) error {
 		id := nextID
 		nextID++
-		val := fromJSON(v)
+		val := result(v)
 		var atom any
 		switch v.(type) {
 		case []any, *jsonObj:

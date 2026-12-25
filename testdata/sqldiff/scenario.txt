@@ -1,0 +1,4084 @@
+# Random series of statements with transactions, savepoints, foreign keys,
+# triggers and schema changes. NOT INDEXED makes SQLite change the rows in the
+# order of their ids, as BangDB always does.
+# max-rows 12
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT, a INT UNIQUE, b INT NOT NULL)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, c TEXT COLLATE NOCASE, a INT UNIQUE DEFAULT 0 REFERENCES t2 (id) ON DELETE CASCADE, d INT REFERENCES t2 (id))
+>~ INSERT INTO t2 (c, a, d) VALUES ('', 1, 4), ('ab', NULL, -1), ('A', 0, 3)
+error
+>~ BEGIN
+>~ DELETE FROM t1 NOT INDEXED WHERE (id IS NULL OR id IS NOT NULL) RETURNING *
+>~ CREATE TRIGGER "g 3" BEFORE INSERT ON t2 BEGIN INSERT INTO log VALUES ('BI ' || quote(NEW.d)); UPDATE t1 SET a = a + 1 WHERE id IS NULL; END
+>~ INSERT INTO t2 (c, a) VALUES (NULL, 4)
+error
+>~ INSERT INTO t1 (id, k, a, b) SELECT NULL, 'a', coalesce(b, 3), coalesce(b, 3) FROM t1 WHERE b <> 4 ORDER BY t1.rowid LIMIT 4 RETURNING *
+>~ INSERT OR IGNORE INTO t2 (id, c, a, d) VALUES (4, 'A', 3, 2), (5, NULL, 3, -1)
+error
+>~ UPDATE t1 NOT INDEXED SET k = lower(k), b = abs(a) WHERE b >= 2
+> INSERT INTO t1 (id, k, a, b) SELECT a + 1, substr(k, 1, 2), a, 5 FROM t1 WHERE (id IN (5, 1, 0) OR id <= 0) ORDER BY t1.rowid LIMIT 1 ON CONFLICT DO NOTHING
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ COMMIT
+>~ INSERT OR REPLACE INTO t2 (id, a, d) VALUES (3, 4, 1), (7, 0, 4)
+error
+>~ UPDATE t2 NOT INDEXED SET id = -d WHERE id IS NOT NULL
+>~ SAVEPOINT s0
+>~ INSERT INTO t2 (c, a, d) VALUES ('ab', 4, 4) RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+> INSERT OR REPLACE INTO t2 (id, c, a, d) SELECT abs(id), c || 'x', id + 0, coalesce(id, 3) FROM t2 WHERE c LIKE 'a%' ORDER BY t2.rowid LIMIT 1
+>~ SELECT * FROM t1 WHERE b = 4
+>~ UPDATE OR REPLACE t1 NOT INDEXED SET b = -id, a = -id WHERE k >= 'ab' RETURNING *
+>~ CREATE TABLE t4 (a INT NOT NULL, c TEXT NOT NULL, d REAL, PRIMARY KEY (a, c))
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t4 ORDER BY rowid
+>~ SELECT * FROM log
+>~ CREATE TABLE t5 (id INTEGER PRIMARY KEY, c REAL DEFAULT NULL, "e f" INT REFERENCES t5 ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED)
+>~ UPDATE OR REPLACE t4 NOT INDEXED SET a = 3
+>~ INSERT INTO t2 (id, c, a, d) VALUES (6, 'ab', 1, 5), (4, 'A', 3, 2)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT INTO t2 (c, a, d) VALUES ('c d', 2, 1)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+>~ ALTER TABLE t2 DROP COLUMN d
+error
+>~ INSERT INTO t2 (id, c, a, d) VALUES (5, 'A', 3, NULL)
+error
+>~ SELECT x.*, y.* FROM t2 x RIGHT JOIN t2 y ON x.d = y.a WHERE (x.a = 5 OR x.c = 'B' COLLATE NOCASE)
+>~ INSERT INTO t1 (a) VALUES (-1), (-1) ON CONFLICT DO NOTHING
+error
+>~ ROLLBACK TO s0
+>~ COMMIT
+>~ SAVEPOINT s0
+>~ CREATE INDEX "i 6" ON t2 (d)
+>~ INSERT OR IGNORE INTO t1 (a, b) VALUES (5, NULL), (0, 3)
+>~ CREATE VIEW v7 AS SELECT id AS w0, c AS w1 FROM t2 WHERE d <> NULL
+>~ INSERT INTO t1 (b) VALUES (1) RETURNING *
+3 | NULL | NULL | 1
+>~ UPDATE t2 NOT INDEXED SET a = id + 1 WHERE d >= 3
+>~ DELETE FROM t1 NOT INDEXED WHERE a < 2
+>~ INSERT INTO t1 (id, a, b) VALUES (8, 5, 3)
+>~ ROLLBACK
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY AUTOINCREMENT, k REAL NOT NULL, g INT AS (coalesce(length(k), 0) + 1) STORED)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, d INT UNIQUE)
+>~ CREATE TABLE t3 (id INTEGER PRIMARY KEY AUTOINCREMENT, d INT UNIQUE DEFAULT 4 REFERENCES t2 (id), a REAL)
+>~ SAVEPOINT s0
+>~ DELETE FROM t1 NOT INDEXED WHERE k = 2.25 RETURNING *
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT INTO t1 (k) VALUES (-3.5), (0.5)
+>~ ALTER TABLE t1 RENAME COLUMN k TO c4
+>~ CREATE VIEW v5 AS SELECT id AS w0, d AS w1 FROM t3 WHERE id >= 3
+>~ ROLLBACK
+>~ CREATE INDEX i6 ON t2 (id DESC)
+>~ SAVEPOINT s0
+>~ INSERT OR REPLACE INTO t1 (k) VALUES (4.0), (0.5)
+>~ UPDATE t3 NOT INDEXED SET d = d WHERE a <= NULL
+>~ DELETE FROM t1 NOT INDEXED WHERE k >= 2.25
+>~ COMMIT
+>~ SELECT * FROM t3 WHERE id IS NOT NULL
+>~ UPDATE t1 NOT INDEXED SET k = -3.5 WHERE g = 5
+>~ UPDATE t2 NOT INDEXED SET id = 2 WHERE id IN (5, 4, -1) RETURNING *
+>~ BEGIN
+>~ INSERT INTO t2 (d) VALUES (-1), (1), (-1)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+2 | 2 | 0.5 | 4
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ CREATE VIEW v7 AS SELECT id AS w0, k AS w1 FROM t1 WHERE id IS NOT NULL
+>~ CREATE INDEX i8 ON t1 (k, id DESC) WHERE k IS NOT NULL
+>~ CREATE UNIQUE INDEX i9 ON t1 (g)
+>~ INSERT OR REPLACE INTO t2 (id, d) VALUES (1, -1) RETURNING *
+1 | -1
+>~ INSERT INTO t3 (id, d, a) VALUES (8, 4, NULL) ON CONFLICT DO NOTHING RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+2 | 2 | 0.5 | 4
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | -1
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v7
+2 | 0.5
+> INSERT OR IGNORE INTO t3 (d, a) SELECT -1, a FROM t3 WHERE id < NULL ORDER BY t3.rowid LIMIT 1
+>~ DROP INDEX i6
+>~ ALTER TABLE t2 ADD COLUMN n10 TEXT
+>~ CREATE UNIQUE INDEX i11 ON t3 (id DESC, a DESC)
+>~ SELECT * FROM t1 WHERE (id IN (3, 2, 1) OR g IN (6, -1, 3))
+2 | 0.5 | 4
+>~ DELETE FROM t3 NOT INDEXED WHERE a <> 4.0 RETURNING *
+>~ CREATE INDEX i12 ON t3 (id)
+>~ UPDATE OR REPLACE t3 NOT INDEXED SET a = a WHERE d >= 2
+>~ ROLLBACK
+> SELECT rowid, * FROM t1 ORDER BY rowid
+2 | 2 | 0.5 | 4
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+2 | 2 | 0.5 | 4
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, d INT UNIQUE CHECK (d < 9), a INT DEFAULT 5)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, d TEXT, b INT NOT NULL)
+>~ CREATE TABLE t3 (k INT REFERENCES t2 (id) ON UPDATE SET NULL)
+>~ INSERT INTO t2 (d, b) VALUES ('', 1), ('B', 1), ('b', 3)
+>~ INSERT OR IGNORE INTO t3 (k) VALUES (2), (3)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | '' | 1
+2 | 2 | 'B' | 1
+3 | 3 | 'b' | 3
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 2
+2 | 3
+>~ SELECT * FROM log
+>~ INSERT OR IGNORE INTO t1 (d, a) VALUES (6, 5)
+>~ SAVEPOINT s0
+>~ UPDATE OR IGNORE t2 NOT INDEXED SET id = b + 1 RETURNING *
+2 | 'B' | 1
+4 | 'b' | 3
+>~ UPDATE t2 NOT INDEXED SET id = b + 1, d = '' WHERE ((d <> '' OR d IN ('b', 'ab', 'A')) AND b <> 0)
+>~ UPDATE t1 NOT INDEXED SET id = id + 1, a = coalesce(d, 3) WHERE id <= -1
+>~ UPDATE t3 NOT INDEXED SET k = k WHERE k = 1 RETURNING *
+>~ SAVEPOINT S3
+>~ INSERT OR REPLACE INTO t3 (k) SELECT a + 1 FROM t1 WHERE id <= -1 ORDER BY t1.rowid LIMIT 1 RETURNING *
+>~ INSERT INTO t3 (k) SELECT -b FROM t2 ORDER BY t2.rowid LIMIT 3 RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 6 | 5
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | '' | 1
+2 | 2 | '' | 1
+4 | 4 | '' | 3
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 2
+2 | NULL
+>~ SELECT * FROM log
+>~ DELETE FROM t1 NOT INDEXED
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | '' | 1
+2 | 2 | '' | 1
+4 | 4 | '' | 3
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 2
+2 | NULL
+>~ SELECT * FROM log
+>~ INSERT OR REPLACE INTO t1 (d, a) VALUES (0, -1), (5, 6)
+>~ INSERT INTO t3 (k) VALUES (3), (3)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 0 | -1
+2 | 2 | 5 | 6
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | '' | 1
+2 | 2 | '' | 1
+4 | 4 | '' | 3
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 2
+2 | NULL
+>~ SELECT * FROM log
+> INSERT INTO t3 (k) SELECT 5 FROM t1 WHERE a IS NOT NULL ORDER BY t1.rowid LIMIT 2
+error
+>~ ROLLBACK TO s0
+>~ INSERT OR REPLACE INTO t1 (a) SELECT -k FROM t3 WHERE k < 5 ORDER BY t3.rowid LIMIT 1 RETURNING *
+2 | NULL | -2
+>~ DELETE FROM t3 NOT INDEXED WHERE k = NULL RETURNING *
+>~ UPDATE OR REPLACE t1 NOT INDEXED SET d = 4, a = -id WHERE id = 2
+>~ CREATE INDEX i4 ON t1 (d DESC)
+>~ INSERT INTO t2 (d, b) VALUES ('b', 6), ('b', -1)
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 6 | 5
+2 | 2 | 4 | -2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | '' | 1
+2 | 2 | 'B' | 1
+3 | 3 | 'b' | 3
+4 | 4 | 'b' | 6
+5 | 5 | 'b' | -1
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 2
+2 | 3
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 6 | 5
+2 | 2 | 4 | -2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | '' | 1
+2 | 2 | 'B' | 1
+3 | 3 | 'b' | 3
+4 | 4 | 'b' | 6
+5 | 5 | 'b' | -1
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 2
+2 | 3
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, k INT DEFAULT 4, b INT UNIQUE, "e f" REAL, UNIQUE ("e f", k))
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, c TEXT UNIQUE DEFAULT 'b', d INT UNIQUE, "e f" INT REFERENCES t2 (id) ON UPDATE CASCADE, k TEXT UNIQUE)
+>~ INSERT INTO t2 (c, "e f", k) VALUES ('a', 0, 'A'), ('', 6, 'ab')
+error
+>~ UPDATE t1 NOT INDEXED SET k = abs(id), "e f" = "e f" WHERE "e f" < NULL RETURNING *
+>~ SELECT * FROM t1 WHERE k IN (2, 2, 2)
+>~ INSERT INTO t1 (k, b, "e f") SELECT 0, abs(k), "e f" * 2 FROM t1 WHERE k IS NULL ORDER BY t1.rowid LIMIT 2 ON CONFLICT DO NOTHING RETURNING *
+>~ CREATE INDEX i3 ON t1 ("e f")
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT x.*, y.* FROM t2 x LEFT JOIN t2 y ON x.k = y.k WHERE (x.k IS NOT NULL OR x.id IN (0, 6, 3))
+>~ INSERT INTO t2 (id, c, d, "e f") VALUES (2, 'B', 3, 4), (NULL, NULL, -1, 0), (NULL, '', 6, 0)
+error
+>~ CREATE TABLE t4 (id INTEGER PRIMARY KEY, k TEXT, d REAL NOT NULL, "e f" INT, b INT, UNIQUE (b, k))
+>~ BEGIN
+>~ CREATE TABLE t5 (id INTEGER PRIMARY KEY, b REAL)
+>~ INSERT INTO t2 (c, d, "e f", k) SELECT 'b', 1, 0, 'B' FROM t5 WHERE id = 2 ORDER BY t5.rowid LIMIT 4 ON CONFLICT DO NOTHING RETURNING *
+>~ SAVEPOINT s1
+>~ DELETE FROM t4 NOT INDEXED WHERE (d IN (2.25, NULL, -3.5) AND id IN (NULL, 5, 1))
+>~ DELETE FROM t5 NOT INDEXED
+>~ SAVEPOINT s2
+>~ SELECT * FROM t5 WHERE b <> 1.5
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT id, count(*) FROM t4 WHERE d = 0.5 GROUP BY id
+> INSERT INTO t5 (id, b) SELECT "e f", -3.5 FROM t2 WHERE d < NULL ORDER BY t2.rowid LIMIT 1 ON CONFLICT DO NOTHING
+>~ DELETE FROM t5 NOT INDEXED WHERE id = 1 RETURNING *
+>~ SELECT * FROM t1 WHERE (k IN (6, NULL, NULL) AND id = 1)
+>~ DELETE FROM t5 NOT INDEXED WHERE (id >= -1 AND b IN (1.5, 0.5, 4.0))
+>~ SELECT * FROM t2 WHERE id IN (-1, -1, 4)
+>~ DELETE FROM t5 NOT INDEXED WHERE b IN (NULL, 4.0, 2.25)
+> SELECT rowid, k FROM t4 WHERE b IN (1, 3, -1) ORDER BY k, rowid LIMIT 4
+>~ ROLLBACK TO s1
+>~ SAVEPOINT s2
+>~ SAVEPOINT s1
+>~ CREATE TABLE t6 (b TEXT DEFAULT 'B', a INT DEFAULT 4 REFERENCES t4 (id) ON DELETE SET NULL ON UPDATE CASCADE)
+>~ SAVEPOINT s1
+>~ UPDATE t5 NOT INDEXED SET id = abs(id) WHERE id <= 6
+>~ INSERT INTO t6 (b) VALUES ('A'), ('B')
+error
+>~ CREATE UNIQUE INDEX i7 ON t6 (a, b DESC)
+>~ COMMIT
+>~ BEGIN
+>~ UPDATE t5 NOT INDEXED SET b = b * 2 WHERE id IN (-1, 5, NULL)
+>~ UPDATE t4 NOT INDEXED SET d = d * 2
+>~ CREATE TRIGGER g8 AFTER INSERT ON t5 BEGIN INSERT INTO log VALUES ('AI ' || quote(NEW.b)); END
+>~ DELETE FROM t2 NOT INDEXED WHERE k IN ('a', '', '') RETURNING *
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t5 ORDER BY rowid
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t5 ORDER BY rowid
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 ("e f" TEXT, a TEXT)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, c INT NOT NULL DEFAULT 1)
+>~ CREATE TABLE "t 3" (id INTEGER PRIMARY KEY, b REAL, "e f" INT DEFAULT 5 REFERENCES "t 3" (id) ON DELETE RESTRICT, a INT REFERENCES "t 3" (id) ON DELETE SET NULL ON UPDATE RESTRICT)
+>~ INSERT INTO t2 (c) VALUES (3), (4) ON CONFLICT DO NOTHING
+>~ UPDATE OR IGNORE t1 NOT INDEXED SET a = 'c d', "e f" = 'A' WHERE a IS NULL RETURNING *
+>~ DELETE FROM t1 NOT INDEXED WHERE a IS NOT NULL RETURNING *
+> SELECT rowid, "e f" FROM t1 WHERE "e f" LIKE 'a%' ORDER BY "e f", rowid LIMIT 3
+>~ CREATE VIEW v4 AS SELECT id AS w0, a AS w1 FROM "t 3" WHERE id >= 4
+>~ INSERT INTO t2 (id, c) SELECT abs(c), abs(id) FROM t2 WHERE id <> 0 ORDER BY t2.rowid LIMIT 2 RETURNING *
+3 | 1
+4 | 2
+>~ UPDATE t2 NOT INDEXED SET id = coalesce(id, 3), c = abs(id) WHERE id IN (5, 6, -1)
+>~ BEGIN
+> INSERT INTO t1 ("e f", a) SELECT "e f" || 'x', 'c d' FROM t1 WHERE "e f" = 'A' COLLATE NOCASE ORDER BY t1.rowid LIMIT 1
+>~ INSERT INTO t2 (c) VALUES (1), (4), (0)
+>~ CREATE TABLE "t 5" (id INTEGER PRIMARY KEY, b REAL, k REAL)
+>~ CREATE TABLE t6 (d INT REFERENCES "t 3" ON UPDATE SET NULL, k INT, a INT REFERENCES "t 5" (id) ON UPDATE NO ACTION)
+>~ SAVEPOINT s2
+>~ SELECT x.*, y.* FROM t2 x JOIN t2 y ON x.id = y.c WHERE x.id >= NULL
+>~ INSERT INTO "t 5" (b, k) VALUES (NULL, 0.5)
+>~ SAVEPOINT s1
+>~ INSERT INTO t1 ("e f") VALUES ('c d')
+>~ SAVEPOINT s2
+>~ INSERT INTO "t 5" (id, b) VALUES (5, 0.5), (NULL, -3.5), (NULL, 0.5) ON CONFLICT DO NOTHING
+>~ INSERT INTO t1 ("e f", a) VALUES ('', 'b')
+>~ SELECT * FROM t6 WHERE d = 0
+>~ ROLLBACK TO s2
+>~ SELECT * FROM t2 WHERE c IS NULL
+>~ ROLLBACK
+>~ ALTER TABLE t2 DROP COLUMN c
+>~ BEGIN
+> INSERT OR IGNORE INTO "t 3" (b, "e f", a) SELECT b, 5, a + 2 FROM "t 3" WHERE b = 4.0 ORDER BY "t 3".rowid LIMIT 3
+>~ COMMIT
+>~ INSERT INTO t1 ("e f", a) VALUES ('c d', 'B'), ('A', NULL) ON CONFLICT DO UPDATE SET "e f" = excluded."e f" RETURNING *
+'A' | NULL
+'c d' | 'B'
+>~ INSERT INTO t2 (id) VALUES (4) RETURNING *
+error
+>~ UPDATE t2 NOT INDEXED SET id = coalesce(id, 3)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'c d' | 'B'
+2 | 'A' | NULL
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+> SELECT rowid, * FROM "t 3" ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+>~ INSERT OR IGNORE INTO t2 (id) VALUES (8)
+>~ DELETE FROM t1 NOT INDEXED RETURNING *
+'A' | NULL
+'c d' | 'B'
+>~ SELECT * FROM "t 3" WHERE b IS NOT NULL
+>~ BEGIN
+>~ UPDATE "t 3" NOT INDEXED SET "e f" = abs(a), id = NULL WHERE a = 4 RETURNING *
+>~ COMMIT
+>~ CREATE TRIGGER g7 AFTER INSERT ON t2 BEGIN INSERT INTO log VALUES ('AI ' || quote(NEW.id)); SELECT RAISE(IGNORE) WHERE NEW.id = 0; END
+>~ UPDATE t2 NOT INDEXED SET id = -id WHERE id > 2
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+-8 | -8
+-4 | -4
+-3 | -3
+1 | 1
+2 | 2
+> SELECT rowid, * FROM "t 3" ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+-8 | -8
+-4 | -4
+-3 | -3
+1 | 1
+2 | 2
+> SELECT rowid, * FROM "t 3" ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE "t 1" ("e f" REAL)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, k TEXT, b INT UNIQUE)
+>~ CREATE TABLE t3 (c INT)
+> INSERT INTO t3 (c) SELECT id + 2 FROM t2 WHERE k = '' ORDER BY t2.rowid LIMIT 1
+>~ SAVEPOINT s0
+>~ INSERT INTO "t 1" ("e f") VALUES (NULL), (2.25), (2.25) RETURNING *
+2.25
+2.25
+NULL
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+1 | NULL
+2 | 2.25
+3 | 2.25
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT OR IGNORE INTO "t 1" ("e f") VALUES (4.0) RETURNING *
+4.0
+>~ INSERT INTO t3 (c) VALUES (5), (6), (6) ON CONFLICT DO NOTHING
+>~ CREATE TRIGGER g4 AFTER INSERT ON t2 WHEN NEW.b = 0 BEGIN INSERT INTO log VALUES ('AI ' || quote(NEW.id)); END
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+1 | NULL
+2 | 2.25
+3 | 2.25
+4 | 4.0
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 5
+2 | 6
+3 | 6
+>~ SELECT * FROM log
+>~ DELETE FROM t2 NOT INDEXED WHERE b IN (6, 5, 5) RETURNING *
+>~ ROLLBACK
+> INSERT INTO t3 (c) SELECT abs(id) FROM t2 ORDER BY t2.rowid LIMIT 3 ON CONFLICT DO UPDATE SET c = 2
+>~ DELETE FROM t3 NOT INDEXED WHERE c >= 5 RETURNING *
+>~ UPDATE t3 NOT INDEXED SET c = 6 WHERE c IN (1, 1, 2)
+>~ UPDATE t3 NOT INDEXED SET c = abs(c) WHERE c = 3
+>~ SELECT x.*, y.* FROM "t 1" x JOIN t2 y ON x."e f" = y.k WHERE x."e f" <= 2.25
+>~ UPDATE "t 1" NOT INDEXED SET "e f" = "e f"
+>~ CREATE VIEW v5 AS SELECT "e f" AS w0 FROM "t 1" WHERE "e f" >= 1.5
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v5
+>~ INSERT OR IGNORE INTO t3 (c) VALUES (0)
+> INSERT INTO "t 1" ("e f") SELECT "e f" * 2 FROM "t 1" WHERE "e f" <= 0.5 ORDER BY "t 1".rowid LIMIT 4
+>~ BEGIN
+>~ INSERT INTO t2 (id, k, b) VALUES (NULL, 'a', 4), (NULL, '', NULL), (NULL, '', 5)
+>~ SELECT x.*, y.* FROM t2 x JOIN t3 y ON x.b = y.c
+>~ SELECT * FROM "t 1" WHERE "e f" IS NULL
+>~ COMMIT
+>~ INSERT INTO "t 1" ("e f") VALUES (4.0), (NULL)
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+1 | 4.0
+2 | NULL
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'a' | 4
+2 | 2 | '' | NULL
+3 | 3 | '' | 5
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 0
+>~ SELECT * FROM log
+>~ SELECT * FROM v5
+4.0
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+1 | 4.0
+2 | NULL
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'a' | 4
+2 | 2 | '' | NULL
+3 | 3 | '' | 5
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 0
+>~ SELECT * FROM log
+>~ SELECT * FROM v5
+4.0
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE "t 1" (b REAL NOT NULL, "e f" INT DEFAULT 3, UNIQUE ("e f", b))
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY AUTOINCREMENT, k INT UNIQUE, d INT REFERENCES t2 ON UPDATE SET NULL, c TEXT, b TEXT NOT NULL DEFAULT 'd', UNIQUE (b, k))
+>~ CREATE TABLE t3 (id INTEGER PRIMARY KEY AUTOINCREMENT, c TEXT, "e f" REAL, b TEXT)
+>~ INSERT INTO t2 (id, k, d, c, b) VALUES (4, 4, 5, 'a', 'ab'), (4, 5, -1, 'B', 'a')
+error
+>~ UPDATE t3 NOT INDEXED SET "e f" = NULL, c = 'b' WHERE lower(c) = NULL
+>~ BEGIN
+>~ INSERT OR IGNORE INTO t2 (id, k, d, c) VALUES (6, 4, 5, 'B')
+error
+>~ COMMIT
+>~ BEGIN
+>~ ROLLBACK
+>~ INSERT OR REPLACE INTO "t 1" (b) VALUES (4.0), (1.5), (NULL)
+error
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ UPDATE OR IGNORE t2 NOT INDEXED SET d = 0, b = 'B' WHERE c > 'A'
+>~ ALTER TABLE "t 1" RENAME COLUMN "e f" TO c4
+>~ BEGIN
+>~ INSERT INTO t2 (k, d, c, b) VALUES (NULL, -1, 'A', NULL)
+error
+>~ SAVEPOINT s2
+>~ INSERT OR REPLACE INTO t3 (c, "e f", b) VALUES ('c d', 2.25, 'a'), ('b', 0.5, 'b') RETURNING *
+1 | 'c d' | 2.25 | 'a'
+2 | 'b' | 0.5 | 'b'
+>~ INSERT OR REPLACE INTO t3 ("e f", b) VALUES (2.25, 'A') RETURNING *
+3 | NULL | 2.25 | 'A'
+>~ INSERT OR IGNORE INTO "t 1" (b, c4) VALUES (0.5, 4), (2.25, 4), (0.5, 5)
+>~ SELECT x.*, y.* FROM "t 1" x LEFT JOIN t3 y ON x.c4 = y.id WHERE x.c4 > 1
+0.5 | 4 | NULL | NULL | NULL | NULL
+0.5 | 5 | NULL | NULL | NULL | NULL
+2.25 | 4 | NULL | NULL | NULL | NULL
+>~ SELECT * FROM t3 WHERE "e f" IN (0.5, 2.25, -3.5)
+1 | 'c d' | 2.25 | 'a'
+2 | 'b' | 0.5 | 'b'
+3 | NULL | 2.25 | 'A'
+>~ COMMIT
+> SELECT rowid, d FROM t2 WHERE d = 6 ORDER BY d, rowid LIMIT 2
+> SELECT rowid, c4 FROM "t 1" WHERE b <> 2.25 ORDER BY c4, rowid LIMIT 2
+1 | 4
+3 | 5
+>~ INSERT OR IGNORE INTO t2 (id, k, d, c) VALUES (NULL, 2, 1, NULL) RETURNING *
+1 | 2 | 1 | NULL | 'd'
+> SELECT rowid, k FROM t2 WHERE c = 'b' ORDER BY k, rowid LIMIT 1
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+1 | 0.5 | 4
+2 | 2.25 | 4
+3 | 0.5 | 5
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 2 | 1 | NULL | 'd'
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | 'c d' | 2.25 | 'a'
+2 | 2 | 'b' | 0.5 | 'b'
+3 | 3 | NULL | 2.25 | 'A'
+>~ SELECT * FROM log
+>~ SELECT * FROM "t 1" WHERE c4 IS NOT NULL
+0.5 | 4
+0.5 | 5
+2.25 | 4
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+1 | 0.5 | 4
+2 | 2.25 | 4
+3 | 0.5 | 5
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 2 | 1 | NULL | 'd'
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | 'c d' | 2.25 | 'a'
+2 | 2 | 'b' | 0.5 | 'b'
+3 | 3 | NULL | 2.25 | 'A'
+>~ SELECT * FROM log
+>~ UPDATE OR REPLACE t2 NOT INDEXED SET b = 'B' WHERE c LIKE 'a%'
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+1 | 0.5 | 4
+2 | 2.25 | 4
+3 | 0.5 | 5
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 2 | 1 | NULL | 'd'
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | 'c d' | 2.25 | 'a'
+2 | 2 | 'b' | 0.5 | 'b'
+3 | 3 | NULL | 2.25 | 'A'
+>~ SELECT * FROM log
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+1 | 0.5 | 4
+2 | 2.25 | 4
+3 | 0.5 | 5
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 2 | 1 | NULL | 'd'
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | 'c d' | 2.25 | 'a'
+2 | 2 | 'b' | 0.5 | 'b'
+3 | 3 | NULL | 2.25 | 'A'
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (d INT, "e f" REAL)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, d INT DEFAULT 2)
+>~ DELETE FROM t1 NOT INDEXED WHERE ("e f" = 1.5 AND "e f" IS NOT NULL)
+> INSERT INTO t2 (d) SELECT 0 FROM t2 WHERE d IS NOT NULL ORDER BY t2.rowid LIMIT 2
+>~ SAVEPOINT s0
+>~ PRAGMA defer_foreign_keys = on
+>~ UPDATE OR IGNORE t2 NOT INDEXED SET d = 2 WHERE d IS NULL
+>~ INSERT INTO t1 (d, "e f") VALUES (-1, NULL)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | -1 | NULL
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | -1 | NULL
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ CREATE TRIGGER "g 3" BEFORE INSERT ON t2 BEGIN INSERT INTO log VALUES ('BI ' || quote(NEW.d)); UPDATE t1 SET d = d + 1 WHERE d >= 3; END
+> INSERT INTO t2 (id, d) SELECT abs(d), d + 1 FROM t1 WHERE "e f" = 0.5 ORDER BY t1.rowid LIMIT 3
+>~ SAVEPOINT S3
+>~ CREATE INDEX i4 ON t1 ("e f", d + 1)
+>~ INSERT INTO t2 (d) VALUES (6) RETURNING *
+1 | 6
+>~ INSERT INTO t1 (d, "e f") VALUES (0, 4.0), (1, 0.5), (-1, -3.5) RETURNING *
+-1 | -3.5
+0 | 4.0
+1 | 0.5
+>~ RELEASE S3
+>~ CREATE TABLE t5 (c INT DEFAULT 5, k TEXT DEFAULT 'A')
+>~ CREATE INDEX i6 ON t2 (id DESC) WHERE id IS NOT NULL
+>~ SAVEPOINT S3
+>~ CREATE TABLE t7 ("e f" INT UNIQUE NOT NULL REFERENCES t2 (id) ON DELETE NO ACTION ON UPDATE NO ACTION, c REAL, d INT DEFAULT -1 REFERENCES t2 (id) ON DELETE CASCADE ON UPDATE NO ACTION)
+>~ RELEASE S3
+>~ RELEASE s0
+> INSERT INTO t5 (c) SELECT -1 FROM t2 WHERE d <= NULL ORDER BY t2.rowid LIMIT 1 ON CONFLICT DO NOTHING
+>~ DELETE FROM t5 NOT INDEXED RETURNING *
+>~ SELECT * FROM t5 WHERE k < 'b'
+>~ UPDATE t1 NOT INDEXED SET "e f" = "e f" * 2 WHERE (d < 5 AND "e f" <> 4.0)
+>~ INSERT OR REPLACE INTO t5 (c, k) VALUES (1, 'B'), (-1, 'a'), (4, '') RETURNING *
+-1 | 'a'
+1 | 'B'
+4 | ''
+>~ SELECT * FROM t1 WHERE "e f" < 4.0
+-1 | -7.0
+1 | 1.0
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | -1 | NULL
+2 | 0 | 4.0
+3 | 1 | 1.0
+4 | -1 | -7.0
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 6
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | 'B'
+2 | -1 | 'a'
+3 | 4 | ''
+> SELECT rowid, * FROM t7 ORDER BY rowid
+>~ SELECT * FROM log
+'BI 6'
+>~ DELETE FROM t5 NOT INDEXED WHERE k LIKE '%b%'
+>~ SELECT x.*, y.* FROM t5 x FULL JOIN t5 y ON x.c = y.c WHERE x.c IN (5, 6, 5)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | -1 | NULL
+2 | 0 | 4.0
+3 | 1 | 1.0
+4 | -1 | -7.0
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 6
+> SELECT rowid, * FROM t5 ORDER BY rowid
+2 | -1 | 'a'
+3 | 4 | ''
+> SELECT rowid, * FROM t7 ORDER BY rowid
+>~ SELECT * FROM log
+'BI 6'
+>~ INSERT INTO t5 (c, k) VALUES (5, 'A')
+>~ DROP TABLE t7
+>~ DELETE FROM t1 NOT INDEXED WHERE "e f" = -3.5 RETURNING *
+>~ INSERT INTO t2 (d) VALUES (6)
+>~ INSERT OR IGNORE INTO t1 (d, "e f") VALUES (6, 2.25)
+> SELECT rowid, "e f" FROM t1 WHERE d = NULL ORDER BY "e f", rowid LIMIT 3
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | -1 | NULL
+2 | 0 | 4.0
+3 | 1 | 1.0
+4 | -1 | -7.0
+5 | 6 | 2.25
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 6
+2 | 2 | 6
+> SELECT rowid, * FROM t5 ORDER BY rowid
+2 | -1 | 'a'
+3 | 4 | ''
+4 | 5 | 'A'
+>~ SELECT * FROM log
+'BI 6'
+'BI 6'
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | -1 | NULL
+2 | 0 | 4.0
+3 | 1 | 1.0
+4 | -1 | -7.0
+5 | 6 | 2.25
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 6
+2 | 2 | 6
+> SELECT rowid, * FROM t5 ORDER BY rowid
+2 | -1 | 'a'
+3 | 4 | ''
+4 | 5 | 'A'
+>~ SELECT * FROM log
+'BI 6'
+'BI 6'
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE "t 1" (id INTEGER PRIMARY KEY AUTOINCREMENT, k REAL)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, a REAL, "e f" INT, k INT UNIQUE, g INT AS (coalesce(length(a), 0) + 1) VIRTUAL)
+>~ CREATE TABLE t3 (id INTEGER PRIMARY KEY, d INT REFERENCES "t 1" ON UPDATE NO ACTION, "e f" TEXT DEFAULT 'ab', a INT)
+>~ INSERT INTO "t 1" (id) VALUES (9)
+>~ SAVEPOINT s0
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+9 | 9 | NULL
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT INTO t3 (d, "e f", a) VALUES (0, 'ab', 0) RETURNING *
+error
+>~ SAVEPOINT S3
+>~ SAVEPOINT s2
+>~ SELECT * FROM t3 WHERE "e f" IN ('ab', NULL, 'A')
+>~ SAVEPOINT S3
+>~ SELECT * FROM t2 WHERE id IS NULL
+>~ ALTER TABLE t3 ADD COLUMN n4 TEXT NOT NULL DEFAULT 'n'
+>~ CREATE INDEX i5 ON t2 (k + 1)
+> SELECT rowid, k FROM "t 1" WHERE k > 1.5 ORDER BY k, rowid LIMIT 2
+>~ UPDATE "t 1" NOT INDEXED SET k = k * 2 WHERE k >= 1.5
+>~ UPDATE OR IGNORE t3 NOT INDEXED SET d = -1, "e f" = 'b' WHERE "e f" LIKE '%b%'
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+9 | 9 | NULL
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ DROP INDEX i5
+>~ INSERT INTO "t 1" (k) VALUES (2.25), (-3.5)
+>~ UPDATE "t 1" NOT INDEXED SET k = k WHERE (id IN (3, 1, 4) OR k = 1.5)
+>~ UPDATE t3 NOT INDEXED SET a = d + 2 WHERE d <> 1 RETURNING *
+>~ SAVEPOINT S3
+>~ ROLLBACK TO s2
+>~ CREATE VIEW v6 AS SELECT k AS w0, id AS w1 FROM "t 1" WHERE id = 3
+> INSERT INTO "t 1" (k) SELECT -3.5 FROM t3 ORDER BY t3.rowid LIMIT 4 ON CONFLICT DO UPDATE SET k = excluded.k
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+9 | 9 | NULL
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v6
+>~ INSERT OR REPLACE INTO "t 1" (k) VALUES (2.25), (4.0), (2.25)
+>~ CREATE UNIQUE INDEX "i 7" ON t2 (id)
+>~ INSERT OR REPLACE INTO t2 (a, "e f", k) VALUES (NULL, 1, 5)
+>~ SAVEPOINT s2
+>~ DELETE FROM t3 NOT INDEXED WHERE d = 4 RETURNING *
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+9 | 9 | NULL
+10 | 10 | 2.25
+11 | 11 | 4.0
+12 | 12 | 2.25
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | NULL | 1 | 5 | 1
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v6
+>~ SAVEPOINT s2
+>~ SELECT * FROM "t 1" WHERE k IN (1.5, -3.5, 1.5)
+> SELECT rowid, k FROM "t 1" WHERE id > 6 ORDER BY k, rowid LIMIT 1
+9 | NULL
+>~ INSERT INTO "t 1" (k) VALUES (4.0)
+>~ COMMIT
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+9 | 9 | NULL
+10 | 10 | 2.25
+11 | 11 | 4.0
+12 | 12 | 2.25
+13 | 13 | 4.0
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | NULL | 1 | 5 | 1
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v6
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+9 | 9 | NULL
+10 | 10 | 2.25
+11 | 11 | 4.0
+12 | 12 | 2.25
+13 | 13 | 4.0
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | NULL | 1 | 5 | 1
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v6
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (d INT, "e f" INT, k INT)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY AUTOINCREMENT, k INT, d INT, a INT)
+>~ SELECT * FROM t2 WHERE a = 4
+>~ SELECT * FROM t1
+>~ UPDATE t2 NOT INDEXED SET d = -1, k = NULL WHERE ((d IS NULL OR d IS NOT NULL) OR ((k = 6 OR id IN (4, 0, 1)) AND k > 1)) RETURNING *
+>~ SELECT * FROM t2 WHERE a = 0
+>~ SAVEPOINT s0
+>~ INSERT INTO t2 (k, d, a) VALUES (3, -1, 0) ON CONFLICT DO NOTHING
+>~ CREATE TABLE t3 (id INTEGER PRIMARY KEY, b INT UNIQUE DEFAULT 6, "e f" TEXT, c TEXT COLLATE NOCASE)
+>~ UPDATE OR REPLACE t2 NOT INDEXED SET a = id WHERE a >= 0 RETURNING *
+1 | 3 | -1 | 1
+>~ INSERT OR IGNORE INTO t1 (d, "e f", k) VALUES (0, 1, -1) RETURNING *
+0 | 1 | -1
+> SELECT rowid, id FROM t3 WHERE c IS NOT NULL ORDER BY id, rowid LIMIT 4
+>~ COMMIT
+>~ BEGIN
+>~ SELECT * FROM t1 WHERE (k <> 1 OR (k IS NOT NULL AND "e f" = NULL))
+0 | 1 | -1
+>~ INSERT INTO t2 (k, d, a) VALUES (0, -1, 1), (NULL, 2, 6)
+>~ CREATE TABLE t4 (k INT REFERENCES t3 (id) ON UPDATE SET NULL, a TEXT COLLATE NOCASE DEFAULT 'b', "e f" INT, g INT AS (coalesce(length(k), 0) + 1) VIRTUAL, UNIQUE ("e f", k))
+> INSERT OR REPLACE INTO t3 (id, b, "e f", c) SELECT abs(a), 4, 'c d', 'a' FROM t2 WHERE ((id IS NULL AND k = 0) AND a IN (5, 4, -1)) ORDER BY t2.rowid LIMIT 3
+>~ COMMIT
+>~ INSERT INTO t2 (id, k, d, a) VALUES (7, 4, 2, 1), (5, 1, -1, 3), (2, 6, 5, 3)
+error
+>~ BEGIN
+>~ INSERT INTO t4 (k, a, "e f") VALUES (0, 'b', 2), (6, 'A', 4) RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 0 | 1 | -1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 3 | -1 | 1
+2 | 2 | 0 | -1 | 1
+3 | 3 | NULL | 2 | 6
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t4 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SAVEPOINT S3
+>~ INSERT OR IGNORE INTO t3 (b, "e f", c) VALUES (0, 'c d', ''), (-1, 'b', 'ab')
+>~ ROLLBACK TO S3
+>~ INSERT INTO t4 (k, a, "e f") VALUES (3, NULL, 0), (3, 'c d', 4)
+error
+>~ DELETE FROM t1 NOT INDEXED
+>~ CREATE TRIGGER g5 AFTER UPDATE OF c ON t3 BEGIN INSERT INTO log VALUES ('AU ' || quote(NEW.id) || ',' || quote(OLD."e f")); DELETE FROM t1 WHERE d IN (4, 0, 4); END
+>~ SELECT * FROM t4
+>~ INSERT OR IGNORE INTO t4 (k, a, "e f") VALUES (5, 'B', 0)
+error
+>~ UPDATE t4 NOT INDEXED SET a = a || 'x', "e f" = -1 WHERE k IN (5, 2, 0)
+>~ INSERT INTO t3 (b, "e f", c) VALUES (2, NULL, 'c d'), (4, 'c d', 'a'), (3, 'B', 'ab')
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 3 | -1 | 1
+2 | 2 | 0 | -1 | 1
+3 | 3 | NULL | 2 | 6
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | 2 | NULL | 'c d'
+2 | 2 | 4 | 'c d' | 'a'
+3 | 3 | 3 | 'B' | 'ab'
+> SELECT rowid, * FROM t4 ORDER BY rowid
+>~ SELECT * FROM log
+>~ CREATE TABLE t6 (id INTEGER PRIMARY KEY AUTOINCREMENT, c INT CHECK (c < 9) REFERENCES t3 ON UPDATE RESTRICT NOT DEFERRABLE, b INT REFERENCES t6 ON DELETE SET NULL ON UPDATE RESTRICT DEFERRABLE)
+>~ SELECT * FROM t1 WHERE k <= 2
+>~ INSERT OR IGNORE INTO t6 (id, b) VALUES (9, 3), (6, NULL), (2, -1)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 3 | -1 | 1
+2 | 2 | 0 | -1 | 1
+3 | 3 | NULL | 2 | 6
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | 2 | NULL | 'c d'
+2 | 2 | 4 | 'c d' | 'a'
+3 | 3 | 3 | 'B' | 'ab'
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT INTO t2 (id, k, a) VALUES (8, -1, 0), (NULL, 3, NULL) RETURNING *
+8 | -1 | NULL | 0
+9 | 3 | NULL | NULL
+>~ COMMIT
+> INSERT INTO t4 (k, a, "e f") SELECT -1, NULL, id FROM t6 WHERE c <> 5 ORDER BY t6.rowid LIMIT 4
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 3 | -1 | 1
+2 | 2 | 0 | -1 | 1
+3 | 3 | NULL | 2 | 6
+8 | 8 | -1 | NULL | 0
+9 | 9 | 3 | NULL | NULL
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | 2 | NULL | 'c d'
+2 | 2 | 4 | 'c d' | 'a'
+3 | 3 | 3 | 'B' | 'ab'
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 3 | -1 | 1
+2 | 2 | 0 | -1 | 1
+3 | 3 | NULL | 2 | 6
+8 | 8 | -1 | NULL | 0
+9 | 9 | 3 | NULL | NULL
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | 2 | NULL | 'c d'
+2 | 2 | 4 | 'c d' | 'a'
+3 | 3 | 3 | 'B' | 'ab'
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (d TEXT COLLATE NOCASE NOT NULL, k INT UNIQUE CHECK (k < 9) NOT NULL, PRIMARY KEY (d, k))
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY AUTOINCREMENT, c TEXT)
+>~ INSERT INTO t2 (id, c) SELECT abs(k), 'ab' FROM t1 WHERE k = 0 ORDER BY t1.rowid LIMIT 2 RETURNING *
+>~ INSERT INTO t2 (id, c) VALUES (NULL, 'B') ON CONFLICT DO NOTHING
+>~ DELETE FROM t2 NOT INDEXED WHERE c >= 'a'
+>~ DELETE FROM t2 NOT INDEXED WHERE id IN (2, 0, 2) RETURNING *
+>~ UPDATE OR IGNORE t2 NOT INDEXED SET c = upper(c) WHERE id <> NULL
+>~ ALTER TABLE t1 RENAME COLUMN k TO c3
+>~ UPDATE t1 NOT INDEXED SET d = 'a' WHERE c3 < NULL
+>~ SELECT x.*, y.* FROM t1 x RIGHT JOIN t2 y ON x.d = y.c WHERE x.c3 IS NOT NULL
+>~ INSERT OR REPLACE INTO t2 (id, c) VALUES (NULL, 'ab'), (9, 'b'), (4, 'ab')
+>~ INSERT INTO t2 (c) VALUES ('a')
+>~ INSERT INTO t2 (id, c) VALUES (2, '') ON CONFLICT DO NOTHING
+> INSERT INTO t2 (id, c) SELECT 4, lower(c) FROM t2 WHERE id < NULL ORDER BY t2.rowid LIMIT 4
+>~ INSERT OR REPLACE INTO t1 (d, c3) VALUES ('b', 5), ('a', 3)
+>~ BEGIN
+> INSERT INTO t1 (d, c3) SELECT substr(c, 1, 2), -id FROM t2 WHERE c IS NOT NULL ORDER BY t2.rowid LIMIT 4
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'b' | 5
+2 | 'a' | 3
+3 | 'B' | -1
+4 | 'ab' | -2
+5 | 'ab' | -4
+6 | 'b' | -9
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'B'
+2 | 2 | 'ab'
+4 | 4 | 'ab'
+9 | 9 | 'b'
+10 | 10 | 'a'
+>~ SELECT * FROM log
+>~ INSERT INTO t2 (id, c) VALUES (9, 'B') RETURNING *
+error
+>~ INSERT INTO t2 (c) VALUES ('c d'), ('ab')
+>~ INSERT INTO t1 (c3) VALUES (NULL), (3), (2)
+error
+>~ UPDATE OR IGNORE t1 NOT INDEXED SET d = d || 'x', c3 = coalesce(c3, 3) WHERE d < 'c d'
+>~ SELECT * FROM t2
+1 | 'B'
+10 | 'a'
+11 | 'c d'
+12 | 'ab'
+2 | 'ab'
+4 | 'ab'
+9 | 'b'
+>~ INSERT OR REPLACE INTO t2 (c) VALUES ('B'), ('A'), ('B')
+>~ UPDATE OR REPLACE t1 NOT INDEXED SET d = NULL WHERE d <> NULL RETURNING *
+> INSERT INTO t2 (id, c) SELECT coalesce(id, 3), substr(c, 1, 2) FROM t2 WHERE c > 'b' ORDER BY t2.rowid LIMIT 3
+error
+>~ INSERT INTO t1 (d) VALUES ('A'), ('a'), ('b')
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'bx' | 5
+2 | 'ax' | 3
+3 | 'Bx' | -1
+4 | 'abx' | -2
+5 | 'abx' | -4
+6 | 'bx' | -9
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'B'
+2 | 2 | 'ab'
+4 | 4 | 'ab'
+9 | 9 | 'b'
+10 | 10 | 'a'
+11 | 11 | 'c d'
+12 | 12 | 'ab'
+13 | 13 | 'B'
+14 | 14 | 'A'
+15 | 15 | 'B'
+>~ SELECT * FROM log
+>~ SAVEPOINT s1
+>~ DELETE FROM t1 NOT INDEXED
+>~ SAVEPOINT s2
+>~ RELEASE s2
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'B'
+2 | 2 | 'ab'
+4 | 4 | 'ab'
+9 | 9 | 'b'
+10 | 10 | 'a'
+11 | 11 | 'c d'
+12 | 12 | 'ab'
+13 | 13 | 'B'
+14 | 14 | 'A'
+15 | 15 | 'B'
+>~ SELECT * FROM log
+>~ ALTER TABLE t2 RENAME TO t4
+> INSERT INTO t1 (d, c3) SELECT substr(c, 1, 2), 6 FROM t4 WHERE c IS NULL ORDER BY t4.rowid LIMIT 4
+>~ INSERT INTO t1 (d, c3) VALUES ('b', NULL), ('c d', 3) RETURNING *
+error
+> INSERT INTO t1 (d, c3) SELECT d, 4 FROM t1 WHERE d = 'ab' ORDER BY t1.rowid LIMIT 3
+>~ SAVEPOINT S3
+>~ ROLLBACK
+>~ INSERT INTO t1 (d, c3) VALUES ('A', NULL) RETURNING *
+error
+>~ SELECT * FROM t2 WHERE (id IN (-1, 1, 2) OR (id IS NOT NULL AND id IN (-1, 6, 2)))
+1 | 'B'
+2 | 'ab'
+>~ INSERT OR IGNORE INTO t1 (d, c3) VALUES (NULL, 1) RETURNING *
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'b' | 5
+2 | 'a' | 3
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'B'
+2 | 2 | 'ab'
+4 | 4 | 'ab'
+9 | 9 | 'b'
+10 | 10 | 'a'
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'b' | 5
+2 | 'a' | 3
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'B'
+2 | 2 | 'ab'
+4 | 4 | 'ab'
+9 | 9 | 'b'
+10 | 10 | 'a'
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY AUTOINCREMENT, c TEXT, k INT REFERENCES t1 DEFERRABLE)
+>~ CREATE TABLE t2 (c TEXT)
+>~ INSERT INTO t2 (c) VALUES (NULL) ON CONFLICT DO UPDATE SET c = excluded.c
+>~ DELETE FROM t1 NOT INDEXED WHERE (id IN (2, -1, 4) AND id IS NULL) RETURNING *
+>~ SELECT * FROM t1
+>~ DELETE FROM t2 NOT INDEXED
+>~ SAVEPOINT s0
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM t2 WHERE c LIKE 'a%'
+>~ INSERT INTO t1 (c, k) VALUES ('', NULL), ('b', NULL), ('a', 1)
+>~ SAVEPOINT S3
+>~ COMMIT
+> INSERT OR IGNORE INTO t1 (c, k) SELECT c || 'x', 6 FROM t1 ORDER BY t1.rowid LIMIT 2
+error
+>~ INSERT OR IGNORE INTO t2 (c) VALUES ('') RETURNING *
+''
+>~ SAVEPOINT s0
+>~ INSERT OR IGNORE INTO t1 (k) VALUES (-1) RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | '' | NULL
+2 | 2 | 'b' | NULL
+3 | 3 | 'a' | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | ''
+>~ SELECT * FROM log
+>~ UPDATE t1 NOT INDEXED SET c = 'ab', k = -id WHERE (id IS NOT NULL AND id <> 4)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | '' | NULL
+2 | 2 | 'b' | NULL
+3 | 3 | 'a' | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | ''
+>~ SELECT * FROM log
+>~ ALTER TABLE t2 RENAME TO t3
+>~ DELETE FROM t1 NOT INDEXED WHERE c = 'c d' RETURNING *
+>~ UPDATE t1 NOT INDEXED SET k = -id RETURNING *
+error
+>~ INSERT INTO t3 (c) VALUES ('a'), ('c d') ON CONFLICT DO NOTHING
+>~ ROLLBACK TO s0
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | '' | NULL
+2 | 2 | 'b' | NULL
+3 | 3 | 'a' | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | ''
+>~ SELECT * FROM log
+> INSERT INTO t2 (c) SELECT c FROM t2 ORDER BY t2.rowid LIMIT 3
+>~ CREATE UNIQUE INDEX i4 ON t2 (c) WHERE c IS NOT NULL
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | '' | NULL
+2 | 2 | 'b' | NULL
+3 | 3 | 'a' | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | ''
+2 | ''
+>~ SELECT * FROM log
+> SELECT rowid, id FROM t1 WHERE id IS NULL ORDER BY id, rowid LIMIT 1
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | '' | NULL
+2 | 2 | 'b' | NULL
+3 | 3 | 'a' | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | ''
+2 | ''
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | '' | NULL
+2 | 2 | 'b' | NULL
+3 | 3 | 'a' | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | ''
+2 | ''
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY AUTOINCREMENT, c TEXT UNIQUE DEFAULT 'A', d TEXT)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT COLLATE NOCASE)
+>~ UPDATE t2 NOT INDEXED SET b = b WHERE id IS NOT NULL
+>~ INSERT INTO t2 (id, b) VALUES (6, '')
+>~ SELECT * FROM t1 WHERE d IS NOT NULL
+>~ DELETE FROM t1 NOT INDEXED
+>~ SELECT * FROM t1 WHERE id >= NULL
+>~ UPDATE t1 NOT INDEXED SET c = d RETURNING *
+>~ DELETE FROM t1 NOT INDEXED WHERE id = 5 RETURNING *
+>~ BEGIN
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+6 | 6 | ''
+>~ SELECT * FROM log
+>~ INSERT INTO t2 (id, b) VALUES (3, 'A')
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+3 | 3 | 'A'
+6 | 6 | ''
+>~ SELECT * FROM log
+>~ CREATE TRIGGER g3 BEFORE INSERT ON t1 BEGIN INSERT INTO log VALUES ('BI ' || quote(NEW.c)); END
+>~ ALTER TABLE t2 DROP COLUMN id
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+3 | 3 | 'A'
+6 | 6 | ''
+>~ SELECT * FROM log
+>~ UPDATE t1 NOT INDEXED SET c = 'A'
+>~ COMMIT
+>~ SELECT x.*, y.* FROM t1 x FULL JOIN t1 y ON x.c = y.c WHERE (x.id = 5 AND x.id IS NULL)
+>~ SELECT * FROM t1 WHERE id IS NOT NULL
+>~ CREATE TABLE t4 (id INTEGER PRIMARY KEY, "e f" TEXT, k INT REFERENCES t4 (id) ON DELETE SET NULL, g INT AS (coalesce(length("e f"), 0) + 1) VIRTUAL)
+>~ SELECT * FROM t2 WHERE b LIKE '%b%'
+>~ UPDATE t1 NOT INDEXED SET d = c || 'x' WHERE c IN ('', 'ab', 'c d')
+>~ INSERT INTO t4 (id, "e f", k) VALUES (NULL, NULL, 3) RETURNING *
+error
+>~ INSERT INTO t1 (c, d) VALUES ('B', 'c d'), ('', 'A'), (NULL, 'b')
+>~ UPDATE t1 NOT INDEXED SET c = d || 'x', d = 'c d' WHERE id <> -1 RETURNING *
+1 | 'c dx' | 'c d'
+2 | 'Ax' | 'c d'
+3 | 'bx' | 'c d'
+>~ SELECT x.*, y.* FROM t1 x JOIN t1 y ON x.d = y.c WHERE x.c <= 'b'
+>~ SELECT x.*, y.* FROM t2 x FULL JOIN t2 y ON x.id = y.id
+3 | 'A' | 3 | 'A'
+6 | '' | 6 | ''
+>~ SELECT * FROM t4 WHERE "e f" = 'A' COLLATE NOCASE
+>~ BEGIN
+>~ INSERT INTO t4 (id, "e f", k) VALUES (NULL, 'A', -1) ON CONFLICT DO NOTHING
+error
+>~ INSERT OR IGNORE INTO t4 ("e f", k) VALUES ('b', 2)
+error
+>~ ALTER TABLE t4 ADD COLUMN n5 REAL DEFAULT 1.5
+>~ COMMIT
+>~ INSERT OR REPLACE INTO t2 (id, b) VALUES (NULL, ''), (9, NULL)
+>~ INSERT OR IGNORE INTO t4 (id, k, n5) VALUES (4, 6, 1.5), (6, 4, 0.5), (5, NULL, 4.0)
+>~ INSERT OR REPLACE INTO t1 (c, d) VALUES (NULL, 'ab'), ('ab', '')
+>~ UPDATE t2 NOT INDEXED SET b = b || 'x' WHERE b IS NULL
+>~ BEGIN
+>~ PRAGMA defer_foreign_keys = on
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 'c dx' | 'c d'
+2 | 2 | 'Ax' | 'c d'
+3 | 3 | 'bx' | 'c d'
+4 | 4 | NULL | 'ab'
+5 | 5 | 'ab' | ''
+> SELECT rowid, * FROM t2 ORDER BY rowid
+3 | 3 | 'A'
+6 | 6 | ''
+7 | 7 | ''
+9 | 9 | NULL
+> SELECT rowid, * FROM t4 ORDER BY rowid
+4 | 4 | NULL | 6 | 1 | 1.5
+5 | 5 | NULL | NULL | 1 | 4.0
+6 | 6 | NULL | 4 | 1 | 0.5
+>~ SELECT * FROM log
+'BI '''
+'BI 'B''
+'BI 'ab''
+'BI NULL'
+'BI NULL'
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 'c dx' | 'c d'
+2 | 2 | 'Ax' | 'c d'
+3 | 3 | 'bx' | 'c d'
+4 | 4 | NULL | 'ab'
+5 | 5 | 'ab' | ''
+> SELECT rowid, * FROM t2 ORDER BY rowid
+3 | 3 | 'A'
+6 | 6 | ''
+7 | 7 | ''
+9 | 9 | NULL
+> SELECT rowid, * FROM t4 ORDER BY rowid
+4 | 4 | NULL | 6 | 1 | 1.5
+5 | 5 | NULL | NULL | 1 | 4.0
+6 | 6 | NULL | 4 | 1 | 0.5
+>~ SELECT * FROM log
+'BI '''
+'BI 'B''
+'BI 'ab''
+'BI NULL'
+'BI NULL'
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE "t 1" (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT DEFAULT 'ab')
+>~ CREATE TABLE t2 (b INT NOT NULL DEFAULT 1 CHECK (b < 9), d TEXT NOT NULL DEFAULT 'd', PRIMARY KEY (b, d))
+>~ UPDATE t2 NOT INDEXED SET d = d, b = coalesce(b, 3) WHERE d IN ('b', NULL, 'B')
+>~ BEGIN
+> SELECT rowid, d FROM t2 WHERE b <> 0 ORDER BY d, rowid LIMIT 3
+>~ COMMIT
+>~ BEGIN
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ UPDATE "t 1" NOT INDEXED SET a = upper(a) WHERE id <= 6
+>~ INSERT INTO t2 (d) VALUES ('A') ON CONFLICT DO NOTHING RETURNING *
+1 | 'A'
+>~ COMMIT
+>~ UPDATE "t 1" NOT INDEXED SET a = substr(a, 1, 2) WHERE id = 6 RETURNING *
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'A'
+>~ SELECT * FROM log
+>~ ALTER TABLE t2 DROP COLUMN d
+error
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'A'
+>~ SELECT * FROM log
+>~ CREATE INDEX i3 ON t2 (d COLLATE NOCASE) WHERE b IS NOT NULL
+>~ INSERT INTO "t 1" (id, a) VALUES (6, ''), (3, 'b')
+>~ SELECT * FROM "t 1" WHERE id = -1
+>~ ALTER TABLE "t 1" RENAME COLUMN id TO c4
+>~ INSERT INTO t2 (b, d) VALUES (3, 'b'), (NULL, 'B') ON CONFLICT DO NOTHING
+error
+>~ UPDATE OR IGNORE "t 1" NOT INDEXED SET a = a WHERE c4 IS NOT NULL
+>~ UPDATE t2 NOT INDEXED SET d = d || 'x' WHERE b IS NOT NULL
+>~ BEGIN
+>~ COMMIT
+>~ SELECT * FROM t2 WHERE b <= -1
+>~ BEGIN
+>~ SAVEPOINT s1
+> SELECT rowid, d FROM t2 WHERE d < 'b' ORDER BY d, rowid LIMIT 1
+1 | 'Ax'
+>~ INSERT OR IGNORE INTO t2 (b) VALUES (1), (2) RETURNING *
+1 | 'd'
+2 | 'd'
+>~ INSERT INTO t2 (b, d) VALUES (0, 'a'), (4, 'B'), (4, 'B')
+error
+>~ INSERT OR REPLACE INTO "t 1" (c4, a) VALUES (6, 'c d'), (2, 'A')
+>~ DELETE FROM t2 NOT INDEXED WHERE b IS NOT NULL
+>~ UPDATE t2 NOT INDEXED SET d = d || 'x', b = b
+>~ CREATE TRIGGER g5 AFTER DELETE ON t2 BEGIN INSERT INTO log VALUES ('AD ' || quote(OLD.d)); END
+>~ RELEASE s1
+> INSERT INTO "t 1" (a) SELECT substr(a, 1, 2) FROM "t 1" WHERE a IS NOT NULL ORDER BY "t 1".rowid LIMIT 4
+>~ DELETE FROM t2 NOT INDEXED WHERE (b IS NULL OR b IS NOT NULL) RETURNING *
+>~ COMMIT
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+2 | 2 | 'A'
+3 | 3 | 'b'
+6 | 6 | 'c d'
+7 | 7 | 'A'
+8 | 8 | 'b'
+9 | 9 | 'c '
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+2 | 2 | 'A'
+3 | 3 | 'b'
+6 | 6 | 'c d'
+7 | 7 | 'A'
+8 | 8 | 'b'
+9 | 9 | 'c '
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, c TEXT, a INT)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY AUTOINCREMENT, c TEXT, a INT DEFAULT 0, b INT)
+>~ CREATE TABLE t3 (a TEXT DEFAULT 'B')
+>~ SELECT * FROM t3
+>~ CREATE INDEX i4 ON t2 (b)
+>~ INSERT INTO t1 (a) VALUES (0), (1)
+>~ BEGIN
+>~ CREATE TRIGGER g5 BEFORE INSERT ON t2 BEGIN INSERT INTO log VALUES ('BI ' || quote(NEW.b)); END
+>~ INSERT INTO t2 (c, a, b) VALUES ('ab', 3, 6), ('B', 3, 6) ON CONFLICT DO NOTHING
+>~ DROP INDEX i4
+>~ INSERT OR REPLACE INTO t2 (c, a) VALUES ('B', -1)
+>~ CREATE TABLE t6 (id INTEGER PRIMARY KEY, c TEXT DEFAULT NULL, "e f" REAL, b REAL, a TEXT)
+>~ INSERT INTO t6 (c, "e f", b) VALUES ('a', 2.25, 1.5), ('b', 2.25, -3.5), ('', 4.0, -3.5)
+>~ INSERT INTO t2 (id, c, a, b) VALUES (6, 'b', 3, 0)
+>~ UPDATE t2 NOT INDEXED SET b = 6, a = 4 WHERE (id IN (6, 3, 1) OR c <= '')
+>~ INSERT OR IGNORE INTO t3 (a) VALUES ('c d') RETURNING *
+'c d'
+>~ CREATE VIEW v7 AS SELECT a AS w0 FROM t3 WHERE a = 'c d' COLLATE NOCASE
+>~ UPDATE t1 NOT INDEXED SET id = 2 WHERE id IS NOT NULL
+error
+>~ SAVEPOINT s2
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | NULL | 0
+2 | 2 | NULL | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'ab' | 4 | 6
+2 | 2 | 'B' | 3 | 6
+3 | 3 | 'B' | 4 | 6
+6 | 6 | 'b' | 4 | 6
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 'c d'
+> SELECT rowid, * FROM t6 ORDER BY rowid
+1 | 1 | 'a' | 2.25 | 1.5 | NULL
+2 | 2 | 'b' | 2.25 | -3.5 | NULL
+3 | 3 | '' | 4.0 | -3.5 | NULL
+>~ SELECT * FROM log
+'BI 0'
+'BI 6'
+'BI 6'
+'BI NULL'
+>~ SELECT * FROM v7
+'c d'
+>~ DROP TRIGGER g5
+>~ DELETE FROM t1 NOT INDEXED WHERE c = 'c d'
+>~ CREATE UNIQUE INDEX i8 ON t3 (a DESC)
+>~ DROP INDEX i8
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | NULL | 0
+2 | 2 | NULL | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'ab' | 4 | 6
+2 | 2 | 'B' | 3 | 6
+3 | 3 | 'B' | 4 | 6
+6 | 6 | 'b' | 4 | 6
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 'c d'
+> SELECT rowid, * FROM t6 ORDER BY rowid
+1 | 1 | 'a' | 2.25 | 1.5 | NULL
+2 | 2 | 'b' | 2.25 | -3.5 | NULL
+3 | 3 | '' | 4.0 | -3.5 | NULL
+>~ SELECT * FROM log
+'BI 0'
+'BI 6'
+'BI 6'
+'BI NULL'
+>~ SELECT * FROM v7
+'c d'
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | NULL | 0
+2 | 2 | NULL | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'ab' | 4 | 6
+2 | 2 | 'B' | 3 | 6
+3 | 3 | 'B' | 4 | 6
+6 | 6 | 'b' | 4 | 6
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 'c d'
+> SELECT rowid, * FROM t6 ORDER BY rowid
+1 | 1 | 'a' | 2.25 | 1.5 | NULL
+2 | 2 | 'b' | 2.25 | -3.5 | NULL
+3 | 3 | '' | 4.0 | -3.5 | NULL
+>~ SELECT * FROM log
+'BI 0'
+'BI 6'
+'BI 6'
+'BI NULL'
+>~ SELECT * FROM v7
+'c d'
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, "e f" TEXT DEFAULT NULL)
+>~ CREATE TABLE t2 (k REAL)
+>~ CREATE TABLE t3 (b INT DEFAULT 3 REFERENCES t1 ON DELETE CASCADE ON UPDATE RESTRICT, "e f" TEXT)
+>~ INSERT INTO t2 (k) VALUES (0.5), (1.5), (2.25)
+> SELECT rowid, "e f" FROM t1 WHERE "e f" = 'b' ORDER BY "e f", rowid LIMIT 5
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 0.5
+2 | 1.5
+3 | 2.25
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SAVEPOINT s0
+>~ COMMIT
+>~ INSERT OR IGNORE INTO t2 (k) VALUES (-3.5)
+>~ CREATE VIEW v4 AS SELECT id AS w0, "e f" AS w1 FROM t1 WHERE id > 3
+>~ INSERT INTO t3 (b, "e f") VALUES (NULL, 'b'), (5, NULL), (4, 'c d')
+error
+>~ INSERT OR REPLACE INTO t2 (k) VALUES (-3.5), (1.5), (-3.5)
+>~ UPDATE t2 NOT INDEXED SET k = 2.25 WHERE k <= 0.5
+> INSERT INTO t1 (id) SELECT NULL FROM t2 ORDER BY t2.rowid LIMIT 4
+>~ ALTER TABLE t2 RENAME TO t5
+> INSERT INTO t3 ("e f") SELECT NULL FROM t1 WHERE id = 0 ORDER BY t1.rowid LIMIT 2
+>~ SELECT k, count(*) FROM t5 WHERE k <> 2.25 GROUP BY k
+1.5 | 2
+>~ SELECT x.*, y.* FROM t1 x LEFT JOIN t3 y ON x.id = y.b WHERE (x."e f" <= 'c d' AND x."e f" = 'ab')
+>~ INSERT INTO t5 (k) VALUES (1.5) ON CONFLICT DO UPDATE SET k = excluded.k
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | NULL
+2 | 2 | NULL
+3 | 3 | NULL
+4 | 4 | NULL
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 2.25
+2 | 1.5
+3 | 2.25
+4 | 2.25
+5 | 2.25
+6 | 1.5
+7 | 2.25
+8 | 1.5
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+4 | NULL
+>~ BEGIN
+>~ INSERT INTO t1 (id, "e f") VALUES (5, '')
+>~ INSERT INTO t5 (k) VALUES (-3.5), (-3.5), (1.5)
+> INSERT INTO t5 (k) SELECT 4.0 FROM t3 WHERE b >= -1 ORDER BY t3.rowid LIMIT 1
+>~ COMMIT
+>~ UPDATE OR REPLACE t5 NOT INDEXED SET k = k * 2 WHERE k < 4.0
+>~ UPDATE t3 NOT INDEXED SET "e f" = substr("e f", 1, 2), b = 0 WHERE ("e f" IS NULL AND "e f" IN ('c d', 'A', ''))
+>~ UPDATE t1 NOT INDEXED SET id = 2, "e f" = lower("e f") WHERE id IN (3, -1, 2)
+error
+>~ UPDATE OR REPLACE t5 NOT INDEXED SET k = k WHERE (k <> 4.0 AND k = 2.25)
+>~ UPDATE t1 NOT INDEXED SET id = id + 0 WHERE id > 6 RETURNING *
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | NULL
+2 | 2 | NULL
+3 | 3 | NULL
+4 | 4 | NULL
+5 | 5 | ''
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 4.5
+2 | 3.0
+3 | 4.5
+4 | 4.5
+5 | 4.5
+6 | 3.0
+7 | 4.5
+8 | 3.0
+9 | -7.0
+10 | -7.0
+11 | 3.0
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+4 | NULL
+5 | ''
+>~ UPDATE t1 NOT INDEXED SET "e f" = upper("e f") WHERE (id <> 0 OR ("e f" LIKE '%b%' OR "e f" IN ('', 'c d', 'c d')))
+>~ ALTER TABLE t3 RENAME TO t6
+>~ DELETE FROM t1 NOT INDEXED WHERE id <= 1
+>~ CREATE VIEW "v 7" AS SELECT k AS w0 FROM t5 WHERE k = -3.5
+>~ SELECT * FROM t5 WHERE k IS NOT NULL
+-7.0
+-7.0
+3.0
+3.0
+3.0
+3.0
+4.5
+4.5
+4.5
+4.5
+4.5
+> SELECT rowid, * FROM t1 ORDER BY rowid
+2 | 2 | NULL
+3 | 3 | NULL
+4 | 4 | NULL
+5 | 5 | ''
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 4.5
+2 | 3.0
+3 | 4.5
+4 | 4.5
+5 | 4.5
+6 | 3.0
+7 | 4.5
+8 | 3.0
+9 | -7.0
+10 | -7.0
+11 | 3.0
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+4 | NULL
+5 | ''
+>~ SELECT * FROM "v 7"
+> SELECT rowid, * FROM t1 ORDER BY rowid
+2 | 2 | NULL
+3 | 3 | NULL
+4 | 4 | NULL
+5 | 5 | ''
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 4.5
+2 | 3.0
+3 | 4.5
+4 | 4.5
+5 | 4.5
+6 | 3.0
+7 | 4.5
+8 | 3.0
+9 | -7.0
+10 | -7.0
+11 | 3.0
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+4 | NULL
+5 | ''
+>~ SELECT * FROM "v 7"
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, c TEXT COLLATE NOCASE NOT NULL, "e f" TEXT UNIQUE, d REAL, g INT AS (coalesce(length(c), 0) + 1) VIRTUAL)
+>~ CREATE TABLE "t 2" (id INTEGER PRIMARY KEY, b TEXT, "e f" INT, d TEXT DEFAULT 'a', UNIQUE (d, b))
+>~ CREATE TABLE t3 (k INT UNIQUE NOT NULL, "e f" TEXT NOT NULL, PRIMARY KEY (k, "e f"))
+>~ BEGIN
+> INSERT OR IGNORE INTO t1 (id, "e f") SELECT -g, lower(c) FROM t1 WHERE (g < 3 OR id <> 2) ORDER BY t1.rowid LIMIT 1
+>~ CREATE TABLE t4 (id INTEGER PRIMARY KEY, d INT DEFAULT 1, b TEXT, g INT AS (coalesce(length(d), 0) + 1) STORED)
+>~ COMMIT
+>~ INSERT OR IGNORE INTO "t 2" (b, "e f", d) VALUES ('b', -1, 'b'), ('', 3, 'A')
+>~ INSERT INTO t1 (c, "e f", d) VALUES ('', 'a', 4.0), ('b', 'A', NULL) RETURNING *
+1 | '' | 'a' | 4.0 | 1
+2 | 'b' | 'A' | NULL | 2
+>~ CREATE TABLE t5 (a REAL DEFAULT 0.5 NOT NULL, "e f" INT REFERENCES t1 ON DELETE CASCADE ON UPDATE SET DEFAULT DEFERRABLE INITIALLY DEFERRED NOT NULL, k INT, g INT AS (coalesce(length(a), 0) + 1) STORED, PRIMARY KEY (a, "e f"))
+> INSERT INTO t5 (a) SELECT -3.5 FROM t1 WHERE "e f" IS NOT NULL ORDER BY t1.rowid LIMIT 2
+error
+>~ UPDATE t1 NOT INDEXED SET id = g + -2, d = 0.5 WHERE g = NULL
+>~ INSERT INTO "t 2" (id, b, "e f", d) SELECT -1, lower(c), coalesce(g, 3), substr("e f", 1, 2) FROM t1 WHERE "e f" LIKE 'a%' ORDER BY t1.rowid LIMIT 2 RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | '' | 'a' | 4.0 | 1
+2 | 2 | 'b' | 'A' | NULL | 2
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | 'b' | -1 | 'b'
+2 | 2 | '' | 3 | 'A'
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT INTO "t 2" (b, d) VALUES ('ab', 'B') RETURNING *
+3 | 'ab' | NULL | 'B'
+>~ SELECT * FROM t4 WHERE id = 1
+>~ UPDATE t4 NOT INDEXED SET b = b || 'x', d = NULL WHERE id IN (1, 6, 2) RETURNING *
+>~ UPDATE OR IGNORE t3 NOT INDEXED SET "e f" = 'A', k = coalesce(k, 3) WHERE ("e f" <> 'a' OR "e f" = 'c d')
+>~ SELECT * FROM t1 WHERE ("e f" IS NOT NULL AND d <= -3.5)
+>~ BEGIN
+>~ INSERT OR IGNORE INTO t3 (k, "e f") VALUES (5, 'b'), (0, 'a'), (2, 'c d')
+>~ CREATE TRIGGER g6 BEFORE INSERT ON "t 2" BEGIN INSERT INTO log VALUES ('BI ' || quote(NEW.d)); END
+> SELECT rowid, k FROM t3 WHERE k = -1 ORDER BY k, rowid LIMIT 4
+>~ CREATE UNIQUE INDEX i7 ON t1 (d DESC, "e f")
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | '' | 'a' | 4.0 | 1
+2 | 2 | 'b' | 'A' | NULL | 2
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | 'b' | -1 | 'b'
+2 | 2 | '' | 3 | 'A'
+3 | 3 | 'ab' | NULL | 'B'
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 5 | 'b'
+2 | 0 | 'a'
+3 | 2 | 'c d'
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT INTO t1 (id, c, "e f", d) SELECT 5, upper(d), upper(d), 4.0 FROM "t 2" WHERE d IN ('b', 'ab', 'c d') ORDER BY "t 2".rowid LIMIT 3 RETURNING *
+5 | 'B' | 'B' | 4.0 | 2
+>~ CREATE UNIQUE INDEX i8 ON t5 (g + 1, k + 1)
+> INSERT INTO t5 (a, "e f") SELECT 0.5, k FROM t3 WHERE "e f" < 'a' ORDER BY t3.rowid LIMIT 2
+>~ CREATE TABLE t9 (d INT NOT NULL, "e f" REAL DEFAULT 2.25 NOT NULL, PRIMARY KEY (d, "e f"))
+>~ INSERT INTO t4 (id, d, b) VALUES (7, 5, 'b') RETURNING *
+7 | 5 | 'b' | 2
+>~ COMMIT
+>~ SELECT * FROM t1 WHERE "e f" <> 'A'
+1 | '' | 'a' | 4.0 | 1
+5 | 'B' | 'B' | 4.0 | 2
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | '' | 'a' | 4.0 | 1
+2 | 2 | 'b' | 'A' | NULL | 2
+5 | 5 | 'B' | 'B' | 4.0 | 2
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | 'b' | -1 | 'b'
+2 | 2 | '' | 3 | 'A'
+3 | 3 | 'ab' | NULL | 'B'
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 5 | 'b'
+2 | 0 | 'a'
+3 | 2 | 'c d'
+> SELECT rowid, * FROM t4 ORDER BY rowid
+7 | 7 | 5 | 'b' | 2
+> SELECT rowid, * FROM t5 ORDER BY rowid
+> SELECT rowid, * FROM t9 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | '' | 'a' | 4.0 | 1
+2 | 2 | 'b' | 'A' | NULL | 2
+5 | 5 | 'B' | 'B' | 4.0 | 2
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | 'b' | -1 | 'b'
+2 | 2 | '' | 3 | 'A'
+3 | 3 | 'ab' | NULL | 'B'
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 5 | 'b'
+2 | 0 | 'a'
+3 | 2 | 'c d'
+> SELECT rowid, * FROM t4 ORDER BY rowid
+7 | 7 | 5 | 'b' | 2
+> SELECT rowid, * FROM t5 ORDER BY rowid
+> SELECT rowid, * FROM t9 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | '' | 'a' | 4.0 | 1
+2 | 2 | 'b' | 'A' | NULL | 2
+5 | 5 | 'B' | 'B' | 4.0 | 2
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | 'b' | -1 | 'b'
+2 | 2 | '' | 3 | 'A'
+3 | 3 | 'ab' | NULL | 'B'
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 5 | 'b'
+2 | 0 | 'a'
+3 | 2 | 'c d'
+> SELECT rowid, * FROM t4 ORDER BY rowid
+7 | 7 | 5 | 'b' | 2
+> SELECT rowid, * FROM t5 ORDER BY rowid
+> SELECT rowid, * FROM t9 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY AUTOINCREMENT, k INT NOT NULL, g INT AS (coalesce(length(k), 0) + 1) STORED)
+>~ CREATE TABLE t2 (k REAL NOT NULL, b TEXT NOT NULL, "e f" INT, PRIMARY KEY (k, b), UNIQUE ("e f", k))
+>~ CREATE TABLE t3 (d INT DEFAULT 6 REFERENCES t1 ON DELETE RESTRICT ON UPDATE SET DEFAULT NOT NULL, c REAL UNIQUE NOT NULL, PRIMARY KEY (d, c), UNIQUE (c, d))
+>~ CREATE UNIQUE INDEX i4 ON t2 ("e f")
+>~ INSERT INTO t3 (d, c) VALUES (5, 2.25) ON CONFLICT DO NOTHING
+error
+> SELECT rowid, g FROM t1 WHERE g = -1 ORDER BY g, rowid LIMIT 3
+>~ BEGIN
+>~ CREATE VIEW v5 AS SELECT k AS w0, id AS w1 FROM t1 WHERE id = 4
+>~ CREATE INDEX i6 ON t2 (k DESC, b COLLATE NOCASE)
+>~ COMMIT
+>~ SAVEPOINT s0
+>~ CREATE TRIGGER g7 BEFORE DELETE ON t3 BEGIN INSERT INTO log VALUES ('BD ' || quote(OLD.c)); END
+>~ CREATE UNIQUE INDEX i8 ON t2 (b)
+> INSERT OR IGNORE INTO t1 (id, k) SELECT coalesce(d, 3), d + 1 FROM t3 WHERE (d < 4 AND d IN (2, 3, 6)) ORDER BY t3.rowid LIMIT 2
+>~ INSERT OR IGNORE INTO t1 (id) VALUES (NULL), (2), (NULL)
+>~ ROLLBACK TO s0
+>~ INSERT INTO t3 (d, c) VALUES (0, 2.25)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v5
+>~ INSERT INTO t2 (k, b, "e f") VALUES (4.0, 'c d', -1) ON CONFLICT DO NOTHING RETURNING *
+4.0 | 'c d' | -1
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 4.0 | 'c d' | -1
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v5
+>~ UPDATE t1 NOT INDEXED SET k = abs(id) WHERE (k <= 1 AND k = 4)
+> INSERT OR REPLACE INTO t3 (c) SELECT k FROM t2 WHERE k > 2.25 ORDER BY t2.rowid LIMIT 2
+error
+>~ INSERT OR IGNORE INTO t2 (k, "e f") SELECT -3.5, NULL FROM t1 WHERE (k IN (2, 1, 2) OR k = 1) ORDER BY t1.rowid LIMIT 3 RETURNING *
+>~ CREATE VIEW v9 AS SELECT g AS w0, id AS w1 FROM t1 WHERE g = 5
+>~ ROLLBACK TO s0
+>~ CREATE TABLE t10 (id INTEGER PRIMARY KEY, d INT REFERENCES t1 (id) ON DELETE SET NULL)
+>~ UPDATE t3 NOT INDEXED SET d = d + -1 WHERE c IN (0.5, 0.5, 4.0)
+>~ CREATE TRIGGER g11 AFTER DELETE ON t2 WHEN OLD.b >= 'ab' BEGIN INSERT INTO log VALUES ('AD ' || quote(OLD.k)); END
+> INSERT OR REPLACE INTO t10 (id) SELECT 1 FROM t1 WHERE k <= -1 ORDER BY t1.rowid LIMIT 1
+>~ INSERT OR IGNORE INTO t1 (id, k) VALUES (5, 6), (7, 6)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+5 | 5 | 6 | 2
+7 | 7 | 6 | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t10 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v5
+>~ SELECT * FROM t3 WHERE c IN (1.5, 1.5, 2.25)
+>~ UPDATE t3 NOT INDEXED SET c = c
+> SELECT rowid, * FROM t1 ORDER BY rowid
+5 | 5 | 6 | 2
+7 | 7 | 6 | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t10 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v5
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+5 | 5 | 6 | 2
+7 | 7 | 6 | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t10 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v5
+> SELECT rowid, * FROM t1 ORDER BY rowid
+5 | 5 | 6 | 2
+7 | 7 | 6 | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t10 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v5
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY AUTOINCREMENT, d INT UNIQUE DEFAULT 6, "e f" INT NOT NULL REFERENCES t1 (id) ON DELETE SET DEFAULT ON UPDATE NO ACTION, a TEXT)
+>~ CREATE TABLE t2 (d TEXT UNIQUE, "e f" INT REFERENCES t1 ON UPDATE SET NULL, k INT NOT NULL)
+>~ CREATE TABLE t3 (k INT, c INT UNIQUE DEFAULT -1 REFERENCES t1 (id), a TEXT, d INT UNIQUE DEFAULT NULL, UNIQUE (d, k))
+>~ CREATE INDEX i4 ON t3 (c + 1)
+>~ SELECT x.*, y.* FROM t2 x JOIN t1 y ON x.k = y.id WHERE x.k <= NULL
+>~ INSERT OR REPLACE INTO t1 (d, "e f") VALUES (2, -1), (0, 0)
+error
+>~ DELETE FROM t3 NOT INDEXED WHERE k <= -1
+>~ BEGIN
+>~ INSERT OR IGNORE INTO t3 (k, c, a, d) VALUES (6, -1, 'B', 6), (5, NULL, 'a', 4), (4, 3, NULL, 3)
+error
+>~ CREATE TABLE t5 (id INTEGER PRIMARY KEY AUTOINCREMENT, "e f" TEXT, a TEXT)
+>~ UPDATE t5 NOT INDEXED SET a = lower("e f") WHERE id > 2
+>~ INSERT OR REPLACE INTO t3 (k, c, a) VALUES (5, 5, ''), (6, 3, 'ab')
+error
+>~ DELETE FROM t3 NOT INDEXED WHERE a = 'c d' COLLATE NOCASE
+>~ INSERT INTO t3 (k, c, a, d) VALUES (-1, NULL, '', 5), (3, 4, 'B', 2) RETURNING *
+error
+>~ SELECT * FROM t3 WHERE a = 'ab' COLLATE NOCASE
+>~ COMMIT
+>~ DELETE FROM t2 NOT INDEXED WHERE k IN (6, 5, 0)
+>~ DELETE FROM t1 NOT INDEXED RETURNING *
+>~ INSERT OR IGNORE INTO t1 (id, d, "e f", a) VALUES (NULL, 2, 0, 'ab'), (9, 4, 5, 'B') RETURNING *
+error
+>~ INSERT INTO t5 (a) VALUES ('b') RETURNING *
+1 | NULL | 'b'
+>~ CREATE TRIGGER g6 BEFORE UPDATE ON t2 BEGIN INSERT INTO log VALUES ('BU ' || quote(NEW.k) || ',' || quote(OLD.k)); END
+>~ DELETE FROM t1 NOT INDEXED WHERE d > 3
+>~ UPDATE OR IGNORE t1 NOT INDEXED SET a = a, "e f" = NULL WHERE d IN (2, -1, 3)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | NULL | 'b'
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | NULL | 'b'
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY AUTOINCREMENT, b INT, d TEXT COLLATE NOCASE)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY AUTOINCREMENT, a REAL, k TEXT)
+>~ CREATE TABLE t3 (id INTEGER PRIMARY KEY, a INT REFERENCES t2 (id) ON DELETE RESTRICT ON UPDATE RESTRICT NOT DEFERRABLE)
+>~ UPDATE t1 NOT INDEXED SET d = 'B' WHERE d IS NULL
+>~ INSERT INTO t3 (a) VALUES (NULL) RETURNING *
+1 | NULL
+>~ DELETE FROM t1 NOT INDEXED WHERE (d LIKE '%b%' OR b = 6) RETURNING *
+> INSERT INTO t3 (id, a) SELECT NULL, 4 FROM t1 WHERE id = 5 ORDER BY t1.rowid LIMIT 1
+>~ BEGIN
+>~ INSERT INTO t2 (a, k) VALUES (0.5, '')
+>~ UPDATE t1 NOT INDEXED SET b = abs(id), d = 'A' WHERE (id = 5 AND b IS NOT NULL)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 0.5 | ''
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | NULL
+>~ SELECT * FROM log
+>~ INSERT OR IGNORE INTO t1 (b, d) SELECT b + 1, d || 'x' FROM t1 WHERE (b >= 6 AND id = 1) ORDER BY t1.rowid LIMIT 2 RETURNING *
+>~ INSERT OR REPLACE INTO t2 (id, a, k) VALUES (5, 2.25, 'c d'), (6, 1.5, NULL) RETURNING *
+5 | 2.25 | 'c d'
+6 | 1.5 | NULL
+>~ SELECT * FROM t2 WHERE k LIKE '%b%'
+>~ COMMIT
+>~ BEGIN
+>~ UPDATE t1 NOT INDEXED SET d = 'B', b = id + 1 WHERE d IN ('ab', 'B', 'B')
+>~ CREATE INDEX "i 4" ON t1 (b DESC)
+>~ INSERT OR IGNORE INTO t3 (a) VALUES (NULL), (2), (4)
+error
+>~ INSERT OR IGNORE INTO t1 (id, b, d) VALUES (5, 1, ''), (NULL, 3, 'B') RETURNING *
+5 | 1 | ''
+6 | 3 | 'B'
+> SELECT rowid, * FROM t1 ORDER BY rowid
+5 | 5 | 1 | ''
+6 | 6 | 3 | 'B'
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 0.5 | ''
+5 | 5 | 2.25 | 'c d'
+6 | 6 | 1.5 | NULL
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | NULL
+>~ SELECT * FROM log
+>~ INSERT OR REPLACE INTO t2 (id, a, k) VALUES (NULL, NULL, '')
+>~ INSERT INTO t3 (a) VALUES (0)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+5 | 5 | 1 | ''
+6 | 6 | 3 | 'B'
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 0.5 | ''
+5 | 5 | 2.25 | 'c d'
+6 | 6 | 1.5 | NULL
+7 | 7 | NULL | ''
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | NULL
+>~ SELECT * FROM log
+>~ SELECT * FROM t2
+1 | 0.5 | ''
+5 | 2.25 | 'c d'
+6 | 1.5 | NULL
+7 | NULL | ''
+>~ CREATE TRIGGER g5 BEFORE UPDATE ON t3 BEGIN INSERT INTO log VALUES ('BU ' || quote(NEW.a) || ',' || quote(OLD.id)); END
+>~ UPDATE OR IGNORE t2 NOT INDEXED SET k = lower(k), a = a WHERE k = 'A'
+>~ SAVEPOINT s1
+>~ INSERT OR REPLACE INTO t3 (id, a) VALUES (5, 0)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+5 | 5 | 1 | ''
+6 | 6 | 3 | 'B'
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 0.5 | ''
+5 | 5 | 2.25 | 'c d'
+6 | 6 | 1.5 | NULL
+7 | 7 | NULL | ''
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | NULL
+>~ SELECT * FROM log
+>~ UPDATE OR REPLACE t2 NOT INDEXED SET k = substr(k, 1, 2) WHERE (a <= 4.0 OR k IN ('c d', 'a', 'b'))
+>~ CREATE TRIGGER g6 AFTER DELETE ON t3 BEGIN INSERT INTO log VALUES ('AD ' || quote(OLD.a)); END
+>~ INSERT INTO t1 (id, b) VALUES (2, -1), (6, 6) ON CONFLICT DO NOTHING
+>~ INSERT INTO t3 (a) SELECT a + -1 FROM t3 WHERE id IS NOT NULL ORDER BY t3.rowid LIMIT 1 RETURNING *
+2 | NULL
+>~ DELETE FROM t1 NOT INDEXED WHERE d IS NULL RETURNING *
+2 | -1 | NULL
+>~ UPDATE t1 NOT INDEXED SET d = '', b = id + -1 WHERE id IN (6, 1, 4)
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+5 | 5 | 1 | ''
+6 | 6 | 5 | ''
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 0.5 | ''
+5 | 5 | 2.25 | 'c '
+6 | 6 | 1.5 | NULL
+7 | 7 | NULL | ''
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | NULL
+2 | 2 | NULL
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+5 | 5 | 1 | ''
+6 | 6 | 5 | ''
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 0.5 | ''
+5 | 5 | 2.25 | 'c '
+6 | 6 | 1.5 | NULL
+7 | 7 | NULL | ''
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | NULL
+2 | 2 | NULL
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE t1 (b INT)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY AUTOINCREMENT, "e f" TEXT COLLATE NOCASE, g INT AS (coalesce(length("e f"), 0) + 1) STORED)
+>~ CREATE TABLE t3 (b TEXT)
+>~ SAVEPOINT s0
+>~ ALTER TABLE t2 ADD COLUMN n4 INT NOT NULL DEFAULT 1
+>~ UPDATE OR IGNORE t2 NOT INDEXED SET "e f" = lower("e f") WHERE n4 IN (6, 2, 2)
+>~ SELECT x.*, y.* FROM t2 x JOIN t2 y ON x."e f" = y."e f" WHERE (x.id IN (2, 1, 5) AND x.g IN (4, 1, 4))
+>~ INSERT OR REPLACE INTO t3 (b) VALUES (NULL), ('B')
+>~ INSERT OR IGNORE INTO t3 (b) VALUES (''), ('')
+>~ INSERT INTO t1 (b) VALUES (6), (6), (0)
+>~ SELECT x.*, y.* FROM t2 x FULL JOIN t1 y ON x.g = y.b WHERE x.id IN (4, 2, -1)
+>~ SELECT * FROM t2 WHERE id IS NULL
+>~ SELECT x.*, y.* FROM t3 x JOIN t3 y ON x.b = y.b WHERE x.b <= NULL
+>~ UPDATE t3 NOT INDEXED SET b = ''
+>~ INSERT INTO t2 ("e f") SELECT 'a' FROM t1 WHERE b IS NOT NULL ORDER BY t1.rowid LIMIT 4 RETURNING *
+1 | 'a' | 2 | 1
+2 | 'a' | 2 | 1
+3 | 'a' | 2 | 1
+>~ COMMIT
+> INSERT INTO t1 (b) SELECT 4 FROM t1 WHERE (b < 4 AND b IS NOT NULL) ORDER BY t1.rowid LIMIT 3 ON CONFLICT DO UPDATE SET b = abs(t1.b)
+>~ INSERT INTO t3 (b) VALUES ('A')
+>~ SAVEPOINT s0
+>~ SAVEPOINT s1
+>~ COMMIT
+>~ BEGIN
+>~ SELECT b, count(*) FROM t1 WHERE b IS NOT NULL GROUP BY b
+0 | 1
+4 | 1
+6 | 2
+>~ COMMIT
+>~ BEGIN
+>~ SELECT b, count(*) FROM t1 WHERE b <> 3 GROUP BY b
+0 | 1
+4 | 1
+6 | 2
+>~ DELETE FROM t1 NOT INDEXED WHERE b = 3
+>~ INSERT INTO t2 (id, "e f", n4) VALUES (3, 'a', 2)
+error
+>~ COMMIT
+>~ BEGIN
+>~ COMMIT
+>~ INSERT INTO t2 (id, "e f", n4) SELECT 2, 'c d', b FROM t1 WHERE b = 6 ORDER BY t1.rowid LIMIT 1 RETURNING *
+error
+>~ BEGIN
+> INSERT OR IGNORE INTO t2 ("e f") SELECT 'A' FROM t1 WHERE b IS NULL ORDER BY t1.rowid LIMIT 4
+>~ DROP TABLE t1
+>~ INSERT INTO t3 (b) VALUES ('A') RETURNING *
+'A'
+>~ SELECT x.*, y.* FROM t2 x FULL JOIN t3 y ON x."e f" = y.b WHERE (((x.n4 <= -1 OR x.g >= 6) OR x.g = 2) AND (x.n4 <> 0 OR x.id >= 0))
+1 | 'a' | 2 | 1 | 'A'
+1 | 'a' | 2 | 1 | 'A'
+2 | 'a' | 2 | 1 | 'A'
+2 | 'a' | 2 | 1 | 'A'
+3 | 'a' | 2 | 1 | 'A'
+3 | 'a' | 2 | 1 | 'A'
+>~ COMMIT
+>~ INSERT INTO t3 (b) VALUES (NULL), ('c d'), ('a') RETURNING *
+'a'
+'c d'
+NULL
+>~ DELETE FROM t2 NOT INDEXED WHERE n4 <= NULL RETURNING *
+>~ DELETE FROM t3 NOT INDEXED WHERE b IN ('A', 'ab', 'b')
+>~ SAVEPOINT s0
+>~ CREATE INDEX i5 ON t2 (id, n4 DESC)
+>~ UPDATE t2 NOT INDEXED SET n4 = id WHERE n4 = 2
+> SELECT rowid, g FROM t2 WHERE n4 IN (-1, 1, 6) ORDER BY g, rowid LIMIT 4
+1 | 2
+2 | 2
+3 | 2
+>~ INSERT INTO t2 (id, "e f", n4) VALUES (2, '', -1)
+error
+>~ INSERT INTO t3 (b) VALUES (''), ('A') ON CONFLICT DO NOTHING
+>~ UPDATE t3 NOT INDEXED SET b = 'B' WHERE b > 'a'
+>~ ROLLBACK
+>~ INSERT INTO t3 (b) VALUES ('c d'), (NULL), ('b') RETURNING *
+'b'
+'c d'
+NULL
+>~ DELETE FROM t3 NOT INDEXED
+>~ DELETE FROM t3 NOT INDEXED WHERE b = 'ab' RETURNING *
+>~ SAVEPOINT s0
+>~ CREATE VIEW v6 AS SELECT b AS w0 FROM t3 WHERE b > 'A'
+>~ SAVEPOINT s1
+>~ INSERT OR IGNORE INTO t2 ("e f", n4) VALUES ('A', 6)
+>~ SELECT * FROM t3 WHERE b <> 'a'
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'a' | 2 | 1
+2 | 2 | 'a' | 2 | 1
+3 | 3 | 'a' | 2 | 1
+4 | 4 | 'A' | 2 | 6
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v6
+>~ ALTER TABLE t2 RENAME TO t7
+>~ COMMIT
+> SELECT rowid, * FROM t7 ORDER BY rowid
+1 | 1 | 'a' | 2 | 1
+2 | 2 | 'a' | 2 | 1
+3 | 3 | 'a' | 2 | 1
+4 | 4 | 'A' | 2 | 6
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v6
+> SELECT rowid, * FROM t7 ORDER BY rowid
+1 | 1 | 'a' | 2 | 1
+2 | 2 | 'a' | 2 | 1
+3 | 3 | 'a' | 2 | 1
+4 | 4 | 'A' | 2 | 6
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v6
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, d TEXT DEFAULT 'B')
+>~ CREATE TABLE t2 (k TEXT COLLATE NOCASE UNIQUE NOT NULL DEFAULT 'd', a TEXT COLLATE NOCASE NOT NULL, PRIMARY KEY (k, a))
+>~ DELETE FROM t2 NOT INDEXED WHERE a = 'B'
+>~ INSERT INTO t1 (d) VALUES ('a'), (''), (NULL)
+>~ CREATE UNIQUE INDEX i3 ON t2 (a, k) WHERE a IS NOT NULL
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 'a'
+2 | 2 | ''
+3 | 3 | NULL
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ UPDATE t1 NOT INDEXED SET id = id + -1, d = 'A' RETURNING *
+0 | 'A'
+1 | 'A'
+2 | 'A'
+>~ UPDATE t2 NOT INDEXED SET a = '' WHERE k IS NOT NULL
+>~ CREATE TABLE t4 ("e f" TEXT DEFAULT 'ab', a REAL)
+>~ INSERT OR IGNORE INTO t2 (k, a) VALUES ('b', 'b') RETURNING *
+'b' | 'b'
+>~ UPDATE OR REPLACE t1 NOT INDEXED SET d = upper(d) WHERE id IS NULL RETURNING *
+>~ INSERT INTO t2 (k, a) VALUES ('A', '') RETURNING *
+'A' | ''
+>~ INSERT INTO t1 (id) VALUES (1), (6), (9)
+error
+>~ BEGIN
+>~ SAVEPOINT s1
+>~ SELECT * FROM t1
+0 | 'A'
+1 | 'A'
+2 | 'A'
+>~ SELECT * FROM t2 WHERE lower(a) = 'a'
+>~ DELETE FROM t1 NOT INDEXED WHERE id IS NOT NULL
+>~ INSERT OR IGNORE INTO t4 ("e f") VALUES ('ab')
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 'b' | 'b'
+2 | 'A' | ''
+> SELECT rowid, * FROM t4 ORDER BY rowid
+1 | 'ab' | NULL
+>~ SELECT * FROM log
+>~ SELECT x.*, y.* FROM t1 x JOIN t4 y ON x.d = y.a WHERE x.id IN (NULL, NULL, 4)
+>~ INSERT INTO t4 ("e f", a) VALUES ('c d', 1.5), ('ab', 4.0) ON CONFLICT DO NOTHING
+>~ INSERT OR IGNORE INTO t2 (k, a) VALUES ('B', NULL)
+>~ DELETE FROM t1 NOT INDEXED WHERE d < 'A' RETURNING *
+>~ UPDATE t2 NOT INDEXED SET k = 'b' WHERE a >= 'a' RETURNING *
+'b' | 'b'
+>~ SELECT * FROM t4 WHERE "e f" IN ('c d', '', 'B')
+'c d' | 1.5
+>~ DROP TABLE t4
+>~ ROLLBACK TO s1
+>~ INSERT INTO t4 ("e f", a) VALUES ('B', -3.5)
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+0 | 0 | 'A'
+1 | 1 | 'A'
+2 | 2 | 'A'
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 'b' | 'b'
+2 | 'A' | ''
+> SELECT rowid, * FROM t4 ORDER BY rowid
+1 | 'B' | -3.5
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+0 | 0 | 'A'
+1 | 1 | 'A'
+2 | 2 | 'A'
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 'b' | 'b'
+2 | 'A' | ''
+> SELECT rowid, * FROM t4 ORDER BY rowid
+1 | 'B' | -3.5
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, k INT, "e f" TEXT UNIQUE, c REAL, g INT AS (coalesce(length(k), 0) + 1) STORED)
+>~ CREATE TABLE "t 2" (id INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT, "e f" INT DEFAULT -1, c INT DEFAULT -1 REFERENCES t1 ON DELETE CASCADE ON UPDATE SET DEFAULT DEFERRABLE)
+>~ CREATE TABLE t3 (id INTEGER PRIMARY KEY, a INT)
+>~ INSERT OR IGNORE INTO t3 (a) VALUES (NULL)
+>~ INSERT OR IGNORE INTO "t 2" (b, "e f") VALUES ('B', 5)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | NULL
+>~ SELECT * FROM log
+>~ INSERT OR IGNORE INTO t1 (k, "e f", c) VALUES (-1, 'B', 0.5), (1, 'B', 0.5)
+>~ UPDATE OR REPLACE t3 NOT INDEXED SET id = id + 0 WHERE id IN (-1, -1, 3) RETURNING *
+>~ BEGIN
+>~ ALTER TABLE t3 ADD COLUMN n4 TEXT NOT NULL DEFAULT 'n'
+>~ INSERT OR REPLACE INTO t3 (id, a, n4) VALUES (9, -1, 'B')
+>~ INSERT OR IGNORE INTO "t 2" (b, "e f", c) VALUES ('A', 0, 0), ('ab', 2, 4)
+error
+> INSERT OR REPLACE INTO "t 2" (b, "e f", c) SELECT lower("e f"), 1, k + 1 FROM t1 WHERE id >= 1 ORDER BY t1.rowid LIMIT 3
+error
+>~ SAVEPOINT S3
+>~ DELETE FROM t3 NOT INDEXED WHERE a IS NULL RETURNING *
+1 | NULL | 'n'
+>~ INSERT OR REPLACE INTO t3 (id, a, n4) VALUES (4, 0, 'c d'), (2, 2, 'b')
+>~ ALTER TABLE t3 ADD COLUMN n5 TEXT NOT NULL DEFAULT 'n'
+>~ CREATE INDEX i6 ON t3 (n4)
+>~ INSERT OR IGNORE INTO "t 2" (b, "e f", c) VALUES ('', 1, -1), ('A', 5, 6), ('a', NULL, 1)
+error
+>~ INSERT INTO t3 (a, n4, n5) SELECT -1, "e f" || 'x', "e f" FROM t1 WHERE "e f" IN ('', NULL, 'c d') ORDER BY t1.rowid LIMIT 3 RETURNING *
+>~ CREATE TRIGGER g7 BEFORE UPDATE OF "e f" ON "t 2" BEGIN INSERT INTO log VALUES ('BU ' || quote(NEW.id) || ',' || quote(OLD."e f")); END
+>~ DELETE FROM "t 2" NOT INDEXED WHERE (id <> NULL OR id IN (5, 3, 0))
+>~ SAVEPOINT s2
+>~ INSERT OR IGNORE INTO "t 2" (id, b, "e f", c) SELECT c + 0, 'B', "e f" + -2, "e f" + 1 FROM "t 2" WHERE b >= 'a' ORDER BY "t 2".rowid LIMIT 2 RETURNING *
+>~ ROLLBACK
+>~ CREATE INDEX i8 ON t1 ("e f", k DESC) WHERE g IS NOT NULL
+>~ SELECT a, count(*) FROM t3 WHERE a IN (NULL, 2, 4) GROUP BY a
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | -1 | 'B' | 0.5 | 3
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | NULL
+>~ SELECT * FROM log
+>~ SELECT * FROM "t 2" WHERE "e f" IS NOT NULL
+>~ INSERT INTO "t 2" (b, "e f", c) VALUES ('A', 5, 3) RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | -1 | 'B' | 0.5 | 3
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | NULL
+>~ SELECT * FROM log
+>~ UPDATE "t 2" NOT INDEXED SET c = -"e f", b = upper(b) WHERE c <> NULL
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | -1 | 'B' | 0.5 | 3
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | NULL
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | -1 | 'B' | 0.5 | 3
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | NULL
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, k INT REFERENCES t1 (id) ON UPDATE SET NULL, c INT UNIQUE REFERENCES t1 (id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED, "e f" TEXT DEFAULT 'c d')
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY AUTOINCREMENT, d INT DEFAULT 6 REFERENCES t1 ON UPDATE CASCADE DEFERRABLE, "e f" INT, b INT DEFAULT NULL CHECK (b < 9))
+>~ BEGIN
+>~ UPDATE t1 NOT INDEXED SET k = coalesce(id, 3), c = id WHERE "e f" IS NULL RETURNING *
+>~ UPDATE t2 NOT INDEXED SET "e f" = 5 WHERE (id = NULL OR b = 1)
+> INSERT INTO t2 (id, d, "e f") SELECT coalesce(c, 3), c, c + 1 FROM t1 ORDER BY t1.rowid LIMIT 1
+>~ INSERT OR IGNORE INTO t2 (id, d, "e f", b) VALUES (2, 5, 3, 2), (6, 1, 6, -1) RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ ALTER TABLE t2 ADD COLUMN n3 INT DEFAULT 0
+>~ CREATE TRIGGER g4 BEFORE INSERT ON t1 BEGIN INSERT INTO log VALUES ('BI ' || quote(NEW.k)); END
+>~ DROP TRIGGER g4
+>~ ALTER TABLE t1 RENAME TO "t 5"
+>~ INSERT INTO t2 (id, d, "e f", b, n3) VALUES (NULL, 3, 3, 0, 5), (2, 4, 6, 2, -1), (1, 0, NULL, 3, 6)
+error
+> SELECT rowid, * FROM "t 5" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, n3 FROM t2 ORDER BY n3, rowid LIMIT 3
+>~ CREATE TABLE t6 (k TEXT UNIQUE)
+>~ SAVEPOINT s2
+>~ SELECT d, count(*) FROM t2 WHERE d IS NULL GROUP BY d
+>~ UPDATE t2 NOT INDEXED SET b = -1 WHERE d <> 6
+>~ INSERT INTO t2 (d, "e f", b) VALUES (5, 0, NULL), (4, 5, 1)
+error
+>~ COMMIT
+>~ BEGIN
+>~ CREATE INDEX i7 ON t6 (k)
+>~ INSERT INTO "t 5" (k, c, "e f") SELECT 0, 5, NULL FROM "t 5" WHERE "e f" LIKE 'a%' ORDER BY "t 5".rowid LIMIT 4 RETURNING *
+>~ UPDATE "t 5" NOT INDEXED SET c = k + 2 WHERE ("e f" >= NULL OR c = 2) RETURNING *
+>~ CREATE TRIGGER g8 AFTER UPDATE OF b ON t2 BEGIN INSERT INTO log VALUES ('AU ' || quote(NEW."e f") || ',' || quote(OLD.n3)); END
+>~ SELECT * FROM "t 5" WHERE "e f" IS NULL
+>~ CREATE TRIGGER g9 BEFORE UPDATE OF k ON t6 BEGIN INSERT INTO log VALUES ('BU ' || quote(NEW.k) || ',' || quote(OLD.k)); END
+> SELECT rowid, * FROM "t 5" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT OR IGNORE INTO t2 (d, "e f", b, n3) VALUES (2, 0, 4, 0), (-1, NULL, 5, -1) RETURNING *
+error
+> SELECT rowid, * FROM "t 5" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+>~ UPDATE OR REPLACE t2 NOT INDEXED SET "e f" = "e f" WHERE (n3 IN (2, 1, NULL) AND b IN (4, 1, 1))
+>~ INSERT INTO "t 5" (k, c, "e f") VALUES (0, 3, 'a'), (5, 1, '')
+error
+>~ UPDATE t6 NOT INDEXED SET k = upper(k) WHERE k IS NULL
+>~ COMMIT
+> SELECT rowid, * FROM "t 5" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+> INSERT INTO t6 (k) SELECT substr(k, 1, 2) FROM t6 WHERE k LIKE 'a%' ORDER BY t6.rowid LIMIT 1
+> INSERT INTO t6 (k) SELECT upper(k) FROM t6 WHERE (k < NULL AND k = 'b') ORDER BY t6.rowid LIMIT 2
+>~ UPDATE t2 NOT INDEXED SET n3 = -b
+>~ CREATE INDEX i10 ON t6 (k COLLATE NOCASE)
+>~ CREATE INDEX i11 ON t6 (k DESC)
+> SELECT rowid, * FROM "t 5" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+>~ BEGIN
+>~ SAVEPOINT s2
+> INSERT INTO "t 5" (id, k, "e f") SELECT n3 + 1, NULL, '' FROM t2 WHERE (id < NULL OR d = NULL) ORDER BY t2.rowid LIMIT 2
+>~ SELECT * FROM t2 WHERE id > 0
+>~ COMMIT
+> SELECT rowid, * FROM "t 5" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM "t 5" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT, d INT UNIQUE)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, d TEXT COLLATE NOCASE UNIQUE, a INT, c INT UNIQUE DEFAULT 1)
+>~ CREATE TABLE t3 (k INT REFERENCES t1 (id) ON DELETE RESTRICT, "e f" TEXT)
+>~ INSERT OR IGNORE INTO t2 (d, a, c) VALUES ('ab', 3, NULL), ('b', -1, 2), ('ab', 2, 5)
+> INSERT OR IGNORE INTO t3 (k, "e f") SELECT abs(id), NULL FROM t2 WHERE d LIKE '%b%' ORDER BY t2.rowid LIMIT 3
+error
+> INSERT INTO t1 (a, d) SELECT lower("e f"), k + 1 FROM t3 WHERE ("e f" IS NOT NULL AND k IN (1, 0, 4)) ORDER BY t3.rowid LIMIT 3 ON CONFLICT DO NOTHING
+>~ INSERT INTO t2 (id, d, a, c) VALUES (2, 'a', 1, 5) RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'ab' | 3 | NULL
+2 | 2 | 'b' | -1 | 2
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT x.*, y.* FROM t3 x JOIN t3 y ON x."e f" = y."e f" WHERE x.k IN (NULL, 1, 6)
+>~ CREATE TRIGGER g4 AFTER INSERT ON t3 BEGIN INSERT INTO log VALUES ('AI ' || quote(NEW.k)); DELETE FROM t1 WHERE a > 'b'; END
+>~ SELECT k, count(*) FROM t3 WHERE "e f" IN ('', 'ab', 'c d') GROUP BY k
+>~ SELECT * FROM t2 WHERE c IN (0, 6, 3)
+>~ DELETE FROM t2 NOT INDEXED WHERE (c = 4 OR a < 1)
+>~ SELECT * FROM t3 WHERE (k IN (6, 0, NULL) AND k <> NULL)
+>~ INSERT OR IGNORE INTO t1 (a, d) VALUES ('ab', 0), ('c d', 3) RETURNING *
+1 | 'ab' | 0
+2 | 'c d' | 3
+>~ SELECT * FROM t2 WHERE id IN (5, 3, 3)
+>~ UPDATE OR REPLACE t3 NOT INDEXED SET "e f" = substr("e f", 1, 2) WHERE k IN (6, 3, 5) RETURNING *
+>~ UPDATE OR REPLACE t1 NOT INDEXED SET d = -d WHERE id IN (6, 0, 4)
+>~ UPDATE t1 NOT INDEXED SET a = a, d = -1 WHERE id IS NOT NULL
+error
+>~ SAVEPOINT s0
+>~ UPDATE OR REPLACE t3 NOT INDEXED SET k = k + -1 WHERE "e f" <= 'c d'
+>~ INSERT INTO t2 (id, d, a) VALUES (5, 'ab', 1) RETURNING *
+error
+>~ UPDATE t3 NOT INDEXED SET k = k WHERE k = 6
+>~ CREATE TABLE t5 (id INTEGER PRIMARY KEY, d REAL, a TEXT UNIQUE NOT NULL DEFAULT 'd', k INT NOT NULL, b INT CHECK (b < 9))
+> SELECT rowid, a FROM t1 WHERE a = 'a' ORDER BY a, rowid LIMIT 2
+>~ CREATE VIEW v6 AS SELECT d AS w0, id AS w1 FROM t1 WHERE a LIKE '%b%'
+>~ ROLLBACK TO s0
+>~ INSERT INTO t3 (k, "e f") VALUES (5, 'A')
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 'ab' | 0
+2 | 2 | 'c d' | 3
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'ab' | 3 | NULL
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT INTO t2 (d, a, c) VALUES ('ab', 3, 5)
+error
+>~ CREATE TRIGGER g7 BEFORE UPDATE ON t3 BEGIN INSERT INTO log VALUES ('BU ' || quote(NEW."e f") || ',' || quote(OLD.k)); SELECT RAISE(IGNORE) WHERE NEW."e f" = ''; END
+>~ CREATE INDEX i8 ON t1 (id + 1, a) WHERE a IS NOT NULL
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 'ab' | 0
+2 | 2 | 'c d' | 3
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'ab' | 3 | NULL
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ RELEASE s0
+>~ INSERT OR REPLACE INTO t3 (k, "e f") VALUES (0, NULL) RETURNING *
+error
+>~ DROP INDEX i8
+>~ BEGIN
+>~ SAVEPOINT s1
+>~ DELETE FROM t1 NOT INDEXED WHERE d >= 2
+>~ SELECT * FROM t2 WHERE c IS NOT NULL
+>~ ROLLBACK TO s1
+>~ INSERT INTO t1 (a, d) VALUES ('A', 1), ('B', 3)
+error
+>~ CREATE UNIQUE INDEX i9 ON t1 (id DESC)
+>~ INSERT INTO t2 (id, d, c) VALUES (7, 'A', 6)
+>~ UPDATE OR IGNORE t2 NOT INDEXED SET a = c RETURNING *
+1 | 'ab' | NULL | NULL
+7 | 'A' | 6 | 6
+>~ COMMIT
+>~ INSERT INTO t3 (k) VALUES (0), (3), (2) ON CONFLICT DO NOTHING
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 'ab' | 0
+2 | 2 | 'c d' | 3
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'ab' | NULL | NULL
+7 | 7 | 'A' | 6 | 6
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, id FROM t1 ORDER BY id, rowid LIMIT 4
+1 | 1
+2 | 2
+>~ UPDATE t2 NOT INDEXED SET c = 4 WHERE c <> NULL RETURNING *
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 'ab' | 0
+2 | 2 | 'c d' | 3
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'ab' | NULL | NULL
+7 | 7 | 'A' | 6 | 6
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 'ab' | 0
+2 | 2 | 'c d' | 3
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'ab' | NULL | NULL
+7 | 7 | 'A' | 6 | 6
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, a INT UNIQUE, c INT UNIQUE)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, d INT, a INT, UNIQUE (a, d))
+>~ CREATE UNIQUE INDEX i3 ON t1 (a DESC) WHERE c IS NOT NULL
+>~ SAVEPOINT s0
+>~ UPDATE OR IGNORE t2 NOT INDEXED SET d = 5, id = d + 1 WHERE ((d > 3 OR a < -1) OR id = 3) RETURNING *
+>~ INSERT INTO t1 (a) VALUES (3)
+>~ CREATE TRIGGER g4 AFTER UPDATE ON t2 BEGIN INSERT INTO log VALUES ('AU ' || quote(NEW.d) || ',' || quote(OLD.id)); DELETE FROM t1 WHERE c = 5; END
+>~ ALTER TABLE t2 RENAME TO t5
+>~ INSERT OR IGNORE INTO t5 (d, a) VALUES (4, 6), (NULL, 1)
+> SELECT rowid, c FROM t1 ORDER BY c, rowid LIMIT 1
+1 | NULL
+>~ SAVEPOINT S3
+>~ DROP TRIGGER g4
+>~ INSERT INTO t5 (d, a) VALUES (3, 2), (5, 1) ON CONFLICT DO NOTHING
+>~ RELEASE S3
+>~ UPDATE t5 NOT INDEXED SET d = id + -1 WHERE a IN (NULL, NULL, 3)
+>~ INSERT INTO t5 (id, d, a) VALUES (NULL, 3, -1) RETURNING *
+5 | 3 | -1
+>~ SAVEPOINT S3
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 3 | NULL
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | 4 | 6
+2 | 2 | NULL | 1
+3 | 3 | 3 | 2
+4 | 4 | 5 | 1
+5 | 5 | 3 | -1
+>~ SELECT * FROM log
+>~ INSERT OR IGNORE INTO t5 (id, d) VALUES (NULL, 4), (5, 1) RETURNING *
+6 | 4 | NULL
+>~ INSERT INTO t1 (a, c) VALUES (0, 5), (4, -1), (5, 6) ON CONFLICT DO NOTHING
+>~ ALTER TABLE t1 RENAME COLUMN c TO c6
+> INSERT INTO t1 (c6) SELECT 3 FROM t5 ORDER BY t5.rowid LIMIT 2 ON CONFLICT DO NOTHING
+>~ CREATE UNIQUE INDEX i7 ON t5 (a, id) WHERE d IS NOT NULL
+>~ SAVEPOINT s2
+>~ DROP INDEX i3
+>~ ALTER TABLE t1 RENAME TO t8
+>~ INSERT OR IGNORE INTO t5 (d, a) VALUES (3, 3) RETURNING *
+7 | 3 | 3
+> SELECT rowid, * FROM t8 ORDER BY rowid
+1 | 1 | 3 | NULL
+2 | 2 | 0 | 5
+3 | 3 | 4 | -1
+4 | 4 | 5 | 6
+5 | 5 | NULL | 3
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | 4 | 6
+2 | 2 | NULL | 1
+3 | 3 | 3 | 2
+4 | 4 | 5 | 1
+5 | 5 | 3 | -1
+6 | 6 | 4 | NULL
+7 | 7 | 3 | 3
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t8 ORDER BY rowid
+1 | 1 | 3 | NULL
+2 | 2 | 0 | 5
+3 | 3 | 4 | -1
+4 | 4 | 5 | 6
+5 | 5 | NULL | 3
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | 4 | 6
+2 | 2 | NULL | 1
+3 | 3 | 3 | 2
+4 | 4 | 5 | 1
+5 | 5 | 3 | -1
+6 | 6 | 4 | NULL
+7 | 7 | 3 | 3
+>~ SELECT * FROM log
+>~ CREATE UNIQUE INDEX i9 ON t8 (a + 1)
+>~ DROP INDEX i7
+>~ SAVEPOINT s1
+>~ INSERT INTO t8 (id) VALUES (1)
+error
+> SELECT rowid, * FROM t8 ORDER BY rowid
+1 | 1 | 3 | NULL
+2 | 2 | 0 | 5
+3 | 3 | 4 | -1
+4 | 4 | 5 | 6
+5 | 5 | NULL | 3
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | 4 | 6
+2 | 2 | NULL | 1
+3 | 3 | 3 | 2
+4 | 4 | 5 | 1
+5 | 5 | 3 | -1
+6 | 6 | 4 | NULL
+7 | 7 | 3 | 3
+>~ SELECT * FROM log
+>~ INSERT OR IGNORE INTO t8 (a, c6) SELECT 5, d FROM t5 WHERE (a = 0 OR d IN (3, -1, -1)) ORDER BY t5.rowid LIMIT 4 RETURNING *
+>~ INSERT INTO t5 (d, a) VALUES (3, 3)
+error
+>~ INSERT INTO t5 (id, d) VALUES (6, 2) ON CONFLICT DO NOTHING RETURNING *
+>~ INSERT INTO t5 (d, a) VALUES (2, 0), (4, NULL) ON CONFLICT DO NOTHING RETURNING *
+8 | 2 | 0
+9 | 4 | NULL
+>~ UPDATE OR IGNORE t8 NOT INDEXED SET c6 = id WHERE (id = 5 AND id IN (-1, 2, NULL))
+>~ SELECT a, count(*) FROM t5 WHERE a = NULL GROUP BY a
+>~ COMMIT
+>~ INSERT INTO t8 (a, c6) VALUES (-1, 3) RETURNING *
+error
+>~ DROP INDEX i9
+>~ DELETE FROM t5 NOT INDEXED WHERE a IN (-1, 2, 2)
+>~ INSERT INTO t5 (d, a) VALUES (-1, 2), (-1, 5) RETURNING *
+10 | -1 | 2
+11 | -1 | 5
+> SELECT rowid, * FROM t8 ORDER BY rowid
+1 | 1 | 3 | NULL
+2 | 2 | 0 | 5
+3 | 3 | 4 | -1
+4 | 4 | 5 | 6
+5 | 5 | NULL | 3
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | 4 | 6
+2 | 2 | NULL | 1
+4 | 4 | 5 | 1
+6 | 6 | 4 | NULL
+7 | 7 | 3 | 3
+8 | 8 | 2 | 0
+9 | 9 | 4 | NULL
+10 | 10 | -1 | 2
+11 | 11 | -1 | 5
+>~ SELECT * FROM log
+>~ UPDATE OR IGNORE t5 NOT INDEXED SET d = -1, a = d
+>~ DELETE FROM t8 NOT INDEXED WHERE a = NULL
+>~ UPDATE t5 NOT INDEXED SET d = -1, id = 4 WHERE a <> 6
+error
+>~ DELETE FROM t8 NOT INDEXED WHERE (id < NULL OR a IS NOT NULL)
+>~ SELECT * FROM t8 WHERE (c6 >= NULL AND (id < 1 AND a > 4))
+> SELECT rowid, * FROM t8 ORDER BY rowid
+5 | 5 | NULL | 3
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | -1 | 4
+2 | 2 | -1 | NULL
+4 | 4 | 5 | 1
+6 | 6 | 4 | NULL
+7 | 7 | -1 | 3
+8 | 8 | 2 | 0
+9 | 9 | 4 | NULL
+10 | 10 | -1 | -1
+11 | 11 | -1 | 5
+>~ SELECT * FROM log
+>~ BEGIN
+>~ COMMIT
+> SELECT rowid, * FROM t8 ORDER BY rowid
+5 | 5 | NULL | 3
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | -1 | 4
+2 | 2 | -1 | NULL
+4 | 4 | 5 | 1
+6 | 6 | 4 | NULL
+7 | 7 | -1 | 3
+8 | 8 | 2 | 0
+9 | 9 | 4 | NULL
+10 | 10 | -1 | -1
+11 | 11 | -1 | 5
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t8 ORDER BY rowid
+5 | 5 | NULL | 3
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | -1 | 4
+2 | 2 | -1 | NULL
+4 | 4 | 5 | 1
+6 | 6 | 4 | NULL
+7 | 7 | -1 | 3
+8 | 8 | 2 | 0
+9 | 9 | 4 | NULL
+10 | 10 | -1 | -1
+11 | 11 | -1 | 5
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE UNIQUE, d TEXT NOT NULL, "e f" TEXT UNIQUE, g INT AS (coalesce(length(k), 0) + 1) VIRTUAL, UNIQUE ("e f", k))
+>~ CREATE TABLE t2 (b TEXT, d REAL, a TEXT, k TEXT COLLATE NOCASE)
+>~ CREATE TABLE t3 (id INTEGER PRIMARY KEY, k INT, "e f" INT UNIQUE REFERENCES t1 ON DELETE SET NULL ON UPDATE CASCADE, b INT NOT NULL)
+>~ DELETE FROM t2 NOT INDEXED WHERE a <= 'ab' RETURNING *
+>~ UPDATE OR REPLACE t1 NOT INDEXED SET "e f" = 'ab'
+>~ INSERT INTO t2 (a, k) VALUES ('ab', 'b') ON CONFLICT DO NOTHING
+>~ BEGIN
+>~ COMMIT
+>~ CREATE TABLE t4 (id INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT COLLATE NOCASE)
+>~ SAVEPOINT s0
+> INSERT INTO t2 (b, d, a, k) SELECT 'B', 2.25, 'c d', NULL FROM t3 WHERE (((b = 0 OR id > NULL) OR b >= -1) OR k >= 0) ORDER BY t3.rowid LIMIT 1
+>~ CREATE TABLE t5 (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT COLLATE NOCASE NOT NULL)
+>~ INSERT INTO t5 (a) VALUES ('A') RETURNING *
+1 | 'A'
+>~ ROLLBACK
+> INSERT INTO t2 (b, d, a, k) SELECT upper(k), 1.5, 'B', k FROM t4 WHERE k IS NULL ORDER BY t4.rowid LIMIT 3
+>~ CREATE TRIGGER g6 AFTER INSERT ON t4 BEGIN INSERT INTO log VALUES ('AI ' || quote(NEW.k)); DELETE FROM t3 WHERE (id > 2 AND id < 5); END
+>~ SELECT * FROM t3 WHERE k >= 3
+>~ DELETE FROM t4 NOT INDEXED WHERE k LIKE '%b%' RETURNING *
+>~ SELECT * FROM t3
+>~ UPDATE OR IGNORE t4 NOT INDEXED SET k = '' WHERE (id IS NOT NULL OR id <> NULL)
+>~ INSERT INTO t2 (d, a, k) SELECT -3.5, 'c d', 'c d' FROM t2 WHERE d < 1.5 ORDER BY t2.rowid LIMIT 2 RETURNING *
+>~ SAVEPOINT s0
+>~ SAVEPOINT s1
+>~ CREATE TRIGGER g7 AFTER DELETE ON t2 BEGIN INSERT INTO log VALUES ('AD ' || quote(OLD.b)); END
+>~ CREATE TRIGGER g8 BEFORE UPDATE ON t1 BEGIN INSERT INTO log VALUES ('BU ' || quote(NEW.d) || ',' || quote(OLD."e f")); UPDATE t3 SET b = b + 1 WHERE "e f" = 6; END
+>~ SAVEPOINT S3
+>~ CREATE TABLE t9 (id INTEGER PRIMARY KEY AUTOINCREMENT, a INT NOT NULL, k INT UNIQUE, d REAL, b INT NOT NULL REFERENCES t4 DEFERRABLE INITIALLY DEFERRED)
+>~ DELETE FROM t2 NOT INDEXED RETURNING *
+NULL | NULL | 'ab' | 'b'
+>~ ALTER TABLE t1 RENAME TO t10
+>~ UPDATE t4 NOT INDEXED SET k = 'b' WHERE id IS NOT NULL
+> SELECT rowid, * FROM t10 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t9 ORDER BY rowid
+>~ SELECT * FROM log
+'AD NULL'
+>~ UPDATE OR REPLACE t4 NOT INDEXED SET k = k WHERE k IN ('c d', 'a', 'ab') RETURNING *
+>~ INSERT INTO t4 (k) SELECT substr(k, 1, 2) FROM t10 ORDER BY t10.rowid LIMIT 3 RETURNING *
+>~ UPDATE OR REPLACE t9 NOT INDEXED SET d = d * 2 WHERE d >= 1.5
+>~ SELECT x.*, y.* FROM t9 x JOIN t2 y ON x.d = y.a WHERE ((x.a <> -1 AND x.id IS NOT NULL) AND x.a <= 6)
+>~ CREATE INDEX i11 ON t4 (id DESC, k DESC)
+>~ UPDATE t9 NOT INDEXED SET k = 2 RETURNING *
+>~ INSERT OR IGNORE INTO t2 (b, d, a, k) VALUES ('ab', 2.25, '', 'B'), ('c d', 0.5, 'c d', 'A'), ('c d', 1.5, 'a', 'a') RETURNING *
+'ab' | 2.25 | '' | 'B'
+'c d' | 0.5 | 'c d' | 'A'
+'c d' | 1.5 | 'a' | 'a'
+>~ COMMIT
+> SELECT rowid, * FROM t10 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 'ab' | 2.25 | '' | 'B'
+2 | 'c d' | 0.5 | 'c d' | 'A'
+3 | 'c d' | 1.5 | 'a' | 'a'
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t9 ORDER BY rowid
+>~ SELECT * FROM log
+'AD NULL'
+> SELECT rowid, * FROM t10 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 'ab' | 2.25 | '' | 'B'
+2 | 'c d' | 0.5 | 'c d' | 'A'
+3 | 'c d' | 1.5 | 'a' | 'a'
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t4 ORDER BY rowid
+> SELECT rowid, * FROM t9 ORDER BY rowid
+>~ SELECT * FROM log
+'AD NULL'
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, "e f" REAL, k INT UNIQUE)
+>~ CREATE TABLE "t 2" (id INTEGER PRIMARY KEY, b TEXT, k TEXT COLLATE NOCASE, c INT DEFAULT 2, g INT AS (coalesce(length(b), 0) + 1) VIRTUAL, UNIQUE (c, b))
+>~ ALTER TABLE "t 2" ADD COLUMN n3 INT DEFAULT 3
+>~ INSERT INTO "t 2" (id, b, k, c) VALUES (1, NULL, '', 3), (8, NULL, NULL, 0) RETURNING *
+1 | NULL | '' | 3 | 1 | 3
+8 | NULL | NULL | 0 | 1 | 3
+>~ INSERT OR REPLACE INTO "t 2" (b, k, c) SELECT 'b', b, g + 1 FROM "t 2" WHERE k IN ('b', 'ab', 'ab') ORDER BY "t 2".rowid LIMIT 1 RETURNING *
+>~ CREATE TABLE t4 (c TEXT NOT NULL, k TEXT NOT NULL, PRIMARY KEY (c, k))
+>~ INSERT INTO t1 ("e f", k) VALUES (2.25, 0) ON CONFLICT DO NOTHING RETURNING *
+1 | 2.25 | 0
+>~ BEGIN
+>~ DELETE FROM t4 NOT INDEXED
+> INSERT INTO "t 2" (k, n3) SELECT b, id + 1 FROM "t 2" WHERE id > 0 ORDER BY "t 2".rowid LIMIT 3 ON CONFLICT DO NOTHING
+>~ CREATE TRIGGER g5 AFTER DELETE ON t4 WHEN OLD.k >= 'B' BEGIN INSERT INTO log VALUES ('AD ' || quote(OLD.c)); UPDATE t1 SET k = k + 1 WHERE id = 3; END
+>~ COMMIT
+>~ BEGIN
+>~ UPDATE "t 2" NOT INDEXED SET c = g + 2, id = coalesce(c, 3) WHERE k = 'c d' RETURNING *
+>~ INSERT INTO "t 2" (id, b, k, c, n3) VALUES (3, 'a', 'B', -1, 1) ON CONFLICT DO NOTHING RETURNING *
+3 | 'a' | 'B' | -1 | 2 | 1
+>~ SAVEPOINT S3
+>~ INSERT INTO t1 (id, k) VALUES (6, -1)
+>~ INSERT OR IGNORE INTO t1 ("e f", k) VALUES (0.5, -1), (4.0, NULL) RETURNING *
+7 | 4.0 | NULL
+>~ DELETE FROM "t 2" NOT INDEXED WHERE (n3 IN (2, 1, NULL) OR n3 IS NULL) RETURNING *
+3 | 'a' | 'B' | -1 | 2 | 1
+9 | NULL | NULL | 2 | 1 | 2
+>~ DELETE FROM t4 NOT INDEXED WHERE ((k IN ('', 'a', '') AND c <> 'b') AND c IS NULL)
+>~ ROLLBACK TO S3
+>~ UPDATE "t 2" NOT INDEXED SET b = 'B' WHERE lower(k) = NULL
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 2.25 | 0
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | NULL | '' | 3 | 1 | 3
+3 | 3 | 'a' | 'B' | -1 | 2 | 1
+8 | 8 | NULL | NULL | 0 | 1 | 3
+9 | 9 | NULL | NULL | 2 | 1 | 2
+10 | 10 | NULL | NULL | 2 | 1 | 9
+> SELECT rowid, * FROM t4 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT OR REPLACE INTO t1 (id, "e f", k) VALUES (NULL, 2.25, 3), (NULL, 0.5, -1)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 2.25 | 0
+2 | 2 | 2.25 | 3
+3 | 3 | 0.5 | -1
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | NULL | '' | 3 | 1 | 3
+3 | 3 | 'a' | 'B' | -1 | 2 | 1
+8 | 8 | NULL | NULL | 0 | 1 | 3
+9 | 9 | NULL | NULL | 2 | 1 | 2
+10 | 10 | NULL | NULL | 2 | 1 | 9
+> SELECT rowid, * FROM t4 ORDER BY rowid
+>~ SELECT * FROM log
+> INSERT INTO "t 2" (id, b, c, n3) SELECT NULL, 'c d', 5, 1 FROM t1 WHERE (id <= 1 AND "e f" = 0.5) ORDER BY t1.rowid LIMIT 4
+> INSERT INTO "t 2" (id, b, k, c, n3) SELECT abs(n3), lower(k), substr(k, 1, 2), coalesce(g, 3), g FROM "t 2" WHERE n3 = 4 ORDER BY "t 2".rowid LIMIT 1 ON CONFLICT DO NOTHING
+>~ INSERT INTO t1 ("e f", k) VALUES (NULL, 0), (4.0, 4), (1.5, 2) RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 2.25 | 0
+2 | 2 | 2.25 | 3
+3 | 3 | 0.5 | -1
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | NULL | '' | 3 | 1 | 3
+3 | 3 | 'a' | 'B' | -1 | 2 | 1
+8 | 8 | NULL | NULL | 0 | 1 | 3
+9 | 9 | NULL | NULL | 2 | 1 | 2
+10 | 10 | NULL | NULL | 2 | 1 | 9
+> SELECT rowid, * FROM t4 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM t4 WHERE c IS NOT NULL
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 2.25 | 0
+2 | 2 | 2.25 | 3
+3 | 3 | 0.5 | -1
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | NULL | '' | 3 | 1 | 3
+3 | 3 | 'a' | 'B' | -1 | 2 | 1
+8 | 8 | NULL | NULL | 0 | 1 | 3
+9 | 9 | NULL | NULL | 2 | 1 | 2
+10 | 10 | NULL | NULL | 2 | 1 | 9
+> SELECT rowid, * FROM t4 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SAVEPOINT s2
+>~ SELECT x.*, y.* FROM t4 x JOIN t1 y ON x.k = y."e f" WHERE x.k IN ('A', 'ab', 'a')
+>~ INSERT INTO t4 (c, k) VALUES ('c d', 'B'), ('', 'c d'), (NULL, 'a') RETURNING *
+error
+> INSERT INTO t1 (id, "e f") SELECT 4, 4.0 FROM t4 ORDER BY t4.rowid LIMIT 3
+>~ INSERT OR REPLACE INTO "t 2" (id, b, k, c, n3) VALUES (NULL, 'a', 'B', 6, 1)
+>~ SELECT x.*, y.* FROM t1 x FULL JOIN "t 2" y ON x.id = y.c WHERE x.k IN (3, 6, NULL)
+2 | 2.25 | 3 | 10 | NULL | NULL | 2 | 1 | 9
+2 | 2.25 | 3 | 9 | NULL | NULL | 2 | 1 | 2
+>~ UPDATE t4 NOT INDEXED SET c = 'B'
+>~ INSERT INTO "t 2" (id, b, c) VALUES (NULL, 'B', NULL), (4, 'A', 0), (NULL, 'A', 0)
+error
+>~ INSERT OR REPLACE INTO "t 2" (id, b, k, c, n3) VALUES (NULL, 'b', 'A', -1, 2) RETURNING *
+12 | 'b' | 'A' | -1 | 2 | 2
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 2.25 | 0
+2 | 2 | 2.25 | 3
+3 | 3 | 0.5 | -1
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | NULL | '' | 3 | 1 | 3
+3 | 3 | 'a' | 'B' | -1 | 2 | 1
+8 | 8 | NULL | NULL | 0 | 1 | 3
+9 | 9 | NULL | NULL | 2 | 1 | 2
+10 | 10 | NULL | NULL | 2 | 1 | 9
+11 | 11 | 'a' | 'B' | 6 | 2 | 1
+12 | 12 | 'b' | 'A' | -1 | 2 | 2
+> SELECT rowid, * FROM t4 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | 2.25 | 0
+2 | 2 | 2.25 | 3
+3 | 3 | 0.5 | -1
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | NULL | '' | 3 | 1 | 3
+3 | 3 | 'a' | 'B' | -1 | 2 | 1
+8 | 8 | NULL | NULL | 0 | 1 | 3
+9 | 9 | NULL | NULL | 2 | 1 | 2
+10 | 10 | NULL | NULL | 2 | 1 | 9
+11 | 11 | 'a' | 'B' | 6 | 2 | 1
+12 | 12 | 'b' | 'A' | -1 | 2 | 2
+> SELECT rowid, * FROM t4 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (d INT NOT NULL, a INT NOT NULL, PRIMARY KEY (d, a), UNIQUE (a, d))
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, b INT UNIQUE REFERENCES t2 ON DELETE SET DEFAULT ON UPDATE RESTRICT NOT DEFERRABLE, "e f" INT UNIQUE REFERENCES t2 (id) ON DELETE CASCADE NOT DEFERRABLE, k TEXT, c INT CHECK (c < 9))
+>~ ALTER TABLE t1 RENAME TO t3
+>~ SAVEPOINT s0
+>~ INSERT INTO t2 ("e f", k, c) VALUES (5, 'c d', 6), (6, 'a', -1), (-1, 'c d', 2) ON CONFLICT DO NOTHING RETURNING *
+error
+>~ COMMIT
+>~ UPDATE t3 NOT INDEXED SET a = abs(a) WHERE d = 4
+>~ UPDATE t3 NOT INDEXED SET a = a WHERE (a <> 1 AND d = 5)
+>~ UPDATE OR IGNORE t3 NOT INDEXED SET a = 5 WHERE d IS NULL RETURNING *
+> INSERT INTO t2 (b, "e f", k, c) SELECT c, "e f" + 1, '', c + 2 FROM t2 WHERE id < NULL ORDER BY t2.rowid LIMIT 1 ON CONFLICT DO NOTHING
+>~ INSERT OR REPLACE INTO t2 (b, "e f", k, c) VALUES (NULL, 2, 'B', -1), (3, 0, '', 4), (NULL, 0, NULL, 4)
+error
+>~ INSERT INTO t2 (b, "e f", k, c) VALUES (-1, 6, NULL, -1)
+error
+>~ CREATE INDEX i4 ON t3 (d + 1, a + 1) WHERE d IS NOT NULL
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT INTO t3 (d, a) VALUES (1, NULL), (-1, 4), (-1, 0) RETURNING *
+error
+> INSERT INTO t2 ("e f", c) SELECT "e f" + 2, id + 1 FROM t2 WHERE id IS NULL ORDER BY t2.rowid LIMIT 1
+>~ BEGIN
+>~ SELECT a, count(*) FROM t3 WHERE a IS NULL GROUP BY a
+>~ SAVEPOINT s2
+>~ DELETE FROM t2 NOT INDEXED WHERE b IS NOT NULL
+>~ UPDATE t3 NOT INDEXED SET a = coalesce(d, 3)
+>~ SELECT * FROM t2 WHERE b IN (6, 2, 6)
+>~ INSERT INTO t2 (id, b, k) VALUES (7, 5, 'B'), (1, NULL, NULL), (9, 0, 'c d') RETURNING *
+error
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ CREATE VIEW v5 AS SELECT "e f" AS w0, b AS w1 FROM t2
+>~ INSERT INTO t3 (d, a) VALUES (-1, 1), (2, -1), (-1, NULL)
+error
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v5
+>~ INSERT INTO t2 (b, "e f", c) VALUES (1, 5, 5)
+error
+>~ INSERT INTO t2 (id, b, "e f", k, c) VALUES (3, 5, 1, 'B', 1)
+error
+>~ INSERT OR IGNORE INTO t3 (d, a) VALUES (3, 1), (3, 1) RETURNING *
+3 | 1
+>~ UPDATE OR IGNORE t2 NOT INDEXED SET k = k, c = "e f" + -2 WHERE k IN ('a', 'b', 'b')
+>~ CREATE TABLE t6 (id INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE)
+>~ SELECT * FROM t3
+3 | 1
+>~ RELEASE s2
+>~ INSERT INTO t6 (id, b) VALUES (NULL, 'a')
+>~ INSERT OR IGNORE INTO t3 (d, a) VALUES (2, 1)
+>~ INSERT INTO t3 (d) VALUES (NULL) RETURNING *
+error
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 3 | 1
+2 | 2 | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t6 ORDER BY rowid
+1 | 1 | 'a'
+>~ SELECT * FROM log
+>~ SELECT * FROM v5
+>~ INSERT OR REPLACE INTO t3 (d, a) SELECT id + 1, id FROM t6 WHERE id = 0 ORDER BY t6.rowid LIMIT 2 RETURNING *
+>~ ROLLBACK
+>~ UPDATE OR REPLACE t2 NOT INDEXED SET c = b + 1 WHERE lower(k) = 'c d' RETURNING *
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, c INT DEFAULT 6, a INT, b TEXT DEFAULT 'c d')
+>~ CREATE TABLE t2 (a REAL NOT NULL, "e f" TEXT NOT NULL, b REAL DEFAULT 1.5, PRIMARY KEY (a, "e f"))
+>~ CREATE TABLE t3 (a TEXT COLLATE NOCASE DEFAULT '', "e f" TEXT NOT NULL, g INT AS (coalesce(length(a), 0) + 1) STORED)
+>~ UPDATE OR REPLACE t3 NOT INDEXED SET "e f" = 'A' WHERE lower(a) = ''
+>~ SELECT x.*, y.* FROM t3 x RIGHT JOIN t1 y ON x.g = y.id
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ UPDATE OR REPLACE t3 NOT INDEXED SET "e f" = "e f" WHERE "e f" <> 'ab'
+> INSERT OR REPLACE INTO t3 ("e f") SELECT 'ab' FROM t3 ORDER BY t3.rowid LIMIT 4
+>~ CREATE TRIGGER g4 AFTER UPDATE ON t3 BEGIN INSERT INTO log VALUES ('AU ' || quote(NEW."e f") || ',' || quote(OLD.g)); END
+>~ SELECT * FROM t2 WHERE a IS NULL
+>~ SAVEPOINT s0
+>~ INSERT INTO t3 (a) VALUES ('ab'), ('ab')
+error
+>~ COMMIT
+>~ SELECT * FROM t2
+>~ DELETE FROM t2 NOT INDEXED WHERE b = -3.5
+>~ DROP TRIGGER g4
+>~ CREATE TABLE t5 (id INTEGER PRIMARY KEY, k INT REFERENCES t5 ON UPDATE NO ACTION)
+>~ SELECT * FROM t1 WHERE id IN (4, 5, 4)
+>~ CREATE VIEW "v 6" AS SELECT k AS w0, id AS w1 FROM t5 WHERE k IN (5, 3, 2)
+>~ DELETE FROM t1 NOT INDEXED WHERE id IN (-1, 3, 1)
+>~ UPDATE t2 NOT INDEXED SET b = b
+>~ SAVEPOINT s0
+>~ INSERT INTO t2 ("e f", b) VALUES ('b', 1.5)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM "v 6"
+>~ INSERT OR IGNORE INTO t5 (id, k) VALUES (4, 1), (9, 4) RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM "v 6"
+>~ ROLLBACK
+>~ INSERT INTO t3 (a, "e f") VALUES (NULL, 'A') ON CONFLICT DO UPDATE SET "e f" = excluded."e f"
+>~ INSERT INTO t2 (a, "e f", b) VALUES (2.25, 'A', 2.25) RETURNING *
+2.25 | 'A' | 2.25
+>~ INSERT OR REPLACE INTO t2 (a, "e f", b) SELECT b, "e f", b FROM t2 WHERE b >= 4.0 ORDER BY t2.rowid LIMIT 1 RETURNING *
+>~ BEGIN
+>~ DELETE FROM t2 NOT INDEXED WHERE b = 4.0 RETURNING *
+>~ INSERT INTO t3 (a, "e f") VALUES ('A', NULL)
+error
+>~ SELECT * FROM t5 WHERE k IN (3, -1, 5)
+>~ INSERT INTO t5 (k) VALUES (4), (NULL) ON CONFLICT DO NOTHING
+error
+>~ CREATE TABLE t7 (c TEXT UNIQUE)
+>~ CREATE TRIGGER g8 BEFORE INSERT ON t3 BEGIN INSERT INTO log VALUES ('BI ' || quote(NEW.a)); END
+>~ UPDATE t1 NOT INDEXED SET a = 1 WHERE c IS NULL
+>~ COMMIT
+>~ SELECT * FROM t7 WHERE c >= 'a'
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 2.25 | 'A' | 2.25
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | NULL | 'A' | 1
+> SELECT rowid, * FROM t5 ORDER BY rowid
+> SELECT rowid, * FROM t7 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM "v 6"
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 2.25 | 'A' | 2.25
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | NULL | 'A' | 1
+> SELECT rowid, * FROM t5 ORDER BY rowid
+> SELECT rowid, * FROM t7 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM "v 6"
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE "t 1" (id INTEGER PRIMARY KEY, k TEXT, "e f" INT REFERENCES "t 1" (id))
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, c REAL, k TEXT NOT NULL, d INT UNIQUE REFERENCES "t 1" ON UPDATE SET DEFAULT DEFERRABLE)
+>~ CREATE VIEW "v 3" AS SELECT id AS w0, k AS w1 FROM "t 1" WHERE ("e f" IS NULL OR (k IN ('A', 'A', 'A') OR id = 0))
+>~ SAVEPOINT s0
+>~ SAVEPOINT S3
+>~ COMMIT
+> INSERT INTO t2 (id, c, k, d) SELECT NULL, 0.5, 'A', coalesce("e f", 3) FROM "t 1" WHERE "e f" IN (-1, -1, 6) ORDER BY "t 1".rowid LIMIT 3
+>~ INSERT INTO t2 (k, d) VALUES ('c d', 2), ('', 0) RETURNING *
+error
+>~ DELETE FROM t2 NOT INDEXED WHERE d > NULL RETURNING *
+>~ BEGIN
+>~ CREATE INDEX i4 ON t2 (c DESC, d)
+>~ INSERT OR IGNORE INTO "t 1" (k, "e f") VALUES ('ab', 1), ('c d', 0)
+error
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM "v 3"
+>~ COMMIT
+>~ UPDATE OR IGNORE t2 NOT INDEXED SET k = k || 'x' WHERE k IS NOT NULL
+>~ SAVEPOINT s0
+>~ INSERT INTO "t 1" (id, k, "e f") VALUES (1, NULL, 6), (NULL, '', 2), (NULL, 'A', 2) ON CONFLICT DO UPDATE SET id = "t 1".id
+error
+> SELECT rowid, k FROM "t 1" WHERE id = 6 ORDER BY k, rowid LIMIT 1
+> INSERT INTO "t 1" (id, k, "e f") SELECT id, 'A', id + 1 FROM "t 1" WHERE id IN (5, 1, NULL) ORDER BY "t 1".rowid LIMIT 3 ON CONFLICT DO UPDATE SET "e f" = 3
+>~ DELETE FROM "t 1" NOT INDEXED WHERE (("e f" = 6 AND id > 5) OR id >= 2)
+>~ INSERT INTO t2 (c, k, d) VALUES (0.5, 'b', 1), (-3.5, 'b', -1)
+error
+>~ INSERT INTO "t 1" (k, "e f") VALUES ('A', 1), ('ab', 6), ('c d', 2)
+error
+>~ INSERT INTO "t 1" (k, "e f") VALUES ('c d', 1), ('', 1), ('B', 5) RETURNING *
+error
+>~ SAVEPOINT s2
+>~ COMMIT
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM "v 3"
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM "v 3"
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (c REAL UNIQUE, a INT DEFAULT 3)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, c TEXT COLLATE NOCASE, d REAL, a INT, UNIQUE (a, c))
+>~ INSERT INTO t2 (id, c, d, a) VALUES (1, 'a', NULL, 6), (9, 'b', 4.0, NULL), (2, '', 2.25, 0)
+>~ BEGIN
+>~ SAVEPOINT s2
+>~ CREATE TABLE t3 (id INTEGER PRIMARY KEY, k REAL)
+>~ CREATE VIEW v4 AS SELECT a AS w0, c AS w1 FROM t1 WHERE c = 4.0
+>~ INSERT OR REPLACE INTO t2 (id, c, d, a) SELECT 4, 'c d', NULL, 0 FROM t1 WHERE c <= 1.5 ORDER BY t1.rowid LIMIT 1 RETURNING *
+>~ ROLLBACK TO s2
+>~ ROLLBACK TO s2
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'a' | NULL | 6
+2 | 2 | '' | 2.25 | 0
+9 | 9 | 'b' | 4.0 | NULL
+>~ SELECT * FROM log
+>~ INSERT OR IGNORE INTO t1 (c, a) VALUES (4.0, 0), (1.5, 3), (4.0, -1) RETURNING *
+1.5 | 3
+4.0 | 0
+>~ INSERT OR REPLACE INTO t1 (c, a) VALUES (4.0, 3)
+> INSERT OR IGNORE INTO t1 (c, a) SELECT 2.25, -a FROM t1 WHERE a = 3 ORDER BY t1.rowid LIMIT 4
+> INSERT OR REPLACE INTO t1 (c, a) SELECT c, a + -1 FROM t1 WHERE c <= 2.25 ORDER BY t1.rowid LIMIT 4
+>~ COMMIT
+>~ BEGIN
+>~ SELECT x.*, y.* FROM t2 x RIGHT JOIN t2 y ON x.id = y.id WHERE x.a < -1
+>~ CREATE TABLE t5 (id INTEGER PRIMARY KEY, b INT DEFAULT NULL REFERENCES t2, "e f" TEXT UNIQUE, g INT AS (coalesce(length(b), 0) + 1) VIRTUAL, UNIQUE ("e f", b))
+>~ INSERT OR IGNORE INTO t1 (c, a) VALUES (2.25, 1), (4.0, NULL), (2.25, 1)
+>~ INSERT INTO t2 (id, c) SELECT 1, 'a' FROM t2 WHERE ((d IS NULL OR id <> 0) OR id IN (5, 2, 2)) ORDER BY t2.rowid LIMIT 1 ON CONFLICT DO NOTHING RETURNING *
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+3 | 4.0 | 3
+5 | 1.5 | 2
+6 | 2.25 | -4
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'a' | NULL | 6
+2 | 2 | '' | 2.25 | 0
+9 | 9 | 'b' | 4.0 | NULL
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+3 | 4.0 | 3
+5 | 1.5 | 2
+6 | 2.25 | -4
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'a' | NULL | 6
+2 | 2 | '' | 2.25 | 0
+9 | 9 | 'b' | 4.0 | NULL
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE "t 1" (b INT, "e f" TEXT DEFAULT 'b')
+>~ CREATE TABLE t2 (b TEXT NOT NULL, d TEXT COLLATE NOCASE, "e f" TEXT)
+>~ SAVEPOINT s0
+>~ INSERT INTO "t 1" (b, "e f") VALUES (4, 'b') RETURNING *
+4 | 'b'
+>~ DELETE FROM "t 1" NOT INDEXED WHERE b > 3
+> SELECT rowid, "e f" FROM "t 1" WHERE "e f" IN ('b', NULL, 'a') ORDER BY "e f", rowid LIMIT 5
+>~ SAVEPOINT s2
+>~ ROLLBACK TO s2
+>~ ROLLBACK TO s0
+>~ UPDATE "t 1" NOT INDEXED SET b = coalesce(b, 3), "e f" = substr("e f", 1, 2) WHERE b = NULL
+>~ SAVEPOINT S3
+>~ SELECT * FROM "t 1" WHERE "e f" = 'c d'
+> SELECT rowid, b FROM "t 1" WHERE "e f" >= 'A' ORDER BY b, rowid LIMIT 4
+>~ INSERT INTO "t 1" (b, "e f") VALUES (3, 'b')
+> INSERT OR REPLACE INTO "t 1" (b, "e f") SELECT 4, 'b' FROM t2 ORDER BY t2.rowid LIMIT 4
+>~ RELEASE S3
+>~ INSERT OR REPLACE INTO "t 1" (b, "e f") VALUES (0, 'b')
+>~ SAVEPOINT s1
+>~ SAVEPOINT S3
+>~ ROLLBACK
+>~ DELETE FROM "t 1" NOT INDEXED WHERE "e f" IN ('ab', '', 'c d') RETURNING *
+>~ SELECT * FROM t2
+>~ BEGIN
+>~ COMMIT
+>~ INSERT INTO t2 (b, d) VALUES ('c d', 'a'), ('A', 'b'), ('', '')
+>~ ALTER TABLE "t 1" RENAME TO t3
+>~ ALTER TABLE t2 ADD COLUMN n4 TEXT DEFAULT NULL
+> SELECT rowid, b FROM t3 WHERE lower("e f") = 'ab' ORDER BY b, rowid LIMIT 1
+>~ SELECT * FROM t3 WHERE "e f" = ''
+> SELECT rowid, * FROM t3 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 'c d' | 'a' | NULL | NULL
+2 | 'A' | 'b' | NULL | NULL
+3 | '' | '' | NULL | NULL
+>~ SELECT * FROM log
+>~ INSERT OR REPLACE INTO t3 (b, "e f") VALUES (1, ''), (6, 'A')
+>~ INSERT INTO t2 (b, n4) VALUES ('b', 'B'), ('A', ''), ('b', '')
+> INSERT INTO t2 (b, d, n4) SELECT upper("e f"), "e f", 'c d' FROM t3 WHERE b < 1 ORDER BY t3.rowid LIMIT 3
+>~ UPDATE t2 NOT INDEXED SET "e f" = substr(b, 1, 2) WHERE d IN ('A', 'A', 'ab') RETURNING *
+'c d' | 'a' | 'c ' | NULL
+>~ SAVEPOINT s0
+>~ UPDATE OR IGNORE t2 NOT INDEXED SET n4 = substr(n4, 1, 2), b = 'B' WHERE b = 'c d'
+>~ UPDATE t3 NOT INDEXED SET "e f" = NULL, b = NULL WHERE "e f" = 'a'
+>~ INSERT OR IGNORE INTO t2 (d, "e f", n4) VALUES ('b', '', NULL)
+>~ INSERT OR IGNORE INTO t2 (b, d, "e f", n4) VALUES ('ab', NULL, 'b', '')
+>~ COMMIT
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | ''
+2 | 6 | 'A'
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 'B' | 'a' | 'c ' | NULL
+2 | 'A' | 'b' | NULL | NULL
+3 | '' | '' | NULL | NULL
+4 | 'b' | NULL | NULL | 'B'
+5 | 'A' | NULL | NULL | ''
+6 | 'b' | NULL | NULL | ''
+7 | 'ab' | NULL | 'b' | ''
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | ''
+2 | 6 | 'A'
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 'B' | 'a' | 'c ' | NULL
+2 | 'A' | 'b' | NULL | NULL
+3 | '' | '' | NULL | NULL
+4 | 'b' | NULL | NULL | 'B'
+5 | 'A' | NULL | NULL | ''
+6 | 'b' | NULL | NULL | ''
+7 | 'ab' | NULL | 'b' | ''
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE "t 1" (id INTEGER PRIMARY KEY, "e f" INT UNIQUE CHECK ("e f" < 9), b REAL, d TEXT COLLATE NOCASE DEFAULT 'B', k INT REFERENCES "t 1" ON DELETE SET DEFAULT)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, c TEXT NOT NULL, b INT DEFAULT 6)
+> SELECT rowid, c FROM t2 WHERE c = 'b' ORDER BY c, rowid LIMIT 3
+>~ BEGIN
+>~ SELECT b, count(*) FROM t2 WHERE id < 5 GROUP BY b
+>~ COMMIT
+>~ DELETE FROM "t 1" NOT INDEXED WHERE id IN (-1, 1, 6)
+>~ UPDATE "t 1" NOT INDEXED SET id = k + 1 WHERE (("e f" > 5 AND b < 4.0) OR d = '')
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ DELETE FROM "t 1" NOT INDEXED WHERE d IS NOT NULL
+>~ INSERT INTO t2 (id, b) VALUES (4, 3), (NULL, -1), (NULL, -1)
+error
+>~ CREATE INDEX i3 ON t2 (b + 1, id DESC) WHERE c IS NOT NULL
+>~ SELECT * FROM t2 WHERE (c IS NOT NULL OR b >= NULL)
+>~ INSERT INTO t2 (c, b) VALUES ('b', NULL)
+>~ INSERT OR IGNORE INTO t2 (c, b) VALUES ('a', NULL), ('ab', 4)
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'b' | NULL
+2 | 2 | 'a' | NULL
+3 | 3 | 'ab' | 4
+>~ SELECT * FROM log
+>~ ALTER TABLE "t 1" RENAME COLUMN d TO c4
+>~ INSERT OR IGNORE INTO t2 (id, c, b) VALUES (6, 'b', NULL)
+>~ CREATE INDEX "i 5" ON "t 1" (k + 1, b DESC)
+>~ CREATE TABLE t6 (a INT, k TEXT NOT NULL)
+>~ UPDATE t6 NOT INDEXED SET a = abs(a) WHERE k LIKE '%b%'
+>~ INSERT INTO "t 1" ("e f", b, c4, k) VALUES (4, 1.5, '', 4)
+error
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'b' | NULL
+2 | 2 | 'a' | NULL
+3 | 3 | 'ab' | 4
+6 | 6 | 'b' | NULL
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+>~ CREATE TABLE t7 (a INT DEFAULT 0 NOT NULL, k INT NOT NULL, c TEXT, PRIMARY KEY (a, k))
+>~ UPDATE t6 NOT INDEXED SET k = lower(k) WHERE k > 'ab'
+>~ SELECT b, count(*) FROM t2 WHERE c LIKE '%b%' GROUP BY b
+4 | 1
+NULL | 2
+>~ INSERT INTO t2 (b) VALUES (5) ON CONFLICT DO NOTHING
+error
+>~ INSERT INTO "t 1" (id, "e f", b, c4, k) VALUES (NULL, 5, -3.5, NULL, NULL), (1, 4, NULL, 'c d', 2) RETURNING *
+error
+>~ DELETE FROM "t 1" NOT INDEXED WHERE k <= 4 RETURNING *
+> SELECT rowid, a FROM t6 WHERE k LIKE 'a%' ORDER BY a, rowid LIMIT 5
+>~ UPDATE t7 NOT INDEXED SET k = 0 WHERE a = 2 RETURNING *
+>~ SELECT * FROM t6 WHERE a < 5
+>~ UPDATE OR REPLACE "t 1" NOT INDEXED SET c4 = lower(c4) WHERE (("e f" < 1 OR b = 1.5) AND c4 = 'B')
+>~ UPDATE "t 1" NOT INDEXED SET c4 = 'B' WHERE lower(c4) = 'b'
+> INSERT INTO t7 (a, c) SELECT coalesce("e f", 3), c4 FROM "t 1" WHERE id = 1 ORDER BY "t 1".rowid LIMIT 1
+>~ INSERT INTO t6 (a, k) VALUES (2, 'A')
+>~ INSERT INTO "t 1" (id, "e f", b, c4, k) VALUES (4, 6, NULL, 'a', 4) RETURNING *
+4 | 6 | NULL | 'a' | 4
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+4 | 4 | 6 | NULL | 'a' | 4
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'b' | NULL
+2 | 2 | 'a' | NULL
+3 | 3 | 'ab' | 4
+6 | 6 | 'b' | NULL
+> SELECT rowid, * FROM t6 ORDER BY rowid
+1 | 2 | 'A'
+> SELECT rowid, * FROM t7 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+4 | 4 | 6 | NULL | 'a' | 4
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 'b' | NULL
+2 | 2 | 'a' | NULL
+3 | 3 | 'ab' | 4
+6 | 6 | 'b' | NULL
+> SELECT rowid, * FROM t6 ORDER BY rowid
+1 | 2 | 'A'
+> SELECT rowid, * FROM t7 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE t1 (d TEXT)
+>~ CREATE TABLE "t 2" (id INTEGER PRIMARY KEY, d REAL DEFAULT 2.25, b REAL DEFAULT 0.5)
+>~ BEGIN
+>~ UPDATE "t 2" NOT INDEXED SET b = NULL WHERE id = 1
+>~ UPDATE t1 NOT INDEXED SET d = 'c d' WHERE d IN ('ab', 'b', 'a')
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+>~ SELECT * FROM log
+>~ UPDATE t1 NOT INDEXED SET d = d || 'x' WHERE d IN ('', NULL, '')
+>~ UPDATE t1 NOT INDEXED SET d = d || 'x' WHERE d IS NOT NULL
+>~ COMMIT
+>~ INSERT INTO t1 (d) VALUES ('') ON CONFLICT DO NOTHING
+>~ UPDATE "t 2" NOT INDEXED SET id = 1 WHERE d IS NULL
+>~ BEGIN
+> SELECT rowid, d FROM t1 WHERE d >= 'A' ORDER BY d, rowid LIMIT 1
+>~ UPDATE "t 2" NOT INDEXED SET id = NULL, d = b * 2 WHERE id <= 0
+>~ UPDATE "t 2" NOT INDEXED SET b = b, d = d * 2 WHERE ((b <= 2.25 AND id IS NULL) AND b >= -3.5) RETURNING *
+>~ SAVEPOINT s2
+> INSERT INTO "t 2" (d, b) SELECT 4.0, d * 2 FROM "t 2" WHERE b < 1.5 ORDER BY "t 2".rowid LIMIT 3 ON CONFLICT DO NOTHING
+>~ UPDATE OR IGNORE "t 2" NOT INDEXED SET b = d * 2 RETURNING *
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | ''
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT OR IGNORE INTO "t 2" (id, d, b) VALUES (NULL, 1.5, -3.5), (6, -3.5, 0.5) RETURNING *
+1 | 1.5 | -3.5
+6 | -3.5 | 0.5
+>~ DELETE FROM t1 NOT INDEXED WHERE ((((d IS NOT NULL OR d = 'b') AND (d < 'B' OR (d IS NOT NULL OR d <> 'c d'))) OR d >= NULL) AND d LIKE 'a%')
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | ''
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | 1.5 | -3.5
+6 | 6 | -3.5 | 0.5
+>~ SELECT * FROM log
+>~ COMMIT
+>~ CREATE TABLE t3 ("e f" INT REFERENCES "t 2" ON UPDATE NO ACTION DEFERRABLE, a TEXT UNIQUE NOT NULL, d TEXT, k INT REFERENCES "t 2" ON DELETE SET DEFAULT)
+>~ INSERT INTO t1 (d) VALUES ('a'), ('ab'), ('B') RETURNING *
+'B'
+'a'
+'ab'
+>~ INSERT INTO t3 ("e f", a, d, k) VALUES (2, 'A', 'b', NULL), (-1, 'A', NULL, 2), (4, '', 'c d', 2)
+error
+> SELECT rowid, a FROM t3 WHERE "e f" = -1 ORDER BY a, rowid LIMIT 5
+>~ BEGIN
+>~ CREATE VIEW v4 AS SELECT d AS w0, b AS w1 FROM "t 2" WHERE d <> NULL
+>~ INSERT INTO t3 ("e f", d, k) VALUES (5, 'c d', 6)
+error
+> INSERT INTO "t 2" (id, d, b) SELECT 1, 4.0, 1.5 FROM t1 WHERE d = 'a' ORDER BY t1.rowid LIMIT 4
+error
+> SELECT rowid, k FROM t3 WHERE d = 'B' ORDER BY k, rowid LIMIT 3
+>~ INSERT INTO t3 ("e f", a, d, k) SELECT -id, 'ab', 'b', abs(id) FROM "t 2" WHERE b <> -3.5 ORDER BY "t 2".rowid LIMIT 4 RETURNING *
+error
+>~ DELETE FROM "t 2" NOT INDEXED WHERE (b IS NULL AND d IN (0.5, 1.5, -3.5))
+>~ SAVEPOINT S3
+>~ ROLLBACK TO S3
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | ''
+2 | 'a'
+3 | 'ab'
+4 | 'B'
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | 1.5 | -3.5
+6 | 6 | -3.5 | 0.5
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+>~ INSERT INTO "t 2" (id, d, b) VALUES (8, -3.5, 0.5)
+>~ INSERT INTO t1 (d) SELECT NULL FROM "t 2" WHERE id = 0 ORDER BY "t 2".rowid LIMIT 3 RETURNING *
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | ''
+2 | 'a'
+3 | 'ab'
+4 | 'B'
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | 1.5 | -3.5
+6 | 6 | -3.5 | 0.5
+8 | 8 | -3.5 | 0.5
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | ''
+2 | 'a'
+3 | 'ab'
+4 | 'B'
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | 1 | 1.5 | -3.5
+6 | 6 | -3.5 | 0.5
+8 | 8 | -3.5 | 0.5
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (a INT NOT NULL, k INT NOT NULL, "e f" INT, g INT AS (coalesce(length(a), 0) + 1) VIRTUAL, PRIMARY KEY (a, k))
+>~ CREATE TABLE t2 ("e f" REAL)
+>~ CREATE TABLE "t 3" (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT)
+>~ BEGIN
+> INSERT INTO t1 (k, "e f") SELECT 4, 4 FROM "t 3" WHERE (id IS NULL AND id <> NULL) ORDER BY "t 3".rowid LIMIT 3
+>~ UPDATE t1 NOT INDEXED SET a = a + 0 WHERE "e f" = 2
+>~ INSERT INTO t1 (a, k, "e f") VALUES (2, 6, 3)
+>~ INSERT INTO "t 3" (id, a) VALUES (NULL, 'b'), (2, 'B')
+>~ CREATE TABLE t4 (c INT)
+>~ COMMIT
+>~ UPDATE t2 NOT INDEXED SET "e f" = "e f" * 2 WHERE "e f" <> 0.5
+>~ INSERT OR REPLACE INTO "t 3" (a) VALUES ('a'), ('B'), ('ab') RETURNING *
+3 | 'a'
+4 | 'B'
+5 | 'ab'
+>~ INSERT INTO t2 ("e f") VALUES (2.25), (4.0), (4.0) ON CONFLICT DO NOTHING
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 2 | 6 | 3 | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 2.25
+2 | 4.0
+3 | 4.0
+> SELECT rowid, * FROM "t 3" ORDER BY rowid
+1 | 1 | 'b'
+2 | 2 | 'B'
+3 | 3 | 'a'
+4 | 4 | 'B'
+5 | 5 | 'ab'
+> SELECT rowid, * FROM t4 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SAVEPOINT s0
+>~ SELECT * FROM "t 3" WHERE a = ''
+>~ INSERT INTO t2 ("e f") VALUES (2.25)
+>~ INSERT INTO t2 ("e f") SELECT 0.5 FROM "t 3" WHERE id = 6 ORDER BY "t 3".rowid LIMIT 2 RETURNING *
+>~ CREATE TRIGGER g5 BEFORE INSERT ON t2 BEGIN INSERT INTO log VALUES ('BI ' || quote(NEW."e f")); END
+>~ CREATE TRIGGER "g 6" AFTER UPDATE ON t1 BEGIN INSERT INTO log VALUES ('AU ' || quote(NEW.k) || ',' || quote(OLD.g)); END
+>~ UPDATE "t 3" NOT INDEXED SET a = lower(a) WHERE a LIKE 'a%'
+>~ DELETE FROM t2 NOT INDEXED WHERE "e f" = 0.5
+>~ SELECT * FROM t1 WHERE ("e f" IN (5, 1, 5) OR a IS NOT NULL)
+2 | 6 | 3 | 2
+>~ INSERT OR REPLACE INTO t2 ("e f") VALUES (NULL)
+>~ SELECT * FROM t1 WHERE a = 0
+>~ CREATE TRIGGER g7 AFTER DELETE ON t1 BEGIN INSERT INTO log VALUES ('AD ' || quote(OLD."e f")); END
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 2 | 6 | 3 | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 2.25
+2 | 4.0
+3 | 4.0
+4 | 2.25
+5 | NULL
+> SELECT rowid, * FROM "t 3" ORDER BY rowid
+1 | 1 | 'b'
+2 | 2 | 'B'
+3 | 3 | 'a'
+4 | 4 | 'B'
+5 | 5 | 'ab'
+> SELECT rowid, * FROM t4 ORDER BY rowid
+>~ SELECT * FROM log
+'BI NULL'
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 2 | 6 | 3 | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 2.25
+2 | 4.0
+3 | 4.0
+4 | 2.25
+5 | NULL
+> SELECT rowid, * FROM "t 3" ORDER BY rowid
+1 | 1 | 'b'
+2 | 2 | 'B'
+3 | 3 | 'a'
+4 | 4 | 'B'
+5 | 5 | 'ab'
+> SELECT rowid, * FROM t4 ORDER BY rowid
+>~ SELECT * FROM log
+'BI NULL'
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (k INT)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, k INT, b INT)
+>~ DELETE FROM t1 NOT INDEXED WHERE k >= -1
+>~ SELECT * FROM t2 WHERE id = 1
+> SELECT rowid, k FROM t1 WHERE (((k < 4 AND k <= 4) AND ((k >= 0 OR k IS NOT NULL) AND k <> -1)) OR k IS NULL) ORDER BY k, rowid LIMIT 4
+>~ BEGIN
+>~ CREATE UNIQUE INDEX i3 ON t2 (id DESC) WHERE id IS NOT NULL
+>~ CREATE TRIGGER g4 BEFORE UPDATE ON t1 BEGIN INSERT INTO log VALUES ('BU ' || quote(NEW.k) || ',' || quote(OLD.k)); END
+>~ INSERT INTO t2 (b) VALUES (-1), (4)
+>~ UPDATE t1 NOT INDEXED SET k = -k WHERE k >= NULL
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | NULL | -1
+2 | 2 | NULL | 4
+>~ SELECT * FROM log
+>~ COMMIT
+>~ UPDATE t2 NOT INDEXED SET k = 2 WHERE b >= 3 RETURNING *
+2 | 2 | 4
+>~ UPDATE OR IGNORE t1 NOT INDEXED SET k = -k WHERE k <= 6
+>~ UPDATE t2 NOT INDEXED SET k = id + 1, b = -k RETURNING *
+1 | 2 | NULL
+2 | 3 | -2
+>~ UPDATE t1 NOT INDEXED SET k = 0 WHERE (k > -1 AND k IS NULL)
+>~ UPDATE t2 NOT INDEXED SET id = abs(id), b = k + 1 WHERE b IS NOT NULL
+>~ SELECT * FROM t2 WHERE k IN (-1, 3, NULL)
+2 | 3 | 4
+>~ SAVEPOINT s0
+>~ SELECT * FROM t1 WHERE k <> NULL
+>~ SAVEPOINT s1
+>~ ROLLBACK TO s1
+>~ SAVEPOINT s1
+>~ ROLLBACK TO s1
+>~ INSERT OR REPLACE INTO t1 (k) VALUES (6)
+>~ SELECT k, count(*) FROM t1 WHERE (k IN (5, NULL, 4) OR k IN (2, 6, 2)) GROUP BY k
+6 | 1
+>~ ROLLBACK TO s0
+>~ INSERT INTO t1 (k) VALUES (0)
+>~ SAVEPOINT s2
+> INSERT INTO t2 (id, b) SELECT abs(b), k + -2 FROM t2 ORDER BY t2.rowid LIMIT 2
+>~ SAVEPOINT s2
+>~ UPDATE t2 NOT INDEXED SET k = NULL, id = abs(id) WHERE id > -1 RETURNING *
+1 | NULL | NULL
+2 | NULL | 4
+3 | NULL | 0
+4 | NULL | 1
+>~ COMMIT
+>~ UPDATE t1 NOT INDEXED SET k = k + 1
+>~ SELECT x.*, y.* FROM t2 x JOIN t2 y ON x.id = y.b WHERE x.b = 5
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | NULL | NULL
+2 | 2 | NULL | 4
+3 | 3 | NULL | 0
+4 | 4 | NULL | 1
+>~ SELECT * FROM log
+'BU 1,0'
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | NULL | NULL
+2 | 2 | NULL | 4
+3 | 3 | NULL | 0
+4 | 4 | NULL | 1
+>~ SELECT * FROM log
+'BU 1,0'
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 ("e f" REAL NOT NULL, b TEXT NOT NULL, c TEXT NOT NULL, PRIMARY KEY ("e f", b))
+>~ CREATE TABLE t2 (a INT CHECK (a < 9), c REAL DEFAULT -3.5, b INT, "e f" INT)
+>~ CREATE TABLE t3 (id INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT DEFAULT '', a INT NOT NULL)
+>~ INSERT INTO t1 ("e f", b, c) SELECT c * 2, 'b', 'c d' FROM t2 WHERE "e f" = NULL ORDER BY t2.rowid LIMIT 1 RETURNING *
+>~ INSERT OR IGNORE INTO t3 (id, k, a) VALUES (3, 'b', -1), (NULL, 'c d', 0), (NULL, 'B', 1) RETURNING *
+3 | 'b' | -1
+4 | 'c d' | 0
+5 | 'B' | 1
+>~ BEGIN
+>~ INSERT INTO t1 ("e f", b, c) VALUES (4.0, 'ab', 'ab'), (1.5, 'a', 'B'), (-3.5, 'b', NULL) ON CONFLICT DO NOTHING RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+3 | 3 | 'b' | -1
+4 | 4 | 'c d' | 0
+5 | 5 | 'B' | 1
+>~ SELECT * FROM log
+>~ INSERT INTO t1 ("e f", b, c) VALUES (2.25, 'ab', NULL)
+error
+>~ CREATE VIEW v4 AS SELECT id AS w0, a AS w1 FROM t3 WHERE k IS NOT NULL
+>~ SAVEPOINT s2
+>~ RELEASE s2
+>~ SELECT * FROM t2 WHERE c = 2.25
+>~ ROLLBACK TO s2
+error
+>~ CREATE UNIQUE INDEX i5 ON t3 (a, id)
+>~ CREATE VIEW v6 AS SELECT c AS w0, b AS w1 FROM t1 WHERE c IS NULL
+>~ INSERT INTO t3 (k, a) VALUES ('B', 2), ('a', 6), ('', -1)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+3 | 3 | 'b' | -1
+4 | 4 | 'c d' | 0
+5 | 5 | 'B' | 1
+6 | 6 | 'B' | 2
+7 | 7 | 'a' | 6
+8 | 8 | '' | -1
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+3 | -1
+4 | 0
+5 | 1
+6 | 2
+7 | 6
+8 | -1
+>~ SELECT * FROM v6
+>~ COMMIT
+>~ BEGIN
+>~ INSERT INTO t1 (b, c) VALUES ('b', 'b')
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+3 | 3 | 'b' | -1
+4 | 4 | 'c d' | 0
+5 | 5 | 'B' | 1
+6 | 6 | 'B' | 2
+7 | 7 | 'a' | 6
+8 | 8 | '' | -1
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+3 | -1
+4 | 0
+5 | 1
+6 | 2
+7 | 6
+8 | -1
+>~ SELECT * FROM v6
+>~ SELECT x.*, y.* FROM t3 x FULL JOIN t3 y ON x.k = y.k WHERE x.a IN (NULL, 3, 5)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+3 | 3 | 'b' | -1
+4 | 4 | 'c d' | 0
+5 | 5 | 'B' | 1
+6 | 6 | 'B' | 2
+7 | 7 | 'a' | 6
+8 | 8 | '' | -1
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+3 | -1
+4 | 0
+5 | 1
+6 | 2
+7 | 6
+8 | -1
+>~ SELECT * FROM v6
+>~ INSERT INTO t2 (a, c, b) VALUES (5, NULL, -1) RETURNING *
+5 | NULL | -1 | NULL
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 5 | NULL | -1 | NULL
+> SELECT rowid, * FROM t3 ORDER BY rowid
+3 | 3 | 'b' | -1
+4 | 4 | 'c d' | 0
+5 | 5 | 'B' | 1
+6 | 6 | 'B' | 2
+7 | 7 | 'a' | 6
+8 | 8 | '' | -1
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+3 | -1
+4 | 0
+5 | 1
+6 | 2
+7 | 6
+8 | -1
+>~ SELECT * FROM v6
+> SELECT rowid, "e f" FROM t1 WHERE ("e f" IS NULL AND "e f" IS NULL) ORDER BY "e f", rowid LIMIT 2
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 5 | NULL | -1 | NULL
+> SELECT rowid, * FROM t3 ORDER BY rowid
+3 | 3 | 'b' | -1
+4 | 4 | 'c d' | 0
+5 | 5 | 'B' | 1
+6 | 6 | 'B' | 2
+7 | 7 | 'a' | 6
+8 | 8 | '' | -1
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+3 | -1
+4 | 0
+5 | 1
+6 | 2
+7 | 6
+8 | -1
+>~ SELECT * FROM v6
+>~ SAVEPOINT s1
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 5 | NULL | -1 | NULL
+> SELECT rowid, * FROM t3 ORDER BY rowid
+3 | 3 | 'b' | -1
+4 | 4 | 'c d' | 0
+5 | 5 | 'B' | 1
+6 | 6 | 'B' | 2
+7 | 7 | 'a' | 6
+8 | 8 | '' | -1
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+3 | -1
+4 | 0
+5 | 1
+6 | 2
+7 | 6
+8 | -1
+>~ SELECT * FROM v6
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 5 | NULL | -1 | NULL
+> SELECT rowid, * FROM t3 ORDER BY rowid
+3 | 3 | 'b' | -1
+4 | 4 | 'c d' | 0
+5 | 5 | 'B' | 1
+6 | 6 | 'B' | 2
+7 | 7 | 'a' | 6
+8 | 8 | '' | -1
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+3 | -1
+4 | 0
+5 | 1
+6 | 2
+7 | 6
+8 | -1
+>~ SELECT * FROM v6
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (id INTEGER PRIMARY KEY, b INT CHECK (b < 9), "e f" INT UNIQUE, c REAL NOT NULL, k INT NOT NULL REFERENCES t1 (id))
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY AUTOINCREMENT, b INT, a INT)
+>~ INSERT INTO t1 (b, "e f", c, k) VALUES (NULL, 6, 4.0, 1) RETURNING *
+1 | NULL | 6 | 4.0 | 1
+>~ BEGIN
+>~ INSERT INTO t1 (b, "e f", c, k) VALUES (NULL, NULL, 4.0, 5), (3, 6, 0.5, 1)
+error
+>~ CREATE INDEX i3 ON t2 (b + 1, a)
+>~ ROLLBACK
+>~ SELECT * FROM t1 WHERE b IS NULL
+1 | NULL | 6 | 4.0 | 1
+> SELECT rowid, k FROM t1 WHERE k IN (0, NULL, 3) ORDER BY k, rowid LIMIT 2
+>~ DELETE FROM t2 NOT INDEXED WHERE (a = NULL AND id IS NOT NULL)
+>~ BEGIN
+>~ CREATE INDEX i4 ON t1 (c)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | NULL | 6 | 4.0 | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ CREATE TABLE t5 (id INTEGER PRIMARY KEY, k INT DEFAULT NULL REFERENCES t5 ON DELETE CASCADE ON UPDATE SET NULL, "e f" TEXT DEFAULT 'b', d INT, g INT AS (coalesce(length(k), 0) + 1) STORED)
+>~ UPDATE OR REPLACE t1 NOT INDEXED SET "e f" = coalesce(k, 3) WHERE c = 1.5 RETURNING *
+>~ INSERT OR IGNORE INTO t5 (k, d) VALUES (3, -1), (-1, 2)
+error
+>~ INSERT INTO t1 ("e f", c, k) VALUES (3, 0.5, 2), (0, 1.5, 4) ON CONFLICT DO NOTHING
+error
+>~ SELECT id, count(*) FROM t5 GROUP BY id
+>~ CREATE UNIQUE INDEX i6 ON t2 (b DESC, id) WHERE b IS NOT NULL
+>~ SELECT * FROM t5 WHERE k <= 2
+>~ DELETE FROM t5 NOT INDEXED WHERE d IS NOT NULL
+> SELECT rowid, b FROM t2 WHERE (id <= 0 AND a >= 0) ORDER BY b, rowid LIMIT 5
+> INSERT INTO t2 (id, b, a) SELECT -g, g + -2, 1 FROM t5 ORDER BY t5.rowid LIMIT 4
+>~ INSERT INTO t2 (b, a) VALUES (3, 1), (-1, -1), (6, 5) ON CONFLICT DO NOTHING
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | NULL | 6 | 4.0 | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 3 | 1
+2 | 2 | -1 | -1
+3 | 3 | 6 | 5
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 1 | NULL | 6 | 4.0 | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 3 | 1
+2 | 2 | -1 | -1
+3 | 3 | 6 | 5
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (b REAL, d REAL UNIQUE, a INT NOT NULL)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, b TEXT UNIQUE NOT NULL, d REAL UNIQUE NOT NULL)
+>~ CREATE TABLE t3 (b TEXT UNIQUE NOT NULL)
+>~ INSERT INTO t2 (id, b, d) VALUES (6, 'B', 4.0)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+6 | 6 | 'B' | 4.0
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+> INSERT INTO t3 (b) SELECT '' FROM t3 WHERE b = 'ab' ORDER BY t3.rowid LIMIT 4
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+6 | 6 | 'B' | 4.0
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM t1 WHERE b IS NULL
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+6 | 6 | 'B' | 4.0
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ DELETE FROM t1 NOT INDEXED WHERE b IS NULL
+>~ BEGIN
+>~ UPDATE t3 NOT INDEXED SET b = 'c d' WHERE b IS NULL
+>~ INSERT INTO t2 (d) VALUES (0.5) RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+6 | 6 | 'B' | 4.0
+> SELECT rowid, * FROM t3 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT OR IGNORE INTO t2 (b, d) VALUES ('a', 2.25)
+>~ COMMIT
+>~ SELECT x.*, y.* FROM t2 x LEFT JOIN t1 y ON x.id = y.a WHERE x.id <> NULL
+>~ SAVEPOINT s0
+>~ ROLLBACK TO s0
+>~ UPDATE t1 NOT INDEXED SET d = 1.5 WHERE a <= 5
+>~ UPDATE t3 NOT INDEXED SET b = upper(b) WHERE b = ''
+> INSERT INTO t2 (b, d) SELECT upper(b), 0.5 FROM t2 WHERE (id = -1 OR (id > 5 AND b IS NOT NULL)) ORDER BY t2.rowid LIMIT 2
+error
+>~ RELEASE s0
+>~ CREATE INDEX i4 ON t1 (d, b DESC)
+>~ CREATE TRIGGER g5 AFTER DELETE ON t3 BEGIN INSERT INTO log VALUES ('AD ' || quote(OLD.b)); SELECT RAISE(ABORT, 'no') WHERE OLD.b = ''; END
+>~ SELECT * FROM t2 WHERE id IS NOT NULL
+6 | 'B' | 4.0
+7 | 'a' | 2.25
+>~ SELECT * FROM t2 WHERE id > -1
+6 | 'B' | 4.0
+7 | 'a' | 2.25
+>~ INSERT INTO t3 (b) VALUES ('c d')
+>~ BEGIN
+>~ UPDATE t3 NOT INDEXED SET b = substr(b, 1, 2)
+>~ INSERT INTO t2 (b, d) VALUES ('c d', 2.25)
+error
+>~ UPDATE OR IGNORE t3 NOT INDEXED SET b = 'b' WHERE b >= NULL
+>~ DELETE FROM t3 NOT INDEXED WHERE b IS NULL RETURNING *
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+6 | 6 | 'B' | 4.0
+7 | 7 | 'a' | 2.25
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 'c '
+>~ SELECT * FROM log
+>~ SAVEPOINT S3
+>~ INSERT OR REPLACE INTO t2 (b, d) VALUES (NULL, 4.0)
+error
+>~ SELECT x.*, y.* FROM t1 x JOIN t3 y ON x.d = y.b WHERE x.d >= 4.0
+>~ UPDATE t3 NOT INDEXED SET b = 'B' WHERE b = 'ab'
+>~ ALTER TABLE t2 DROP COLUMN d
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM t2 ORDER BY rowid
+6 | 6 | 'B' | 4.0
+7 | 7 | 'a' | 2.25
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 'c '
+>~ SELECT * FROM log
+>~ INSERT INTO t1 (a) VALUES (4), (2), (2)
+>~ INSERT OR IGNORE INTO t3 (b) VALUES ('a')
+>~ INSERT OR IGNORE INTO t3 (b) VALUES ('a')
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | NULL | NULL | 4
+2 | NULL | NULL | 2
+3 | NULL | NULL | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+6 | 6 | 'B' | 4.0
+7 | 7 | 'a' | 2.25
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 'c '
+2 | 'a'
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | NULL | NULL | 4
+2 | NULL | NULL | 2
+3 | NULL | NULL | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+6 | 6 | 'B' | 4.0
+7 | 7 | 'a' | 2.25
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 'c '
+2 | 'a'
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (b INT, c TEXT COLLATE NOCASE)
+>~ CREATE TABLE "t 2" (a INT CHECK (a < 9))
+>~ BEGIN
+>~ COMMIT
+>~ BEGIN
+>~ INSERT INTO t1 (b, c) VALUES (NULL, 'b'), (NULL, 'ab'), (2, 'A') RETURNING *
+2 | 'A'
+NULL | 'ab'
+NULL | 'b'
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | NULL | 'b'
+2 | NULL | 'ab'
+3 | 2 | 'A'
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT OR REPLACE INTO t1 (b, c) SELECT 1, 'A' FROM "t 2" ORDER BY "t 2".rowid LIMIT 1 RETURNING *
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | NULL | 'b'
+2 | NULL | 'ab'
+3 | 2 | 'A'
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+>~ SELECT * FROM log
+>~ COMMIT
+>~ SELECT * FROM "t 2" WHERE a <> 2
+>~ INSERT OR REPLACE INTO "t 2" (a) VALUES (NULL) RETURNING *
+NULL
+>~ CREATE TABLE t3 (id INTEGER PRIMARY KEY, c TEXT)
+>~ INSERT INTO t1 (b, c) VALUES (2, 'A'), (4, 'b')
+>~ SELECT * FROM "t 2" WHERE a = 0
+>~ INSERT OR IGNORE INTO "t 2" (a) VALUES (1), (4)
+>~ INSERT INTO t1 (b, c) VALUES (0, 'A')
+>~ SELECT * FROM "t 2"
+1
+4
+NULL
+>~ INSERT INTO t1 (c) VALUES ('b'), ('c d'), (NULL) ON CONFLICT DO UPDATE SET c = upper(t1.c) RETURNING *
+NULL | 'b'
+NULL | 'c d'
+NULL | NULL
+>~ INSERT INTO t1 (b, c) VALUES (1, ''), (5, 'b')
+>~ SELECT * FROM t1 WHERE b IS NULL
+NULL | 'ab'
+NULL | 'b'
+NULL | 'b'
+NULL | 'c d'
+NULL | NULL
+>~ UPDATE t3 NOT INDEXED SET c = 'ab' WHERE id IN (-1, 5, 2)
+> SELECT rowid, a FROM "t 2" WHERE a IN (3, NULL, -1) ORDER BY a, rowid LIMIT 3
+>~ CREATE TRIGGER g4 AFTER DELETE ON t1 BEGIN INSERT INTO log VALUES ('AD ' || quote(OLD.c)); END
+>~ SELECT * FROM "t 2" WHERE a IN (5, 4, 6)
+4
+>~ ALTER TABLE t3 RENAME TO t5
+>~ UPDATE OR REPLACE t5 NOT INDEXED SET id = 2, c = substr(c, 1, 2) WHERE id < 4 RETURNING *
+>~ INSERT OR REPLACE INTO "t 2" (a) VALUES (4), (5)
+>~ INSERT OR REPLACE INTO t1 (b, c) VALUES (3, NULL), (2, 'B'), (0, '') RETURNING *
+0 | ''
+2 | 'B'
+3 | NULL
+>~ DELETE FROM t1 NOT INDEXED WHERE b = NULL
+>~ SAVEPOINT s0
+>~ INSERT INTO t5 (id) VALUES (1), (1)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+rows 14 md5 c55e511ddc74333f2f83cbdb417c2f68
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | NULL
+2 | 1
+3 | 4
+4 | 4
+5 | 5
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+>~ INSERT INTO t5 (id, c) VALUES (1, 'B')
+> SELECT rowid, * FROM t1 ORDER BY rowid
+rows 14 md5 c55e511ddc74333f2f83cbdb417c2f68
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | NULL
+2 | 1
+3 | 4
+4 | 4
+5 | 5
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | 'B'
+>~ SELECT * FROM log
+>~ SAVEPOINT s1
+>~ INSERT INTO "t 2" (a) VALUES (4) RETURNING *
+4
+> SELECT rowid, b FROM t1 WHERE c IS NOT NULL ORDER BY b, rowid LIMIT 2
+1 | NULL
+2 | NULL
+>~ UPDATE t1 NOT INDEXED SET b = 2
+>~ ROLLBACK TO s1
+>~ SAVEPOINT s1
+>~ UPDATE OR REPLACE t5 NOT INDEXED SET id = 6 WHERE id IN (3, 5, NULL)
+>~ SAVEPOINT S3
+>~ RELEASE S3
+>~ CREATE TABLE t6 (b INT NOT NULL REFERENCES t5 (id), a TEXT)
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+rows 14 md5 c55e511ddc74333f2f83cbdb417c2f68
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | NULL
+2 | 1
+3 | 4
+4 | 4
+5 | 5
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | 'B'
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+rows 14 md5 c55e511ddc74333f2f83cbdb417c2f68
+> SELECT rowid, * FROM "t 2" ORDER BY rowid
+1 | NULL
+2 | 1
+3 | 4
+4 | 4
+5 | 5
+> SELECT rowid, * FROM t5 ORDER BY rowid
+1 | 1 | 'B'
+> SELECT rowid, * FROM t6 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (k TEXT, c REAL, a INT, g INT AS (coalesce(length(k), 0) + 1) STORED)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, b INT DEFAULT 0, "e f" INT REFERENCES t2 (id) ON DELETE RESTRICT ON UPDATE SET DEFAULT, d INT UNIQUE, k INT REFERENCES t2 (id) ON DELETE SET DEFAULT, g INT AS (coalesce(length(b), 0) + 1) STORED)
+>~ UPDATE t2 NOT INDEXED SET b = "e f" + 1 WHERE k <> 1 RETURNING *
+>~ INSERT OR IGNORE INTO t2 (b, d, k) VALUES (2, 0, 4), (1, 6, 3), (5, NULL, -1) RETURNING *
+error
+>~ INSERT INTO t1 (k, c, a) VALUES ('B', NULL, 2) ON CONFLICT DO NOTHING
+>~ BEGIN
+>~ INSERT INTO t2 (id, b, "e f", d) VALUES (8, -1, 1, 0) RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'B' | NULL | 2 | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+> INSERT INTO t1 (k, a) SELECT 'B', 4 FROM t1 WHERE k LIKE '%b%' ORDER BY t1.rowid LIMIT 1
+> INSERT INTO t1 (k, c, a) SELECT NULL, 1.5, -id FROM t2 WHERE k = 6 ORDER BY t2.rowid LIMIT 4 ON CONFLICT DO UPDATE SET c = excluded.c
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'B' | NULL | 2 | 2
+2 | 'B' | NULL | 4 | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ COMMIT
+>~ SAVEPOINT s0
+>~ UPDATE OR REPLACE t2 NOT INDEXED SET k = abs(id) WHERE (id <= 2 AND d IN (1, 1, 6))
+>~ INSERT OR REPLACE INTO t1 (c, a) VALUES (NULL, NULL), (2.25, 1), (-3.5, 4)
+>~ INSERT OR IGNORE INTO t1 (k, c) VALUES ('B', 2.25), ('c d', -3.5)
+>~ INSERT INTO t1 (k, c, a) VALUES ('c d', 2.25, NULL), ('c d', 0.5, NULL), ('c d', 1.5, 5)
+>~ ROLLBACK TO s0
+>~ SAVEPOINT s1
+>~ UPDATE t2 NOT INDEXED SET d = -d WHERE ("e f" = 1 AND k IS NULL)
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'B' | NULL | 2 | 2
+2 | 'B' | NULL | 4 | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ UPDATE OR REPLACE t2 NOT INDEXED SET k = b + 2 WHERE k >= 4
+>~ INSERT OR IGNORE INTO t2 (b, "e f", d) VALUES (3, -1, 2), (1, 3, 1), (0, 4, 3) RETURNING *
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'B' | NULL | 2 | 2
+2 | 'B' | NULL | 4 | 2
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SAVEPOINT s1
+>~ ROLLBACK TO s1
+>~ DELETE FROM t2 NOT INDEXED WHERE (g IS NOT NULL OR k <= 4) RETURNING *
+>~ UPDATE OR IGNORE t1 NOT INDEXED SET a = 6 WHERE g < 6
+>~ INSERT OR REPLACE INTO t1 (k, c, a) VALUES (NULL, 4.0, 3) RETURNING *
+NULL | 4.0 | 3 | 1
+>~ RELEASE s1
+> SELECT rowid, c FROM t1 WHERE a IS NOT NULL ORDER BY c, rowid LIMIT 5
+1 | NULL
+2 | NULL
+3 | 4.0
+>~ SAVEPOINT s2
+>~ SAVEPOINT S3
+>~ SELECT * FROM t1 WHERE c = 0.5
+>~ CREATE VIEW v3 AS SELECT k AS w0, "e f" AS w1 FROM t2 WHERE (g IS NULL AND k = 1)
+> INSERT INTO t1 (k, c, a) SELECT 'a', c, a + 0 FROM t1 WHERE g < -1 ORDER BY t1.rowid LIMIT 4
+>~ SAVEPOINT S3
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'B' | NULL | 6 | 2
+2 | 'B' | NULL | 6 | 2
+3 | NULL | 4.0 | 3 | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v3
+>~ INSERT OR REPLACE INTO t2 ("e f", d, k) VALUES (NULL, 3, 3)
+error
+>~ INSERT INTO t2 (id, b, "e f", d, k) VALUES (4, 2, 6, -1, 4)
+error
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'B' | NULL | 6 | 2
+2 | 'B' | NULL | 6 | 2
+3 | NULL | 4.0 | 3 | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v3
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'B' | NULL | 6 | 2
+2 | 'B' | NULL | 6 | 2
+3 | NULL | 4.0 | 3 | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v3
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 'B' | NULL | 6 | 2
+2 | 'B' | NULL | 6 | 2
+3 | NULL | 4.0 | 3 | 1
+> SELECT rowid, * FROM t2 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v3
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (a REAL DEFAULT -3.5)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, "e f" TEXT UNIQUE DEFAULT 'c d', a INT DEFAULT 6 REFERENCES t2 (id) ON UPDATE CASCADE, UNIQUE (a, "e f"))
+>~ CREATE TABLE t3 (k TEXT, g INT AS (coalesce(length(k), 0) + 1) VIRTUAL)
+>~ UPDATE OR IGNORE t2 NOT INDEXED SET a = id WHERE (a IS NOT NULL AND "e f" <= 'b') RETURNING *
+>~ SELECT * FROM t3 WHERE g = 6
+>~ UPDATE t1 NOT INDEXED SET a = NULL WHERE a IN (1.5, 1.5, 2.25)
+>~ SELECT a, count(*) FROM t1 WHERE a = 2.25 GROUP BY a
+>~ BEGIN
+>~ INSERT OR REPLACE INTO t1 (a) VALUES (4.0), (4.0) RETURNING *
+4.0
+4.0
+>~ COMMIT
+>~ BEGIN
+>~ UPDATE t3 NOT INDEXED SET k = 'ab' WHERE g > NULL
+>~ SELECT * FROM t2 WHERE a IS NOT NULL
+>~ UPDATE t3 NOT INDEXED SET k = upper(k)
+> INSERT OR IGNORE INTO t1 (a) SELECT 2.25 FROM t3 WHERE g > 1 ORDER BY t3.rowid LIMIT 3
+>~ COMMIT
+>~ BEGIN
+>~ INSERT INTO t3 (k) VALUES ('a') ON CONFLICT DO UPDATE SET k = t3.k RETURNING *
+'a' | 2
+> INSERT INTO t1 (a) SELECT 4.0 FROM t2 ORDER BY t2.rowid LIMIT 3
+>~ INSERT INTO t1 (a) VALUES (4.0)
+>~ ALTER TABLE t3 RENAME COLUMN g TO c4
+>~ SAVEPOINT s1
+>~ CREATE TABLE t5 (id INTEGER PRIMARY KEY, k TEXT, "e f" TEXT COLLATE NOCASE DEFAULT 'b', b TEXT)
+>~ SAVEPOINT S3
+>~ UPDATE t2 NOT INDEXED SET "e f" = 'a' WHERE "e f" IS NULL
+>~ CREATE TRIGGER g6 AFTER INSERT ON t3 BEGIN INSERT INTO log VALUES ('AI ' || quote(NEW.c4)); SELECT RAISE(IGNORE) WHERE NEW.c4 = 6; END
+>~ COMMIT
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 4.0
+2 | 4.0
+3 | 4.0
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 'a' | 2
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+> SELECT rowid, * FROM t1 ORDER BY rowid
+1 | 4.0
+2 | 4.0
+3 | 4.0
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 'a' | 2
+> SELECT rowid, * FROM t5 ORDER BY rowid
+>~ SELECT * FROM log
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ CREATE TABLE t1 (k INT UNIQUE DEFAULT 6 NOT NULL, d TEXT COLLATE NOCASE NOT NULL, c INT DEFAULT 2, PRIMARY KEY (k, d))
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, c REAL, a INT UNIQUE DEFAULT 6, "e f" TEXT UNIQUE, k TEXT COLLATE NOCASE)
+>~ SAVEPOINT s0
+>~ ROLLBACK TO s0
+>~ UPDATE t1 NOT INDEXED SET k = coalesce(c, 3) WHERE d IS NOT NULL
+>~ ROLLBACK TO s0
+>~ INSERT INTO t2 (id, c, "e f", k) VALUES (NULL, 0.5, 'c d', 'b') ON CONFLICT DO NOTHING RETURNING *
+1 | 0.5 | 6 | 'c d' | 'b'
+>~ SELECT x.*, y.* FROM t2 x JOIN t1 y ON x.c = y.d WHERE x.k IS NOT NULL
+>~ SAVEPOINT s1
+>~ INSERT INTO t2 (a, "e f", k) VALUES (NULL, 'B', 'c d')
+> SELECT rowid, c FROM t1 WHERE k >= 0 ORDER BY c, rowid LIMIT 4
+>~ SELECT x.*, y.* FROM t1 x JOIN t2 y ON x.d = y.k WHERE x.k IN (6, 5, NULL)
+>~ INSERT INTO t1 (k, d) VALUES (3, NULL), (NULL, 'B') RETURNING *
+error
+>~ CREATE TRIGGER g3 AFTER UPDATE ON t2 BEGIN INSERT INTO log VALUES ('AU ' || quote(NEW.c) || ',' || quote(OLD.id)); END
+> SELECT rowid, c FROM t1 WHERE c = 2 ORDER BY c, rowid LIMIT 4
+>~ INSERT OR REPLACE INTO t2 (c, a, "e f", k) SELECT c * 2, -1, 'B', upper("e f") FROM t2 ORDER BY t2.rowid LIMIT 1 RETURNING *
+3 | 1.0 | -1 | 'B' | 'C D'
+>~ INSERT INTO t1 (k, d, c) SELECT k + -2, substr(d, 1, 2), c + -1 FROM t1 ORDER BY t1.rowid LIMIT 2 RETURNING *
+>~ CREATE TRIGGER g4 AFTER DELETE ON t2 WHEN OLD.a = 2 BEGIN INSERT INTO log VALUES ('AD ' || quote(OLD."e f")); SELECT RAISE(IGNORE) WHERE OLD.k = 'ab'; END
+>~ INSERT INTO t1 (k, d, c) VALUES (5, 'B', 3), (4, 'c d', 5) RETURNING *
+4 | 'c d' | 5
+5 | 'B' | 3
+> INSERT INTO t1 (k, d, c) SELECT -id, upper("e f"), id FROM t2 WHERE "e f" IS NULL ORDER BY t2.rowid LIMIT 1
+>~ SELECT * FROM t1 WHERE k = 5
+5 | 'B' | 3
+>~ ROLLBACK TO s0
+>~ SELECT * FROM t1 WHERE c IN (-1, 2, 2)
+>~ SELECT * FROM t2 WHERE "e f" IS NOT NULL
+>~ UPDATE t2 NOT INDEXED SET a = 3
+>~ ALTER TABLE t2 RENAME TO t5
+>~ ALTER TABLE t5 RENAME TO "t 6"
+>~ COMMIT
+>~ CREATE VIEW v7 AS SELECT "e f" AS w0, a AS w1 FROM "t 6" WHERE a < 0
+>~ CREATE INDEX "i 8" ON t1 (k)
+>~ UPDATE t1 NOT INDEXED SET k = k + -2 WHERE d LIKE 'a%'
+>~ SELECT * FROM t1 WHERE d IS NOT NULL
+>~ INSERT OR IGNORE INTO "t 6" (id, c, "e f", k) VALUES (NULL, 1.5, 'B', 'c d')
+>~ CREATE INDEX i9 ON "t 6" (id)
+>~ DELETE FROM t1 NOT INDEXED WHERE d IN ('ab', 'a', 'B') RETURNING *
+>~ DELETE FROM t1 NOT INDEXED WHERE c >= 4
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM "t 6" ORDER BY rowid
+1 | 1 | 1.5 | 6 | 'B' | 'c d'
+>~ SELECT * FROM log
+>~ SELECT * FROM v7
+> SELECT rowid, * FROM t1 ORDER BY rowid
+> SELECT rowid, * FROM "t 6" ORDER BY rowid
+1 | 1 | 1.5 | 6 | 'B' | 'c d'
+>~ SELECT * FROM log
+>~ SELECT * FROM v7
+
+# new database
+>~ CREATE TABLE log (m TEXT)
+>~ PRAGMA recursive_triggers = on
+>~ CREATE TABLE "t 1" ("e f" INT DEFAULT -1)
+>~ CREATE TABLE t2 (id INTEGER PRIMARY KEY, c INT)
+>~ CREATE TABLE t3 (id INTEGER PRIMARY KEY, "e f" INT UNIQUE, a REAL DEFAULT 1.5)
+>~ SELECT * FROM t3 WHERE id <> 2
+>~ CREATE VIEW v4 AS SELECT c AS w0, id AS w1 FROM t2 WHERE id = NULL
+>~ DELETE FROM "t 1" NOT INDEXED
+>~ UPDATE OR REPLACE t2 NOT INDEXED SET id = 0, c = 2 WHERE ((id IN (6, 1, 1) OR (id IS NOT NULL AND id IN (NULL, 1, -1))) OR (c IN (4, 0, 6) OR (id IN (1, 1, -1) OR (id >= 4 OR id IS NULL))))
+>~ BEGIN
+>~ INSERT INTO t3 (id, "e f", a) VALUES (NULL, 0, 1.5), (7, NULL, 4.0) ON CONFLICT DO NOTHING
+>~ DELETE FROM "t 1" NOT INDEXED WHERE "e f" IS NOT NULL
+>~ INSERT OR REPLACE INTO "t 1" ("e f") VALUES (0)
+>~ CREATE INDEX i5 ON "t 1" ("e f")
+>~ ALTER TABLE t2 DROP COLUMN c
+error
+>~ UPDATE "t 1" NOT INDEXED SET "e f" = "e f" WHERE (("e f" > 0 OR "e f" > 4) OR "e f" = NULL)
+>~ COMMIT
+>~ SAVEPOINT s0
+>~ INSERT OR REPLACE INTO "t 1" ("e f") VALUES (-1)
+>~ ALTER TABLE t3 RENAME TO t6
+>~ ROLLBACK TO s0
+>~ ROLLBACK TO s0
+>~ RELEASE s0
+>~ CREATE TRIGGER g7 AFTER UPDATE ON t2 BEGIN INSERT INTO log VALUES ('AU ' || quote(NEW.c) || ',' || quote(OLD.c)); UPDATE "t 1" SET "e f" = "e f" + 1 WHERE "e f" > 6; END
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+1 | 0
+> SELECT rowid, * FROM t2 ORDER BY rowid
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | 0 | 1.5
+7 | 7 | NULL | 4.0
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+>~ UPDATE "t 1" NOT INDEXED SET "e f" = coalesce("e f", 3) WHERE ("e f" IN (NULL, 5, 0) OR "e f" IS NULL)
+>~ DELETE FROM "t 1" NOT INDEXED WHERE "e f" IS NOT NULL
+>~ INSERT INTO t2 (c) VALUES (2)
+> INSERT OR IGNORE INTO t3 ("e f", a) SELECT 0, 1.5 FROM "t 1" WHERE (("e f" = 4 OR ("e f" < 4 OR "e f" = 1)) OR "e f" >= 5) ORDER BY "t 1".rowid LIMIT 1
+>~ INSERT INTO "t 1" ("e f") VALUES (2), (1), (0) RETURNING *
+0
+1
+2
+>~ CREATE TABLE t8 (id INTEGER PRIMARY KEY, "e f" TEXT)
+>~ BEGIN
+>~ COMMIT
+>~ ALTER TABLE t8 RENAME TO t9
+>~ CREATE TABLE t10 (id INTEGER PRIMARY KEY AUTOINCREMENT, c TEXT UNIQUE, b TEXT COLLATE NOCASE, a INT REFERENCES t2 ON DELETE SET DEFAULT ON UPDATE SET DEFAULT DEFERRABLE INITIALLY DEFERRED)
+>~ SELECT x.*, y.* FROM t3 x FULL JOIN t9 y ON x."e f" = y.id WHERE x."e f" < 2
+1 | 0 | 1.5 | NULL | NULL
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+1 | 2
+2 | 1
+3 | 0
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 2
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | 0 | 1.5
+7 | 7 | NULL | 4.0
+> SELECT rowid, * FROM t9 ORDER BY rowid
+> SELECT rowid, * FROM t10 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v4
+> SELECT rowid, * FROM "t 1" ORDER BY rowid
+1 | 2
+2 | 1
+3 | 0
+> SELECT rowid, * FROM t2 ORDER BY rowid
+1 | 1 | 2
+> SELECT rowid, * FROM t3 ORDER BY rowid
+1 | 1 | 0 | 1.5
+7 | 7 | NULL | 4.0
+> SELECT rowid, * FROM t9 ORDER BY rowid
+> SELECT rowid, * FROM t10 ORDER BY rowid
+>~ SELECT * FROM log
+>~ SELECT * FROM v4

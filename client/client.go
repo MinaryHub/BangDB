@@ -138,7 +138,7 @@ func decodeError(p []byte) error {
 	if len(p) == 0 {
 		return &Error{Message: "bangdb: server error"}
 	}
-	return &Error{Code: p[0], Message: string(p[1:])}
+	return &Error{Code: p[0] &^ wire.CodeTxChanged, Message: string(p[1:])}
 }
 
 // Close closes the connection; the server rolls back an open transaction.
@@ -366,6 +366,9 @@ func (r *Rows) handleEnd(typ byte, payload []byte) {
 		r.c.inTx = rd.Byte() == 1
 		r.finish()
 	case wire.Error:
+		if len(payload) > 0 && payload[0]&wire.CodeTxChanged != 0 {
+			r.c.inTx = !r.c.inTx
+		}
 		r.fail(decodeError(payload))
 	default:
 		r.fail(r.c.broken(fmt.Errorf("unexpected message %q", typ)))

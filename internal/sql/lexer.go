@@ -74,22 +74,15 @@ func lex(src string) ([]token, error) {
 			toks = append(toks, token{tIdent, word, start})
 		case c >= '0' && c <= '9' || c == '.' && i+1 < len(src) && src[i+1] >= '0' && src[i+1] <= '9':
 			start := i
-			for i < len(src) && (src[i] >= '0' && src[i] <= '9' || src[i] == '.') {
-				i++
-			}
-			if i < len(src) && (src[i] == 'e' || src[i] == 'E') {
-				j := i + 1
-				if j < len(src) && (src[j] == '+' || src[j] == '-') {
-					j++
+			text, n, ok := lexNumber(src, i)
+			i = n
+			if !ok || i < len(src) && isIdentPart(src[i]) {
+				for i < len(src) && isIdentPart(src[i]) {
+					i++
 				}
-				if j < len(src) && src[j] >= '0' && src[j] <= '9' {
-					i = j
-					for i < len(src) && src[i] >= '0' && src[i] <= '9' {
-						i++
-					}
-				}
+				return nil, &SyntaxError{start, "malformed number " + src[start:i]}
 			}
-			toks = append(toks, token{tNumber, src[start:i], start})
+			toks = append(toks, token{tNumber, text, start})
 		case c == '\'':
 			s, n, err := lexString(src, i)
 			if err != nil {
@@ -140,7 +133,7 @@ func lex(src string) ([]token, error) {
 				continue
 			}
 			switch two {
-			case "<=", ">=", "!=", "<>", "||", "==", "->":
+			case "<=", ">=", "!=", "<>", "||", "==", "->", "<<", ">>", "::":
 				if two == "<>" {
 					two = "!="
 				}
@@ -151,7 +144,7 @@ func lex(src string) ([]token, error) {
 				i += 2
 				continue
 			}
-			if strings.IndexByte("(),.;*+-/%=<>", c) < 0 {
+			if strings.IndexByte("(),.;*+-/%=<>&|~", c) < 0 {
 				return nil, &SyntaxError{i, fmt.Sprintf("unexpected character %q", c)}
 			}
 			toks = append(toks, token{tOp, string(c), i})
@@ -160,6 +153,48 @@ func lex(src string) ([]token, error) {
 	}
 	toks = append(toks, token{tEOF, "", len(src)})
 	return toks, nil
+}
+
+// lexNumber reads a decimal or 0x number at i. Digits may be separated by
+// single underscores (1_000_000), which are left out of the result.
+func lexNumber(src string, i int) (text string, end int, ok bool) {
+	digits := func(valid func(byte) bool) bool {
+		n := 0
+		for i < len(src) {
+			if valid(src[i]) {
+				n++
+			} else if !(src[i] == '_' && n > 0 && valid(src[i-1]) && i+1 < len(src) && valid(src[i+1])) {
+				break
+			}
+			i++
+		}
+		return n > 0
+	}
+	start := i
+	ok = true
+	if src[i] == '0' && i+1 < len(src) && (src[i+1] == 'x' || src[i+1] == 'X') {
+		i += 2
+		ok = digits(isHexDigit)
+	} else {
+		digits(isDigit)
+		if i < len(src) && src[i] == '.' {
+			i++
+			digits(isDigit)
+		}
+		if i < len(src) && (src[i] == 'e' || src[i] == 'E') {
+			i++
+			if i < len(src) && (src[i] == '+' || src[i] == '-') {
+				i++
+			}
+			ok = digits(isDigit)
+		}
+	}
+	return strings.ReplaceAll(src[start:i], "_", ""), i, ok
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+func isHexDigit(c byte) bool {
+	return isDigit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
 
 func lexString(src string, i int) (string, int, error) {

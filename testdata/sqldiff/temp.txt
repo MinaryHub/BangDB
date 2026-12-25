@@ -1,0 +1,396 @@
+# TEMP tables, views and triggers.
+
+> CREATE TABLE t(a INTEGER PRIMARY KEY, b)
+> INSERT INTO t VALUES (1,'main1'),(2,'main2')
+> CREATE TEMP TABLE t(a INTEGER PRIMARY KEY, b UNIQUE)
+> SELECT count(*) FROM t
+0
+> INSERT INTO t VALUES (10,'temp10')
+> SELECT * FROM t
+10 | 'temp10'
+> SELECT * FROM main.t
+1 | 'main1'
+2 | 'main2'
+> SELECT * FROM temp.t
+10 | 'temp10'
+> SELECT * FROM temp.t x JOIN main.t y ON x.a > y.a ORDER BY y.a
+10 | 'temp10' | 1 | 'main1'
+10 | 'temp10' | 2 | 'main2'
+> SELECT main.t.b FROM main.t
+'main1'
+'main2'
+> SELECT temp.t.b FROM temp.t
+'temp10'
+> SELECT t.a FROM main.t, temp.t
+error
+> UPDATE t SET b = b || '!' 
+> UPDATE main.t SET b = b || '?' WHERE a = 1
+> SELECT * FROM t UNION ALL SELECT * FROM main.t
+10 | 'temp10!'
+1 | 'main1?'
+2 | 'main2'
+> DELETE FROM main.t WHERE a = 2
+> SELECT count(*) FROM main.t
+1
+> INSERT INTO temp.t(b) SELECT b FROM main.t
+> SELECT * FROM t
+10 | 'temp10!'
+11 | 'main1?'
+> INSERT INTO t(b) VALUES ('temp10!')
+error
+> CREATE VIEW v AS SELECT a, b FROM t
+> SELECT * FROM v
+1 | 'main1?'
+> CREATE TEMP VIEW tv AS SELECT a, b FROM t
+> SELECT * FROM tv
+10 | 'temp10!'
+11 | 'main1?'
+> CREATE TEMP VIEW v AS SELECT 'tempview' x
+> SELECT * FROM v
+'tempview'
+> SELECT * FROM main.v
+1 | 'main1?'
+> SELECT type, name, tbl_name FROM sqlite_temp_schema WHERE sql IS NOT NULL ORDER BY 2, 1
+'table' | 't' | 't'
+'view' | 'tv' | 'tv'
+'view' | 'v' | 'v'
+> SELECT sql FROM sqlite_temp_master WHERE type = 'view' ORDER BY name
+'CREATE VIEW tv AS SELECT a, b FROM t'
+'CREATE VIEW v AS SELECT 'tempview' x'
+> SELECT name FROM temp.sqlite_master WHERE type = 'table'
+'t'
+> DROP VIEW v
+> SELECT * FROM v
+1 | 'main1?'
+> DROP VIEW v
+> SELECT * FROM v
+error
+> CREATE TABLE log(x)
+> CREATE TEMP TRIGGER tr AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES ('temp trig ' || new.b); END
+> INSERT INTO main.t VALUES (5, 'five')
+> INSERT INTO t VALUES (55, 'fifty')
+> SELECT * FROM log
+'temp trig five'
+> CREATE TRIGGER tr2 AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('tr2 ' || new.b); END
+> INSERT INTO main.t VALUES (6, 'six')
+> INSERT INTO t VALUES (66, 'sixtysix')
+> SELECT * FROM log
+'temp trig five'
+'temp trig six'
+'tr2 sixtysix'
+> SELECT name, tbl_name, sql FROM sqlite_temp_schema WHERE type='trigger' ORDER BY 1
+'tr' | 't' | 'CREATE TRIGGER tr AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES ('temp trig ' || new.b); END'
+'tr2' | 't' | 'CREATE TRIGGER tr2 AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('tr2 ' || new.b); END'
+> SELECT name FROM sqlite_schema WHERE type = 'trigger'
+> CREATE TRIGGER main.tr3 AFTER DELETE ON t BEGIN INSERT INTO log VALUES ('tr3 ' || old.b); DELETE FROM t WHERE a = 6; END
+> DELETE FROM main.t WHERE a = 5
+> SELECT * FROM log
+'temp trig five'
+'temp trig six'
+'tr2 sixtysix'
+'tr3 five'
+> SELECT * FROM main.t
+1 | 'main1?'
+> SELECT * FROM t
+10 | 'temp10!'
+11 | 'main1?'
+55 | 'fifty'
+66 | 'sixtysix'
+> DROP TABLE t
+> SELECT * FROM t
+1 | 'main1?'
+> SELECT name FROM sqlite_temp_schema ORDER BY 1
+'tr'
+'tv'
+> DROP TRIGGER tr
+> SELECT name FROM sqlite_temp_schema ORDER BY 1
+'tv'
+> SELECT * FROM tv
+1 | 'main1?'
+> CREATE TEMP TABLE c AS SELECT a, b FROM t
+> SELECT * FROM c
+1 | 'main1?'
+> CREATE TABLE temp.d(x, y DEFAULT 5)
+> INSERT INTO d(x) VALUES (1)
+> SELECT * FROM d
+1 | 5
+> SELECT name FROM sqlite_schema WHERE name IN ('c','d')
+> CREATE TEMP TABLE main.e(x)
+error
+> CREATE TEMPORARY TABLE temp.e(x INTEGER PRIMARY KEY AUTOINCREMENT, y)
+> INSERT INTO e(y) VALUES ('a'),('b')
+> DELETE FROM e
+> INSERT INTO e(y) VALUES ('c')
+> SELECT * FROM e
+3 | 'c'
+> SELECT * FROM temp.sqlite_sequence
+'e' | 3
+> ALTER TABLE e RENAME TO f
+> INSERT INTO f(y) VALUES ('d')
+> SELECT * FROM f
+3 | 'c'
+4 | 'd'
+> ALTER TABLE temp.f ADD COLUMN z DEFAULT 'zz'
+> SELECT * FROM f
+3 | 'c' | 'zz'
+4 | 'd' | 'zz'
+> ALTER TABLE f RENAME COLUMN y TO yy
+> SELECT yy FROM f
+'c'
+'d'
+> ALTER TABLE f DROP COLUMN z
+> SELECT * FROM f
+3 | 'c'
+4 | 'd'
+> CREATE TEMP TABLE p(id INTEGER PRIMARY KEY)
+> CREATE TEMP TABLE k(pid REFERENCES p ON DELETE CASCADE)
+> INSERT INTO p VALUES (1),(2)
+> INSERT INTO k VALUES (1),(2),(2)
+> INSERT INTO k VALUES (3)
+error
+> DELETE FROM p WHERE id = 2
+> SELECT * FROM k
+1
+> DROP TABLE IF EXISTS temp.t
+> SELECT * FROM t
+1 | 'main1?'
+> DROP TABLE temp.t
+error
+> CREATE TABLE IF NOT EXISTS k(z)
+> SELECT count(*) FROM k
+1
+> SELECT count(*) FROM main.k
+0
+> DROP TABLE main.k
+> CREATE TEMP TRIGGER bad AFTER INSERT ON nosuch BEGIN SELECT 1; END
+error
+> CREATE TRIGGER main.bad AFTER INSERT ON temp.k BEGIN SELECT 1; END
+error
+> CREATE TRIGGER main.bad AFTER INSERT ON k BEGIN SELECT 1; END
+error
+> CREATE INDEX main.badi ON k(pid)
+error
+> CREATE INDEX temp.goodi ON k(pid)
+> DROP TABLE IF EXISTS tv
+error
+> DROP VIEW IF EXISTS k
+error
+
+# indexes of both schemas
+> CREATE TABLE t (a, b)
+error
+> CREATE TABLE u (a, b)
+> CREATE TEMP TABLE u (a, b)
+> CREATE INDEX i ON t (a)
+> CREATE INDEX i ON u (a)
+> CREATE INDEX i ON u (b)
+error
+> CREATE INDEX main.j ON u (b)
+> SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'index' ORDER BY 1
+'i' | 't'
+'j' | 'u'
+> SELECT name, tbl_name FROM temp.sqlite_schema WHERE type = 'index' ORDER BY 1
+'goodi' | 'k'
+'i' | 'u'
+> SELECT name FROM pragma_index_list('u') ORDER BY 1
+'i'
+> SELECT name FROM pragma_index_list('u', 'main') ORDER BY 1
+'j'
+> SELECT name FROM pragma_table_info('u', 'temp') ORDER BY 1
+'a'
+'b'
+> DROP INDEX i
+> SELECT name, tbl_name FROM temp.sqlite_schema WHERE type = 'index' ORDER BY 1
+'goodi' | 'k'
+> DROP INDEX main.i
+> DROP INDEX i
+error
+> SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'index' ORDER BY 1
+'j' | 'u'
+> REINDEX temp.u
+> REINDEX
+> ANALYZE temp.u
+
+# transactions and savepoints cover both databases
+# new database
+> CREATE TABLE m (x)
+> BEGIN
+> CREATE TEMP TABLE a (x UNIQUE)
+> INSERT INTO a VALUES (1), (2)
+> INSERT INTO m SELECT x FROM a
+> ROLLBACK
+> SELECT * FROM a
+error
+> SELECT * FROM m
+> CREATE TEMP TABLE a (x UNIQUE)
+> BEGIN
+> INSERT INTO a VALUES (1), (2)
+> SAVEPOINT s
+> INSERT INTO a VALUES (3)
+> INSERT INTO m SELECT x FROM a
+> CREATE TEMP TABLE b AS SELECT x * 10 y FROM a
+> SAVEPOINT s2
+> DELETE FROM a
+> ROLLBACK TO s2
+> SELECT * FROM a, b ORDER BY 1, 2
+1 | 10
+1 | 20
+1 | 30
+2 | 10
+2 | 20
+2 | 30
+3 | 10
+3 | 20
+3 | 30
+> RELEASE s2
+> ROLLBACK TO s
+> SELECT * FROM a
+1
+2
+> SELECT * FROM b
+error
+> SELECT * FROM m
+> INSERT INTO a VALUES (4), (5), (1)
+error
+> SELECT * FROM a
+1
+2
+> INSERT OR FAIL INTO a VALUES (4), (5), (1)
+error
+> SELECT * FROM a
+1
+2
+4
+5
+> COMMIT
+> SELECT * FROM a
+1
+2
+4
+5
+> SAVEPOINT q
+> DROP TABLE a
+> SELECT * FROM a
+error
+> ROLLBACK TO q
+> SELECT count(*) FROM a
+4
+> RELEASE q
+> CREATE TEMP TABLE c (x INTEGER PRIMARY KEY)
+> INSERT INTO c VALUES (NULL), (NULL)
+> INSERT OR ROLLBACK INTO c VALUES (3), (1)
+error
+> SELECT * FROM c
+1
+2
+
+# a TEMP object hides the one of the database, but not from views and
+# triggers there
+# new database
+> CREATE TABLE t (x)
+> INSERT INTO t VALUES ('main')
+> CREATE VIEW v AS SELECT x FROM t
+> CREATE TABLE log (m)
+> CREATE TRIGGER r AFTER INSERT ON log BEGIN INSERT INTO t VALUES (new.m); END
+> CREATE TEMP TABLE t (x)
+> INSERT INTO t VALUES ('temp')
+> CREATE TEMP VIEW w AS SELECT x FROM t
+> SELECT * FROM v
+'main'
+> SELECT * FROM w
+'temp'
+> INSERT INTO log VALUES ('by trigger')
+> SELECT * FROM v
+'main'
+'by trigger'
+> SELECT * FROM t
+'temp'
+> WITH t AS (SELECT 'cte' x) SELECT * FROM t
+'cte'
+> WITH t AS (SELECT 'cte' x) SELECT * FROM temp.t
+'temp'
+> WITH t AS (SELECT 'cte' x) SELECT * FROM main.t ORDER BY 1
+'by trigger'
+'main'
+> SELECT 'temp' IN t, 'temp' IN main.t, 'main' IN temp.t
+1 | 0 | 0
+> UPDATE main.t SET x = (SELECT x FROM t) || '/' || x
+> SELECT * FROM main.t
+'temp/main'
+'temp/by trigger'
+> CREATE TEMP TABLE v (y)
+> SELECT * FROM v
+> SELECT * FROM main.v
+'temp/main'
+'temp/by trigger'
+> DROP TABLE t
+> SELECT * FROM w
+'temp/main'
+'temp/by trigger'
+
+# TEMP triggers on tables and views of the database
+> CREATE TABLE a (x, y)
+> CREATE VIEW av AS SELECT x FROM a
+> CREATE TEMP TABLE seen (what)
+> CREATE TEMP TRIGGER t1 AFTER INSERT ON a BEGIN INSERT INTO seen VALUES ('i' || new.x); END
+> CREATE TEMP TRIGGER t2 BEFORE UPDATE OF y ON a WHEN old.y IS NOT new.y BEGIN INSERT INTO seen VALUES ('u' || new.x); END
+> CREATE TEMP TRIGGER t3 INSTEAD OF INSERT ON av BEGIN INSERT INTO a VALUES (new.x, 'av'); END
+> INSERT INTO a VALUES (1, 1), (2, 2)
+> INSERT INTO av VALUES (3)
+> UPDATE a SET y = 2
+> UPDATE a SET x = x + 1
+> SELECT * FROM seen
+'i1'
+'i2'
+'i3'
+'u1'
+'u3'
+> SELECT * FROM a
+2 | 2
+3 | 2
+4 | 2
+> ALTER TABLE a RENAME TO b
+> INSERT INTO b VALUES (9, 9)
+> SELECT * FROM seen WHERE what LIKE '%9'
+'i9'
+> ALTER TABLE b RENAME COLUMN y TO z
+> UPDATE b SET z = 10 WHERE x = 9
+> SELECT count(*) FROM seen
+7
+> SELECT name, tbl_name FROM sqlite_temp_schema WHERE type = 'trigger' ORDER BY 1
+'t1' | 'b'
+'t2' | 'b'
+'t3' | 'av'
+> DROP TRIGGER temp.t1
+> DROP TRIGGER main.t2
+error
+> SELECT name FROM sqlite_temp_schema WHERE type = 'trigger' ORDER BY 1
+'t2'
+'t3'
+> DROP TABLE b
+> SELECT name FROM sqlite_temp_schema WHERE type = 'trigger' ORDER BY 1
+'t3'
+
+# foreign keys stay within the schema
+# new database
+> CREATE TABLE p (id INTEGER PRIMARY KEY)
+> INSERT INTO p VALUES (1)
+> CREATE TEMP TABLE c (pid REFERENCES p)
+> INSERT INTO c VALUES (1)
+error
+> CREATE TEMP TABLE p (id INTEGER PRIMARY KEY)
+> INSERT INTO c VALUES (1)
+error
+> INSERT INTO p VALUES (1), (2)
+> INSERT INTO c VALUES (1), (2)
+> DELETE FROM p
+error
+> DELETE FROM main.p
+> SELECT * FROM pragma_foreign_key_check
+> PRAGMA temp.user_version = 7
+> PRAGMA temp.user_version
+7
+> PRAGMA user_version
+0
+> PRAGMA main.user_version
+0

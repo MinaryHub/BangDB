@@ -15,6 +15,21 @@ func mustFail(t *testing.T, db *DB, q, want string, args ...any) {
 	}
 }
 
+// mustRollback runs q in a transaction that is then rolled back.
+func mustRollback(t *testing.T, db *DB, q string) {
+	t.Helper()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(q); err != nil {
+		t.Errorf("%s: %v", q, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCheckConstraints(t *testing.T) {
 	db := open(t)
 	exec(t, db, `CREATE TABLE acct (
@@ -71,7 +86,11 @@ func TestForeignKeys(t *testing.T) {
 	exec(t, db, `INSERT INTO emp VALUES (20, '3', NULL, 20)`) // coerced to the parent's type; self reference
 
 	// NO ACTION on dept_code: a referenced code cannot go away.
-	mustFail(t, db, `DELETE FROM dept WHERE id = 2`, "FOREIGN KEY constraint failed")
+	exec(t, db, `INSERT INTO dept VALUES (4, 'x', 'X'); INSERT INTO emp VALUES (30, 1, 'x', NULL)`)
+	mustFail(t, db, `DELETE FROM dept WHERE id = 4`, "FOREIGN KEY constraint failed")
+	exec(t, db, `DELETE FROM emp WHERE id = 30; DELETE FROM dept WHERE id = 4`)
+	// It is checked when the statement ends: a cascade may take the row away.
+	mustRollback(t, db, `DELETE FROM dept WHERE id = 2`)
 	mustFail(t, db, `UPDATE dept SET code = 'ops2' WHERE id = 2`, "FOREIGN KEY constraint failed")
 	exec(t, db, `UPDATE dept SET code = 'hr2' WHERE id = 3`) // unreferenced
 
@@ -85,7 +104,7 @@ func TestForeignKeys(t *testing.T) {
 	expect(t, db, `SELECT id, boss FROM emp ORDER BY id`, "12|NULL;13|13;20|20")
 
 	// REPLACE deletes the old parent row, which runs ON DELETE.
-	mustFail(t, db, `INSERT OR REPLACE INTO dept VALUES (2, 'ops', 'Ops again')`, "FOREIGN KEY")
+	mustFail(t, db, `UPDATE emp SET dept_id = NULL WHERE id = 12; INSERT OR REPLACE INTO dept VALUES (2, 'ops2', 'Ops again')`, "FOREIGN KEY")
 	exec(t, db, `INSERT OR REPLACE INTO dept VALUES (3, 'hr2', 'People')`)
 	expect(t, db, `SELECT count(*) FROM emp WHERE dept_id = 3`, "0")
 
@@ -93,7 +112,7 @@ func TestForeignKeys(t *testing.T) {
 	mustFail(t, db, `ALTER TABLE emp DROP COLUMN dept_id`, "foreign key")
 	mustFail(t, db, `ALTER TABLE dept DROP COLUMN code`, "referenced by a foreign key")
 
-	mustFail(t, db, `CREATE TABLE x (a INT REFERENCES nope)`, "unknown table")
+	exec(t, db, `CREATE TABLE x (a INT REFERENCES nope); DROP TABLE x`) // checked when it is used
 	mustFail(t, db, `CREATE TABLE x (a INT REFERENCES dept(name))`, "not a PRIMARY KEY or UNIQUE")
 	mustFail(t, db, `CREATE TABLE x (a INT, b INT, FOREIGN KEY (a, b) REFERENCES dept(id))`, "references 1")
 

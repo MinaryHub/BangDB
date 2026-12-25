@@ -1,10 +1,10 @@
 package engine
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/knoxxr/bangdb/internal/sql"
-	"github.com/knoxxr/bangdb/internal/value"
 )
 
 // Condition push-down into derived tables, views and common table
@@ -49,13 +49,13 @@ type derivedFilter struct {
 // a column of the derived table at FROM position i (called alias) with
 // statement constants: the WHERE conjuncts and the table's own ON
 // conjuncts.
-func (x *execCtx) derivedFilters(from []sql.TableRef, i int, ons []sql.Expr, where sql.Expr, alias string) []derivedFilter {
+func (x *execCtx) derivedFilters(from []fromItem, i int, where sql.Expr, alias string) []derivedFilter {
 	if pushdownOff {
 		return nil
 	}
 	conds := conjuncts(where)
-	if i < len(ons) {
-		conds = append(conds, conjuncts(ons[i])...)
+	if !from[i].right { // RIGHT and FULL JOIN keep the rows that fail ON
+		conds = append(conds, conjuncts(from[i].on)...)
 	}
 	var out []derivedFilter
 	for _, cj := range conds {
@@ -99,7 +99,7 @@ func (x *execCtx) derivedFilters(from []sql.TableRef, i int, ons []sql.Expr, whe
 				ok = false
 				break
 			}
-			v, err := f(&env{args: x.args})
+			v, err := f(&env{args: x.args, x: x})
 			if err != nil {
 				ok = false
 				break
@@ -152,13 +152,6 @@ func (f derivedFilter) on(e sql.Expr) sql.Expr {
 	return &sql.In{X: e, List: list}
 }
 
-func and(a, b sql.Expr) sql.Expr {
-	if a == nil {
-		return b
-	}
-	return &sql.Binary{Op: "AND", L: a, R: b}
-}
-
 // outputNames are the column names of sel's result (declared names win),
 // or nil if they cannot be told without running it (a * item).
 func outputNames(sel *sql.Select, declared []string) []string {
@@ -197,10 +190,13 @@ func pushIntoPart(p *sql.Select, k int, f derivedFilter) (*sql.Select, bool) {
 	if k >= len(p.Items) {
 		return nil, false
 	}
-	grouped := len(p.GroupBy) > 0
-	for _, it := range p.Items {
+	grouped := len(p.GroupBy) > 0 || p.GroupSets != nil
+	for i, it := range p.Items {
 		if it.Star || hasWindow(it.Expr) {
 			return nil, false
+		}
+		if i == k && isVolatile(it.Expr) {
+			return nil, false // the filter would see another value
 		}
 		if hasAggregate(it.Expr) && !grouped {
 			return nil, false // one-row aggregate: a filter would change it
@@ -352,7 +348,7 @@ func (x *execCtx) passesThrough(p *sql.Select, cte, name string, k int) bool {
 	}
 	self := ""
 	for _, r := range refs {
-		if r.Sub == nil && !r.Func && strings.EqualFold(r.Name, cte) {
+		if r.Sub == nil && !r.Func && r.Schema == "" && strings.EqualFold(r.Name, cte) {
 			self = r.Alias
 			if self == "" {
 				self = r.Name
@@ -367,13 +363,13 @@ func (x *execCtx) passesThrough(p *sql.Select, cte, name string, k int) bool {
 	}
 	// Unqualified: no other table of the SELECT may have a column of that name.
 	for _, r := range refs {
-		if r.Sub == nil && !r.Func && strings.EqualFold(r.Name, cte) {
+		if r.Sub == nil && !r.Func && r.Schema == "" && strings.EqualFold(r.Name, cte) {
 			continue
 		}
-		if r.Sub != nil || r.Func || x.cte(r.Name) != nil {
+		if r.Sub != nil || r.Func || r.Schema == "" && x.cte(r.Name) != nil {
 			return false
 		}
-		t := x.cat.table(r.Name)
+		t := x.cat.findTable(r.Schema, r.Name)
 		if t == nil {
 			return false
 		}
@@ -386,44 +382,62 @@ func (x *execCtx) passesThrough(p *sql.Select, cte, name string, k int) bool {
 	return true
 }
 
-// filteredCTE computes the WITH table def with filters pushed into its
-// body, without caching the result in def. pushed is nil if nothing could be
-// pushed (then the caller computes def as usual).
-func (x *execCtx) filteredCTE(def *cteDef, name string, filters []derivedFilter) (*Table, [][]any, []derivedFilter, error) {
-	if def.done || def.running || len(filters) == 0 {
-		return nil, nil, nil, nil
+// errNoPush stops a query with pushed filters that would not compare as the
+// enclosing query does: the parts of a compound SELECT have columns of
+// different types or collations.
+var errNoPush = errors.New("bangdb: internal error: filter pushed into unlike SELECTs")
+
+// pushing runs fn, which executes a query with pushed filters. The result is
+// false if the query has to be run without them.
+func (x *execCtx) pushing(fn func() error) (bool, error) {
+	plans, was := x.plans, x.pushed
+	x.plans, x.pushed = nil, true // the copies must not fill the plan cache
+	err := fn()
+	x.plans, x.pushed = plans, was
+	if errors.Is(err, errNoPush) {
+		return false, nil
+	}
+	return true, err
+}
+
+func isVolatile(e sql.Expr) bool {
+	found := false
+	walk(e, func(n sql.Expr) {
+		if f, ok := n.(*sql.Func); ok && volatileCall(f) {
+			found = true
+		}
+	})
+	return found
+}
+
+// filteredCTE computes a copy of the WITH table def with filters pushed into
+// its body. pushed is nil if nothing could be pushed (then the caller
+// computes def as usual).
+func (x *execCtx) filteredCTE(def *cteDef, filters []derivedFilter) (*cteDef, []derivedFilter, error) {
+	if len(filters) == 0 {
+		return nil, nil, nil
 	}
 	var sel *sql.Select
 	var pushed []derivedFilter
-	if def.recursive && selectRefersTo(def.sel, def.name) {
-		sel, pushed = x.pushIntoRecursive(def, filters)
-	} else {
+	switch len(def.cycle()) {
+	case 0:
 		sel, pushed = pushIntoSelect(def.sel, outputNames(def.sel, def.columns), filters)
+	case 1:
+		sel, pushed = x.pushIntoRecursive(def, filters)
 	}
 	if sel == nil {
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
-	tmp := &cteDef{name: def.name, columns: def.columns, sel: sel, recursive: def.recursive, env: def.env}
-	if def.recursive && def.env != nil && def.env.def == def {
-		// the body names itself: let that name find the filtered copy
-		tmp.env = &cteScope{name: def.env.name, def: tmp, parent: def.env.parent}
+	tmp := def.copy(sel)
+	var dep bool
+	ok, err := x.pushing(func() (err error) {
+		dep, err = dependsOn(def.outer, func() error { return x.computeCTE(tmp) })
+		return err
+	})
+	if dep || !ok || err != nil {
+		return nil, nil, err
 	}
-	plans := x.plans // the copies must not fill the plan cache
-	x.plans = nil
-	err := x.computeCTE(tmp)
-	x.plans = plans
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	t := &Table{Name: name, RowidCol: -1}
-	for _, c := range tmp.cols {
-		t.Columns = append(t.Columns, Column{Name: c, Type: value.Any})
-	}
-	rows := tmp.rows
-	if rows == nil {
-		rows = [][]any{}
-	}
-	return t, rows, pushed, nil
+	return tmp, pushed, nil
 }
 
 // execPushed runs sel with filters pushed into it when possible; pushed
@@ -431,11 +445,14 @@ func (x *execCtx) filteredCTE(def *cteDef, name string, filters []derivedFilter)
 func (x *execCtx) execPushed(sel *sql.Select, declared []string, filters []derivedFilter) (Result, []derivedFilter, error) {
 	if len(filters) > 0 {
 		if cp, pushed := pushIntoSelect(sel, outputNames(sel, declared), filters); cp != nil {
-			plans := x.plans
-			x.plans = nil
-			res, err := x.execSelect(cp)
-			x.plans = plans
-			return res, pushed, err
+			var res Result
+			ok, err := x.pushing(func() (err error) {
+				res, err = x.execSelect(cp)
+				return err
+			})
+			if ok {
+				return res, pushed, err
+			}
 		}
 	}
 	res, err := x.execSelect(sel)

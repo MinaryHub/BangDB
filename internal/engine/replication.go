@@ -296,7 +296,7 @@ func (db *DB) SetReadOnly(ro bool) { db.readOnly.Store(ro) }
 // primary off from replicas that follow the new one.
 func (db *DB) Promote() error {
 	db.readOnly.Store(false)
-	tx, err := db.Begin()
+	tx, err := db.begin(context.Background(), new(session))
 	if err != nil {
 		return err
 	}

@@ -36,8 +36,11 @@ var pow10 = func() [MaxDecimalScale + 1]int64 {
 // ParseDecimal parses text such as "12.50", "-0.1", "3", "1e-2".
 func ParseDecimal(s string) (Decimal, error) {
 	s = strings.TrimSpace(s)
-	r, ok := new(big.Rat).SetString(s)
-	if !ok || strings.ContainsAny(s, "/") {
+	r, ok := new(big.Rat), s != "" && numberPrefix(s) == len(s)
+	if ok {
+		_, ok = r.SetString(s)
+	}
+	if !ok {
 		return Decimal{}, fmt.Errorf("bangdb: %q is not a decimal number", s)
 	}
 	// The scale is the number of digits the text needs after the point.
@@ -96,6 +99,13 @@ func DecimalFromFloat(f float64) (Decimal, error) {
 		return Decimal{}, ErrDecimalOverflow
 	}
 	return ParseDecimal(strconv.FormatFloat(f, 'g', -1, 64))
+}
+
+// exactDecimal is DecimalFromFloat for floats whose shortest decimal form
+// fits without rounding.
+func exactDecimal(f float64) (Decimal, bool) {
+	d, err := DecimalFromFloat(f)
+	return d, err == nil && d.Float64() == f
 }
 
 func (d Decimal) rat() *big.Rat { return big.NewRat(d.Unscaled, pow10[d.Scale]) }
@@ -260,4 +270,13 @@ func coerceDecimal(v any, p, s int) (any, error) {
 		return nil, fmt.Errorf("bangdb: value %s does not fit DECIMAL(%d,%d)", d, p, s)
 	}
 	return d, nil
+}
+
+// trimmed drops the trailing zeros of the fraction.
+func (d Decimal) trimmed() Decimal {
+	for d.Scale > 0 && d.Unscaled%10 == 0 {
+		d.Unscaled /= 10
+		d.Scale--
+	}
+	return d
 }

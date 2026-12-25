@@ -69,6 +69,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./internal/engine -run '^$' -fuzz FuzzExec -fuzztime 60s
+      - run: go test ./internal/engine -run '^$' -fuzz FuzzJSONText -fuzztime 30s -fuzzminimizetime 1x
       - run: go test ./internal/sql -run '^$' -fuzz FuzzParse -fuzztime 30s
       - run: go test ./internal/store -run '^$' -fuzz FuzzDecodeBlock -fuzztime 30s
 

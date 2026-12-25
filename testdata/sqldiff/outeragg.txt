@@ -1,0 +1,179 @@
+# Aggregate functions in a subquery that belong to an enclosing query.
+
+> CREATE TABLE o (g INT, x INT)
+> INSERT INTO o VALUES (1, 1), (1, 5), (2, 3), (2, 4), (3, NULL)
+> CREATE TABLE t (y INT)
+> INSERT INTO t VALUES (1), (2), (3), (4), (5)
+> CREATE TABLE e (z INT)
+
+> SELECT (SELECT max(o.x) FROM t) FROM o
+5
+> SELECT (SELECT max(o.x) FROM e) FROM o
+NULL
+> SELECT g, (SELECT max(o.x) FROM t) FROM o GROUP BY g
+1 | 5
+2 | 4
+3 | NULL
+> SELECT g, (SELECT max(o.x) + y FROM t ORDER BY y DESC LIMIT 1) FROM o GROUP BY g
+1 | 10
+2 | 9
+3 | NULL
+> SELECT g, (SELECT sum(o.x + t.y) FROM t) FROM o GROUP BY g
+1 | 20
+2 | 30
+3 | NULL
+> SELECT g, (SELECT count(*) FROM t) FROM o GROUP BY g
+1 | 5
+2 | 5
+3 | 5
+> SELECT g, (SELECT count(1) FROM t) FROM o GROUP BY g
+1 | 5
+2 | 5
+3 | 5
+> SELECT g FROM o GROUP BY g HAVING (SELECT max(o.x) FROM t) > 4
+1
+> SELECT g FROM o GROUP BY g HAVING EXISTS (SELECT max(o.x) FROM e)
+> SELECT g FROM o GROUP BY g ORDER BY (SELECT sum(o.x) FROM t) DESC
+2
+1
+3
+> SELECT g FROM o WHERE (SELECT max(o.x) FROM t) > 1
+error
+> SELECT g, (SELECT max(o.x) FILTER (WHERE o.x < 5) FROM t) FROM o GROUP BY g
+1 | 1
+2 | 4
+3 | NULL
+> SELECT g, (SELECT group_concat(o.x, ',' ORDER BY o.x DESC) FROM t) FROM o GROUP BY g
+1 | '5,1'
+2 | '4,3'
+3 | NULL
+> SELECT g, (SELECT group_concat(o.x, ',' ORDER BY t.y DESC) FROM t) FROM o GROUP BY g
+1 | '1,1,1,1,1'
+2 | '3,3,3,3,3'
+3 | NULL
+> SELECT g, (SELECT (SELECT max(o.x) FROM t) FROM t) FROM o GROUP BY g
+1 | 5
+2 | 4
+3 | NULL
+> SELECT g, (SELECT (SELECT max(t.y) FROM e)) FROM o GROUP BY g
+error
+> SELECT g, (SELECT (SELECT max(t.y)) FROM t) FROM o GROUP BY g
+1 | 5
+2 | 5
+3 | 5
+> SELECT g, (SELECT (SELECT max(t.y + o.x)) FROM t) FROM o GROUP BY g
+1 | 6
+2 | 8
+3 | NULL
+> SELECT (SELECT max(x)) FROM o
+5
+> SELECT g, (SELECT max(x) FROM t) FROM o GROUP BY g
+1 | 5
+2 | 4
+3 | NULL
+> SELECT g, max(x), (SELECT min(o.x) || '-' || max(o.x) || '-' || count(t.y) FROM t) FROM o GROUP BY g
+1 | 5 | '1-5-5'
+2 | 4 | '3-4-5'
+3 | NULL | NULL
+> SELECT g, (SELECT s FROM (SELECT max(o.x) AS s)) FROM o GROUP BY g
+1 | 5
+2 | 4
+3 | NULL
+> SELECT x, (SELECT count(o.x)) FROM o
+1 | 4
+> SELECT x AS a, (SELECT max(a) FROM t) FROM o
+error
+> SELECT x AS a FROM o WHERE (SELECT a) = 3
+3
+> SELECT g, (SELECT max(o.x) FROM t GROUP BY y HAVING max(o.x) > 4) FROM o GROUP BY g
+1 | 5
+2 | NULL
+3 | NULL
+> SELECT g, sum((SELECT max(o.x))) FROM o GROUP BY g
+error
+> SELECT g, (SELECT sum(o.x) OVER () FROM t) FROM o GROUP BY g
+1 | 5
+2 | 15
+3 | NULL
+> SELECT g, sum(x) OVER (), (SELECT max(o.x)) FROM o GROUP BY g
+1 | 9 | 5
+2 | 9 | 4
+3 | 9 | NULL
+> SELECT g, (SELECT max(o.x) UNION SELECT min(o.x) ORDER BY 1 LIMIT 1) FROM o GROUP BY g
+1 | 1
+2 | 3
+3 | NULL
+> SELECT g, (SELECT max(o.x, 3) FROM t) FROM o GROUP BY g
+1 | 3
+2 | 3
+3 | NULL
+> SELECT g, (SELECT y FROM t LIMIT 1 OFFSET count(o.x)) FROM o GROUP BY g
+error
+> SELECT g, (SELECT max(t.y) FROM t GROUP BY o.x) FROM o GROUP BY g
+1 | 5
+2 | 5
+3 | 5
+> SELECT g, (SELECT max((SELECT o.x)) FROM t) FROM o GROUP BY g
+1 | 5
+2 | 4
+3 | NULL
+> SELECT g, 5 IN (SELECT max(o.x) FROM t) FROM o GROUP BY g
+1 | 1
+2 | 0
+3 | NULL
+> SELECT g, (SELECT count(DISTINCT o.x) FROM t) FROM o GROUP BY g
+1 | 2
+2 | 2
+3 | 0
+> SELECT count(*), (SELECT max(o.x) FROM t WHERE y > 100) FROM o
+5 | NULL
+> SELECT (SELECT max(o.x) FROM t) FROM o WHERE 0
+NULL
+> SELECT DISTINCT (SELECT max(o.x) FROM t) FROM o GROUP BY g
+5
+4
+NULL
+> SELECT x, (SELECT max(o.x)) FROM o
+5 | 5
+> SELECT g, x, (SELECT min(o.x) FROM t) FROM o GROUP BY g
+1 | 1 | 1
+2 | 3 | 3
+3 | NULL | NULL
+> SELECT x AS a FROM o WHERE EXISTS (SELECT 1 FROM t WHERE t.y = a) ORDER BY 1
+1
+3
+4
+5
+> SELECT x + 1 AS a FROM o WHERE a IN (SELECT y FROM t WHERE y = a) ORDER BY 1
+2
+4
+5
+> SELECT x + 1 AS y FROM o WHERE EXISTS (SELECT 1 FROM t WHERE y = 9)
+> SELECT g AS k, sum(x) AS s FROM o GROUP BY k HAVING (SELECT s) > 6
+2 | 7
+> SELECT g AS k, sum(x) AS s FROM o GROUP BY k ORDER BY (SELECT -s)
+3 | NULL
+2 | 7
+1 | 6
+> SELECT g, (SELECT total(o.x) - avg(o.x) FROM t WHERE y = o.g) FROM o GROUP BY g
+1 | 3.0
+2 | 3.5
+3 | NULL
+> SELECT o.g, a.y, (SELECT count(o.x) + sum(a.y) FROM t) FROM o JOIN t a ON a.y = o.g GROUP BY o.g
+1 | 1 | 4
+2 | 2 | 6
+3 | 3 | 3
+> SELECT g, CASE WHEN g > 1 THEN (SELECT max(o.x) FROM t) END FROM o GROUP BY g
+1 | NULL
+2 | 4
+3 | NULL
+> WITH c AS (SELECT * FROM o) SELECT g, (SELECT max(c.x) FROM t) FROM c GROUP BY g
+1 | 5
+2 | 4
+3 | NULL
+> UPDATE t SET y = (SELECT max(t.y) FROM o)
+error
+> SELECT g, (SELECT count(*) FROM t WHERE t.y < (SELECT max(t2.y) FROM t t2 WHERE t2.y = o.g)) FROM o GROUP BY g
+1 | 0
+2 | 1
+3 | 2

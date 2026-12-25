@@ -1,0 +1,263 @@
+# INSERT, UPDATE, DELETE, UPSERT, RETURNING, savepoints.
+> CREATE TABLE t (id INTEGER PRIMARY KEY, u TEXT UNIQUE, n INT DEFAULT 7 CHECK (n > 0), m NOT NULL DEFAULT 'd')
+> INSERT INTO t (id, u) VALUES (1, 'a'), (2, 'b')
+> INSERT INTO t DEFAULT VALUES
+> INSERT INTO t (u, n) VALUES ('c', 3) RETURNING *
+4 | 'c' | 3 | 'd'
+> INSERT INTO t (u, n) SELECT u || u, n + 1 FROM t WHERE u IS NOT NULL ORDER BY id RETURNING id, u AS name, n
+5 | 'aa' | 8
+6 | 'bb' | 8
+7 | 'cc' | 4
+> SELECT * FROM t ORDER BY id
+1 | 'a' | 7 | 'd'
+2 | 'b' | 7 | 'd'
+3 | NULL | 7 | 'd'
+4 | 'c' | 3 | 'd'
+5 | 'aa' | 8 | 'd'
+6 | 'bb' | 8 | 'd'
+7 | 'cc' | 4 | 'd'
+> INSERT INTO t (u) VALUES ('a')
+error
+> INSERT INTO t (u, n) VALUES ('z', 0)
+error
+> INSERT INTO t (u, m) VALUES ('z', NULL)
+error
+> INSERT INTO t (u) VALUES ('x1'), ('a')
+error
+> SELECT count(*) FROM t
+7
+> INSERT OR IGNORE INTO t (u, n, m) VALUES ('a', 1, 1), ('i1', 1, NULL), ('i2', 9, 9)
+> INSERT OR REPLACE INTO t (id, u, m) VALUES (50, 'a', NULL), (2, 'bb2', 'r')
+> SELECT * FROM t ORDER BY id
+2 | 'bb2' | 7 | 'r'
+3 | NULL | 7 | 'd'
+4 | 'c' | 3 | 'd'
+5 | 'aa' | 8 | 'd'
+6 | 'bb' | 8 | 'd'
+7 | 'cc' | 4 | 'd'
+8 | 'i2' | 9 | 9
+50 | 'a' | 7 | 'd'
+> REPLACE INTO t (id, u) VALUES (3, 'three')
+> INSERT OR IGNORE INTO t (u, n) VALUES ('w', -1)
+> INSERT INTO t (id, u) VALUES (1, 'new') ON CONFLICT (id) DO UPDATE SET u = excluded.u || '+' || t.u, n = n + 1 RETURNING *
+1 | 'new' | 7 | 'd'
+> INSERT INTO t (id, u) VALUES (50, 'other') ON CONFLICT DO NOTHING
+> INSERT INTO t (id, u) VALUES (50, 'other') ON CONFLICT (u) DO NOTHING
+error
+> INSERT INTO t (id, u) VALUES (50, 'other') ON CONFLICT (u) DO NOTHING ON CONFLICT (id) DO UPDATE SET n = 99
+> INSERT INTO t (id, u) VALUES (50, 'other') ON CONFLICT (id) DO UPDATE SET n = 1 WHERE n < 5
+> INSERT INTO t (id, u) VALUES (60, 'three') ON CONFLICT DO UPDATE SET n = 42
+> SELECT * FROM t ORDER BY id
+1 | 'new' | 7 | 'd'
+2 | 'bb2' | 7 | 'r'
+3 | 'three' | 42 | 'd'
+4 | 'c' | 3 | 'd'
+5 | 'aa' | 8 | 'd'
+6 | 'bb' | 8 | 'd'
+7 | 'cc' | 4 | 'd'
+8 | 'i2' | 9 | 9
+50 | 'a' | 99 | 'd'
+> INSERT INTO t (id, u) SELECT id, u FROM t WHERE true ON CONFLICT (id) DO UPDATE SET n = excluded.id
+> SELECT id, n FROM t ORDER BY id
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+6 | 6
+7 | 7
+8 | 8
+50 | 50
+> UPDATE t SET n = n + 1, u = NULL WHERE id IN (1, 2) RETURNING id, n, u
+1 | 2 | NULL
+2 | 3 | NULL
+> UPDATE t SET (n, m) = (5, 'pair') WHERE id = 1
+> UPDATE t SET (n, m) = (SELECT 6, 'sub') WHERE id = 2
+> UPDATE t SET id = 3 WHERE id = 1
+error
+> UPDATE OR IGNORE t SET id = 3 WHERE id = 1
+> UPDATE OR REPLACE t SET id = 3 WHERE id = 1
+> UPDATE t SET n = 0 WHERE id = 3
+error
+> SELECT * FROM t ORDER BY id
+2 | NULL | 6 | 'sub'
+3 | NULL | 5 | 'pair'
+4 | 'c' | 4 | 'd'
+5 | 'aa' | 5 | 'd'
+6 | 'bb' | 6 | 'd'
+7 | 'cc' | 7 | 'd'
+8 | 'i2' | 8 | 9
+50 | 'a' | 50 | 'd'
+> CREATE TABLE src (k INT, add_n INT)
+> INSERT INTO src VALUES (2, 100), (3, 200), (999, 1)
+> UPDATE t SET n = t.n + s.add_n FROM src AS s WHERE s.k = t.id
+> UPDATE t AS q SET m = 'alias' WHERE q.id = 2
+> UPDATE t SET m = d.c FROM (SELECT count(*) AS c FROM src) d, src WHERE src.k = t.id AND src.add_n > 100
+> SELECT id, n, m FROM t ORDER BY id
+2 | 106 | 'alias'
+3 | 205 | 3
+4 | 4 | 'd'
+5 | 5 | 'd'
+6 | 6 | 'd'
+7 | 7 | 'd'
+8 | 8 | 9
+50 | 50 | 'd'
+> DELETE FROM t AS q WHERE q.id > 50 RETURNING id
+> WITH d AS (SELECT k FROM src WHERE k < 3) DELETE FROM t WHERE id IN d
+> WITH d(v) AS (VALUES ('w1'), ('w2')) INSERT INTO t (u) SELECT v FROM d
+> WITH d(v) AS (SELECT max(add_n) FROM src) UPDATE t SET n = (SELECT v FROM d) WHERE u = 'w1'
+> SELECT * FROM t ORDER BY id
+3 | NULL | 205 | 3
+4 | 'c' | 4 | 'd'
+5 | 'aa' | 5 | 'd'
+6 | 'bb' | 6 | 'd'
+7 | 'cc' | 7 | 'd'
+8 | 'i2' | 8 | 9
+50 | 'a' | 50 | 'd'
+51 | 'w1' | 200 | 'd'
+52 | 'w2' | 7 | 'd'
+> DELETE FROM src
+> SELECT changes(), count(*) FROM src
+3 | 0
+> INSERT INTO t VALUES (1)
+error
+> INSERT INTO t (id, nosuch) VALUES (1, 2)
+error
+> INSERT INTO t (id) VALUES ('abc')
+error
+> INSERT INTO t (rowid, u) VALUES (77, 'by rowid')
+> SELECT last_insert_rowid()
+77
+> INSERT INTO t (id, u) VALUES (NULL, 'null id') RETURNING id
+78
+
+# Savepoints and transactions.
+> CREATE TABLE p (v INT)
+> SAVEPOINT s1
+> INSERT INTO p VALUES (1)
+> SAVEPOINT s2
+> INSERT INTO p VALUES (2)
+> ROLLBACK TO s2
+> INSERT INTO p VALUES (3)
+> SAVEPOINT s2
+> INSERT INTO p VALUES (4)
+> RELEASE s2
+> ROLLBACK TO SAVEPOINT s2
+> RELEASE SAVEPOINT s1
+> SELECT v FROM p ORDER BY v
+1
+> BEGIN
+> INSERT INTO p VALUES (10)
+> SAVEPOINT a
+> UPDATE p SET v = v + 1
+> CREATE TABLE made (x)
+> ROLLBACK TO a
+> SELECT * FROM made
+error
+> COMMIT
+> SELECT v FROM p ORDER BY v
+1
+10
+> RELEASE nosuch
+error
+> ROLLBACK TO nosuch
+error
+> BEGIN
+> DELETE FROM p
+> ROLLBACK
+> SELECT count(*) FROM p
+2
+> COMMIT
+error
+> BEGIN IMMEDIATE
+> INSERT INTO p VALUES (20)
+> END TRANSACTION
+> SAVEPOINT x
+> DELETE FROM p
+> ROLLBACK
+> SELECT count(*) FROM p
+3
+
+# A failing statement leaves nothing behind.
+> CREATE TABLE o (id INTEGER PRIMARY KEY, v INT UNIQUE)
+> INSERT INTO o VALUES (1, 1), (2, 2)
+> INSERT OR ABORT INTO o VALUES (6, 6), (7, 1)
+error
+> SELECT * FROM o
+1 | 1
+2 | 2
+> BEGIN
+> INSERT INTO o VALUES (8, 8)
+> INSERT INTO o VALUES (9, 9), (10, 1)
+error
+> COMMIT
+> UPDATE OR ABORT o SET v = 8 WHERE id < 3
+error
+> UPDATE o SET v = v + 10
+> SELECT * FROM o
+1 | 11
+2 | 12
+8 | 18
+# changes() is 0 after a statement that failed while it ran.
+# new database
+> CREATE TABLE t (id INTEGER PRIMARY KEY, a INT NOT NULL)
+> INSERT INTO t VALUES (3, 3), (1, 4), (7, 5)
+> INSERT INTO t VALUES (9, 9), (7, 1)
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (13, 3), (11, 4), (17, 5)
+> INSERT INTO t VALUES (7, 1)
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (23, 3), (21, 4), (27, 5)
+> INSERT INTO t VALUES (7, 1) RETURNING id
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (33, 3), (31, 4), (37, 5)
+> INSERT INTO t VALUES (7, 1) ON CONFLICT DO UPDATE SET id = NULL
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (43, 3), (41, 4), (47, 5)
+> INSERT INTO t VALUES (7, 1) ON CONFLICT DO UPDATE SET a = NULL
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (53, 3), (51, 4), (57, 5)
+> UPDATE t SET id = NULL
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (63, 3), (61, 4), (67, 5)
+> UPDATE t SET id = NULL WHERE id = 3
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (73, 3), (71, 4), (77, 5)
+> INSERT INTO t (id) VALUES ('x')
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (83, 3), (81, 4), (87, 5)
+> INSERT INTO t (id, a) VALUES ('x', 2)
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (93, 3), (91, 4), (97, 5)
+> INSERT INTO t (id, a) VALUES (100, 2), ('x', 2)
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (103, 3), (101, 4), (107, 5)
+> INSERT OR FAIL INTO t (id, a) VALUES (110, 2), ('x', 2)
+error
+> SELECT changes()
+0
+> INSERT INTO t VALUES (113, 3), (111, 4), (117, 5)
+> SELECT changes()
+3
+> SELECT changes()
+3

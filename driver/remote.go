@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/knoxxr/bangdb/client"
+	"github.com/knoxxr/bangdb/internal/engine"
 	"github.com/knoxxr/bangdb/internal/value"
 )
 
@@ -28,7 +29,17 @@ func (c *remoteConnector) Connect(ctx context.Context) (driver.Conn, error) {
 
 func (c *remoteConnector) Driver() driver.Driver { return c.drv }
 
-type remoteConn struct{ c *client.Conn }
+type remoteConn struct {
+	c    *client.Conn
+	inTx bool
+}
+
+func (c *remoteConn) check() error { // see conn.check
+	if c.inTx && !c.c.InTx() {
+		return engine.ErrTxDone
+	}
+	return nil
+}
 
 func (c *remoteConn) Prepare(query string) (driver.Stmt, error) {
 	return &remoteStmt{c: c, query: query}, nil
@@ -44,11 +55,15 @@ func (c *remoteConn) BeginTx(ctx context.Context, _ driver.TxOptions) (driver.Tx
 	if _, err := c.c.Exec(ctx, "BEGIN"); err != nil {
 		return nil, err
 	}
+	c.inTx = true
 	return &remoteTx{c: c}, nil
 }
 
 func (c *remoteConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	vals, _ := values(args)
+	if err := c.check(); err != nil {
+		return nil, err
+	}
 	r, err := c.c.Exec(ctx, query, vals...)
 	if err != nil {
 		return nil, err
@@ -58,6 +73,9 @@ func (c *remoteConn) ExecContext(ctx context.Context, query string, args []drive
 
 func (c *remoteConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	vals, _ := values(args)
+	if err := c.check(); err != nil {
+		return nil, err
+	}
 	r, err := c.c.Query(ctx, query, vals...)
 	if err != nil {
 		return nil, err
@@ -84,11 +102,24 @@ func (c *remoteConn) ResetSession(context.Context) error {
 type remoteTx struct{ c *remoteConn }
 
 func (t *remoteTx) Commit() error {
-	_, err := t.c.c.Exec(context.Background(), "COMMIT")
+	err := t.c.check()
+	t.c.inTx = false
+	if err != nil {
+		return err
+	}
+	_, err = t.c.c.Exec(context.Background(), "COMMIT")
+	if err != nil && t.c.c.InTx() { // see tx.Commit
+		t.c.c.Exec(context.Background(), "ROLLBACK")
+	}
 	return err
 }
 
 func (t *remoteTx) Rollback() error {
+	ended := t.c.check() != nil
+	t.c.inTx = false
+	if ended {
+		return nil
+	}
 	_, err := t.c.c.Exec(context.Background(), "ROLLBACK")
 	return err
 }

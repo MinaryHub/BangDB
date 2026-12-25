@@ -2,15 +2,14 @@ package engine
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/knoxxr/bangdb/internal/sql"
-	"github.com/knoxxr/bangdb/internal/store"
 	"github.com/knoxxr/bangdb/internal/value"
 )
 
@@ -21,66 +20,56 @@ type outRow struct {
 
 // selectPlan is a compiled SELECT.
 type selectPlan struct {
-	sc      *scope
-	levels  []*level
-	final   []evalFn
-	cols    []string
-	types   []string
-	items   []evalFn
-	exprs   []sql.Expr // output expressions (with * expanded)
-	orderBy []orderFn
-	agg     bool
-	aggs    []*aggSpec
-	wins    []*winSpec
-	groupBy []evalFn
-	having  evalFn
-	ordered bool // the scan already delivers rows in ORDER BY order
+	sc     *scope
+	levels []*level
+	final  []evalFn
+	cols   []string
+	types  []string
+	items  []evalFn
+	exprs  []sql.Expr // output expressions (with * expanded)
+	// outTypes and colls give the type and collation that comparisons with
+	// the output columns use.
+	outTypes []value.Type
+	colls    []string
+	orderBy  []orderFn
+	agg      bool
+	aggs     []*aggSpec
+	bare     int // the MIN or MAX whose row gives the columns outside of aggregates, or -1
+	wins     []*winSpec
+	groupBy  []evalFn
+	groups   *grouping // set if there are several groupings
+	having   evalFn
+	ordered  bool // the scan already delivers rows in ORDER BY order
 }
 
 type orderFn struct {
-	outIdx int // >= 0: sort by output column
-	fn     evalFn
-	desc   bool
-	coll   string // collation applied to the sort key
+	sortKey
+	outIdx int    // >= 0: sort by output column
+	coll   string // collation applied to that column
 }
 
 func (x *execCtx) planSelect(st *sql.Select) (*selectPlan, error) {
-	p := &selectPlan{}
-	var from []sql.TableRef
-	var lefts []bool
-	var ons []sql.Expr
-	if st.From != nil {
-		from = append(from, *st.From)
-		lefts = append(lefts, false)
-		ons = append(ons, nil)
-		for _, j := range st.Joins {
-			from = append(from, j.Table)
-			lefts = append(lefts, j.Left)
-			ons = append(ons, j.On)
+	p := &selectPlan{bare: -1}
+	aliases := map[string]sql.Expr{}
+	for _, it := range st.Items {
+		if it.Alias != "" && !x.hasAggregate(it.Expr) && !hasWindow(it.Expr) {
+			if _, dup := aliases[strings.ToLower(it.Alias)]; !dup {
+				aliases[strings.ToLower(it.Alias)] = it.Expr
+			}
 		}
 	}
 	var err error
 	keep, cur := x.keepJoinOrder, x.curSelect
 	x.keepJoinOrder = len(st.OrderBy) > 0 && st.Limit != nil
 	x.curSelect = st
-	p.sc, p.levels, p.final, err = x.buildLevels(from, lefts, ons, st.Where)
+	p.sc, p.levels, p.final, err = x.buildLevels(fromItems(st.From, st.Joins), st.Where, aliases)
 	x.keepJoinOrder, x.curSelect = keep, cur
 	if err != nil {
 		return nil, err
 	}
 
-	p.agg = len(st.GroupBy) > 0 || st.Having != nil
-	for _, it := range st.Items {
-		if !it.Star && hasAggregate(it.Expr) {
-			p.agg = true
-		}
-	}
-	for _, o := range st.OrderBy {
-		if hasAggregate(o.Expr) {
-			p.agg = true
-		}
-	}
-	c := &compiler{x: x, sc: p.sc, allowAgg: p.agg, aggs: &p.aggs, wins: &p.wins}
+	p.agg = len(st.GroupBy) > 0 || st.GroupSets != nil || st.Having != nil
+	c := &compiler{x: x, sc: p.sc, aggs: &p.aggs, wins: &p.wins}
 
 	// Projection.
 	var exprs []sql.Expr
@@ -90,13 +79,17 @@ func (x *execCtx) planSelect(st *sql.Select) (*selectPlan, error) {
 				return nil, errors.New("bangdb: no tables specified for *")
 			}
 			matched := false
-			for _, col := range p.sc.cols {
-				if col.hidden || it.StarTable != "" && col.table != strings.ToLower(it.StarTable) {
+			for i, col := range p.sc.cols {
+				if col.hidden || it.StarTable != "" && col.table != strings.ToLower(it.StarTable) || it.StarTable == "" && col.merged {
 					continue
 				}
 				matched = true
-				exprs = append(exprs, &sql.ColumnRef{Table: col.table, Name: col.name})
-				p.cols = append(p.cols, p.displayName(col))
+				ref := &sql.ColumnRef{Table: col.table, Name: col.name}
+				if slots := p.sc.merged[i]; it.StarTable == "" && slots != nil {
+					ref = slotRef(slots...)
+				}
+				exprs = append(exprs, ref)
+				p.cols = append(p.cols, columnTitle(p.levels, p.sc, i))
 			}
 			if !matched {
 				return nil, fmt.Errorf("bangdb: no such table: %s", it.StarTable)
@@ -109,6 +102,19 @@ func (x *execCtx) planSelect(st *sql.Select) (*selectPlan, error) {
 	p.exprs = exprs
 	for _, e := range exprs {
 		p.types = append(p.types, p.declType(e))
+		p.outTypes = append(p.outTypes, c.typeOf(e))
+		p.colls = append(p.colls, c.collationOf(e))
+	}
+	aliases = map[string]sql.Expr{}
+	for _, it := range st.Items {
+		if it.Alias != "" {
+			aliases[strings.ToLower(it.Alias)] = it.Expr
+		}
+	}
+	if p.agg {
+		if err := x.planGroupBy(p, c, st, aliases); err != nil {
+			return nil, err
+		}
 	}
 	for _, e := range exprs {
 		f, err := c.compile(e)
@@ -118,58 +124,49 @@ func (x *execCtx) planSelect(st *sql.Select) (*selectPlan, error) {
 		p.items = append(p.items, f)
 	}
 
-	c.aliases = map[string]sql.Expr{}
-	for _, it := range st.Items {
-		if it.Alias != "" {
-			c.aliases[strings.ToLower(it.Alias)] = it.Expr
-		}
-	}
+	c.aliases = aliases
 	// ORDER BY: output ordinal, output alias, or an expression.
 	for _, o := range st.OrderBy {
-		of := orderFn{outIdx: -1, desc: o.Desc}
-		if lit, ok := o.Expr.(*sql.Literal); ok {
-			n, isInt := lit.Value.(int64)
-			if !isInt || n < 1 || int(n) > len(p.items) {
-				return nil, fmt.Errorf("bangdb: ORDER BY term out of range: %s", sql.FormatExpr(o.Expr))
-			}
-			of.outIdx = int(n) - 1
-		} else if cr, ok := o.Expr.(*sql.ColumnRef); ok && cr.Table == "" {
-			for i, it := range st.Items {
+		of := orderFn{outIdx: -1}
+		if of.outIdx, err = ordinal(o.Expr, len(p.items), "ORDER BY"); err != nil {
+			return nil, err
+		}
+		if cr, ok := o.Expr.(*sql.ColumnRef); ok && cr.Table == "" {
+			k := 0 // position among the expanded items
+			for _, it := range st.Items {
+				if it.Star {
+					k += len(exprs) - len(st.Items) + 1
+					if countStars(st.Items) > 1 {
+						break // compiled as an expression below
+					}
+					continue
+				}
 				if it.Alias != "" && strings.EqualFold(it.Alias, cr.Name) {
-					of.outIdx = i
+					of.outIdx = k
 					break
 				}
+				k++
 			}
 		}
 		if of.outIdx >= 0 {
-			of.coll = c.collationOf(exprs[of.outIdx])
-		}
-		if of.outIdx < 0 {
+			of.coll = p.colls[of.outIdx]
+			of.sortKey = newSortKey(o, nil)
+		} else {
 			f, err := c.compile(o.Expr)
 			if err != nil {
 				return nil, err
 			}
-			of.fn = withCollation(f, c.collationOf(o.Expr))
+			of.sortKey = newSortKey(o, withCollation(f, c.collationOf(o.Expr)))
 		}
 		p.orderBy = append(p.orderBy, of)
 	}
 
+	p.agg = p.agg || len(p.aggs) > 0
 	if !p.agg && !st.Distinct && len(st.OrderBy) > 0 && len(p.levels) > 0 && len(p.wins) == 0 {
 		p.ordered = p.useScanOrder(st)
 	}
 	defer p.coveringIndexes() // once every expression is compiled
 	if p.agg {
-		gc := &compiler{x: x, sc: p.sc, aliases: c.aliases} // GROUP BY may name a select alias
-		for _, g := range st.GroupBy {
-			if hasAggregate(g) {
-				return nil, errors.New("bangdb: aggregate functions are not allowed in GROUP BY")
-			}
-			f, err := gc.compile(g)
-			if err != nil {
-				return nil, err
-			}
-			p.groupBy = append(p.groupBy, withCollation(f, gc.collationOf(g)))
-		}
 		if st.Having != nil {
 			hc := *c
 			hc.wins = nil
@@ -177,8 +174,91 @@ func (x *execCtx) planSelect(st *sql.Select) (*selectPlan, error) {
 				return nil, err
 			}
 		}
+		for i, a := range p.aggs {
+			if (a.name == "MIN" || a.name == "MAX") && len(a.order) == 0 {
+				p.bare = i
+				break
+			}
+		}
 	}
 	return p, nil
+}
+
+// planGroupBy plans the GROUP BY clause of st. Its terms may be columns,
+// aliases, ordinals of the result or other expressions.
+func (x *execCtx) planGroupBy(p *selectPlan, c *compiler, st *sql.Select, aliases map[string]sql.Expr) error {
+	gc := &compiler{x: x, sc: p.sc, aliases: aliases}
+	terms := make([]sql.Expr, len(st.GroupBy))
+	for k, g := range st.GroupBy {
+		if i, err := ordinal(g, len(p.exprs), "GROUP BY"); err != nil {
+			return err
+		} else if i >= 0 {
+			g = p.exprs[i]
+		}
+		if x.hasAggregate(g) {
+			return errors.New("bangdb: aggregate functions are not allowed in GROUP BY")
+		}
+		f, err := gc.compile(g)
+		if err != nil {
+			return err
+		}
+		p.groupBy = append(p.groupBy, withCollation(f, gc.collationOf(g)))
+		terms[k] = expandAliases(g, p.sc, aliases)
+	}
+	if len(terms) == 0 && st.GroupSets == nil {
+		return nil
+	}
+	var err error
+	if c.group, err = newGrouping(gc, terms, st.GroupSets); err == nil && st.GroupSets != nil {
+		p.groups = c.group
+	}
+	return err
+}
+
+func countStars(items []sql.SelectItem) int {
+	n := 0
+	for _, it := range items {
+		if it.Star {
+			n++
+		}
+	}
+	return n
+}
+
+// ordinal returns the output column that an integer in ORDER BY or GROUP BY
+// stands for, or -1 for any other expression.
+func ordinal(e sql.Expr, n int, clause string) (int, error) {
+	lit, ok := e.(*sql.Literal)
+	if !ok {
+		return -1, nil
+	}
+	i, ok := lit.Value.(int64)
+	if !ok {
+		return -1, nil
+	}
+	if i < 1 || i > int64(n) {
+		return -1, fmt.Errorf("bangdb: %s term out of range: %d", clause, i)
+	}
+	return int(i) - 1, nil
+}
+
+// typeOf returns the type of a column reference or CAST (Any for the rest).
+func (c *compiler) typeOf(e sql.Expr) value.Type {
+	switch x := e.(type) {
+	case *sql.Collate:
+		return c.typeOf(x.X)
+	case *sql.ColumnRef:
+		if col := c.lookup(x); col != nil {
+			return col.typ
+		}
+	case *sql.Func:
+		if x.Name == "CAST" {
+			if name, ok := x.Args[1].(*sql.Literal).Value.(string); ok {
+				return value.ParseType(name)
+			}
+		}
+	}
+	return value.Unknown
 }
 
 func isColumn(e sql.Expr) bool { _, ok := e.(*sql.ColumnRef); return ok }
@@ -198,27 +278,18 @@ func outputName(it sql.SelectItem) string {
 	return name
 }
 
-func (p *selectPlan) displayName(col scopeCol) string {
-	for _, l := range p.levels {
-		if strings.ToLower(l.alias) == col.table {
-			for _, c := range l.t.Columns {
-				if strings.ToLower(c.Name) == col.name {
-					return c.Name
-				}
-			}
-		}
-	}
-	return col.name
-}
-
-func evalInt(e sql.Expr, args []any, what string) (int64, error) {
-	f, err := (&compiler{}).compile(e)
+// evalInt evaluates a LIMIT or OFFSET.
+func (x *execCtx) evalInt(e sql.Expr, what string) (int64, error) {
+	f, err := (&compiler{x: x, sc: &scope{outer: x.outer}}).compile(e)
 	if err != nil {
 		return 0, err
 	}
-	v, err := f(&env{args: args})
+	v, err := f(x.newEnv(0))
 	if err != nil {
 		return 0, err
+	}
+	if s, ok := v.(string); ok {
+		v, _ = value.ParseNumber(s)
 	}
 	n, ok := v.(int64)
 	if !ok {
@@ -228,6 +299,24 @@ func evalInt(e sql.Expr, args []any, what string) (int64, error) {
 		return 0, fmt.Errorf("bangdb: %s must be an integer", what)
 	}
 	return n, nil
+}
+
+// limits returns the LIMIT (-1: none) and OFFSET of st.
+func (x *execCtx) limits(st *sql.Select) (limit, offset int64, err error) {
+	limit = -1
+	if st.Limit != nil {
+		if limit, err = x.evalInt(st.Limit, "LIMIT"); err != nil {
+			return 0, 0, err
+		}
+		limit = max(limit, -1)
+	}
+	if st.Offset != nil {
+		if offset, err = x.evalInt(st.Offset, "OFFSET"); err != nil {
+			return 0, 0, err
+		}
+		offset = max(offset, 0)
+	}
+	return limit, offset, nil
 }
 
 func (x *execCtx) execSelect(st *sql.Select) (Result, error) {
@@ -243,7 +332,7 @@ func (x *execCtx) execSelect(st *sql.Select) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	return Result{Columns: r.p.cols, Types: r.p.types, Rows: rows}, nil
+	return Result{Columns: r.p.cols, Types: r.p.types, Rows: rows, outTypes: r.p.outTypes, colls: r.p.colls}, nil
 }
 
 // declType returns the declared type of an output expression that is a
@@ -285,8 +374,51 @@ type selectRun struct {
 }
 
 type compoundOrder struct {
+	sortKey
 	col  int
-	desc bool
+	coll string
+}
+
+// compoundOrders resolves an ORDER BY whose terms are output columns, by
+// position or name, with an optional COLLATE.
+func compoundOrders(items []sql.OrderItem, cols, colls []string) ([]compoundOrder, error) {
+	var out []compoundOrder
+	for _, o := range items {
+		e, coll, explicit := o.Expr, "", false
+		if c, ok := e.(*sql.Collate); ok {
+			e, coll, explicit = c.X, c.Name, true
+		}
+		col, err := ordinal(e, len(cols), "ORDER BY")
+		if err != nil {
+			return nil, err
+		}
+		if r, ok := e.(*sql.ColumnRef); ok && r.Table == "" {
+			for i, name := range cols {
+				if strings.EqualFold(name, r.Name) {
+					col = i
+					break
+				}
+			}
+		}
+		if col < 0 {
+			return nil, fmt.Errorf("bangdb: ORDER BY term %s does not match any column of the result", sql.FormatExpr(o.Expr))
+		}
+		if !explicit && col < len(colls) {
+			coll = colls[col]
+		}
+		out = append(out, compoundOrder{newSortKey(o, nil), col, coll})
+	}
+	return out, nil
+}
+
+func compareCompound(order []compoundOrder, a, b []any) int {
+	for i := range order {
+		o := &order[i]
+		if c := o.compare(foldValue(a[o.col], o.coll), foldValue(b[o.col], o.coll)); c != 0 {
+			return c
+		}
+	}
+	return 0
 }
 
 // small reports whether the result is known to be small (a few hundred rows
@@ -309,10 +441,11 @@ func (r *selectRun) small() bool {
 	case accRowidEq:
 		return true
 	case accRowidIn:
-		return len(acc.eq) <= 256
+		n, ok := acc.in.size()
+		return ok && n <= 256
 	case accIndex:
 		return acc.ix.Unique && len(acc.prefix) == len(acc.ix.cols) ||
-			acc.ix.Unique && len(acc.prefix) == len(acc.ix.cols)-1 && acc.in != nil && len(acc.in) <= 256
+			acc.ix.Unique && len(acc.prefix) == len(acc.ix.cols)-1 && acc.in != nil && acc.in.sub == nil && len(acc.in.list) <= 256
 	}
 	return false
 }
@@ -337,20 +470,8 @@ func (x *execCtx) prepareSelect(st *sql.Select) (*selectRun, error) {
 			x.plans.put(st, x.cat, p)
 		}
 	}
-	var err error
-	r := &selectRun{st: st, p: p, limit: -1}
-	if st.Limit != nil {
-		if r.limit, err = evalInt(st.Limit, x.args, "LIMIT"); err != nil {
-			return nil, err
-		}
-	}
-	if st.Offset != nil {
-		if r.offset, err = evalInt(st.Offset, x.args, "OFFSET"); err != nil {
-			return nil, err
-		}
-		r.offset = max(r.offset, 0)
-	}
-	return r, nil
+	limit, offset, err := x.limits(st)
+	return &selectRun{st: st, p: p, limit: limit, offset: offset}, err
 }
 
 // runSelect executes a planned SELECT and passes each result row to sink,
@@ -365,21 +486,22 @@ func (x *execCtx) runSelect(r *selectRun, sink func(vals []any) (bool, error)) e
 	if !p.agg && (len(p.orderBy) == 0 || p.ordered) && !st.Distinct && len(p.wins) == 0 {
 		return x.runStreaming(r, sink)
 	}
-	e := &env{row: make([]any, len(p.sc.cols)), args: x.args}
+	e := x.newEnv(len(p.sc.cols))
 	keyLess := func(a, b []any) bool {
-		for k, o := range p.orderBy {
-			if c := value.Compare(a[k], b[k]); c != 0 {
-				return (c < 0) != o.desc
+		for k := range p.orderBy {
+			if c := p.orderBy[k].compare(a[k], b[k]); c != 0 {
+				return c < 0
 			}
 		}
 		return false
 	}
 	var out []outRow
 	sortOut := func() {
-		sort.SliceStable(out, func(i, j int) bool { return keyLess(out[i].keys, out[j].keys) })
+		sortStable(out, func(a, b outRow) bool { return keyLess(a.keys, b.keys) })
 	}
 	topK := int64(-1)
-	if len(p.orderBy) > 0 && limit >= 0 && !st.Distinct {
+	const maxTopK = 1 << 20 // beyond that, the sorter that can spill is better
+	if len(p.orderBy) > 0 && limit >= 0 && limit <= maxTopK && offset <= maxTopK && !st.Distinct {
 		topK = offset + limit
 	}
 	emitted, skipped := int64(0), int64(0)
@@ -438,8 +560,8 @@ func (x *execCtx) runSelect(r *selectRun, sink func(vals []any) (bool, error)) e
 			return ordered(row)
 		}
 		var k []byte
-		for _, v := range row.vals {
-			k = value.AppendKey(k, v)
+		for i, v := range row.vals {
+			k = value.AppendEqualKey(k, foldValue(v, p.colls[i]))
 		}
 		if seen[string(k)] {
 			return nil
@@ -521,7 +643,7 @@ func (x *execCtx) runSelect(r *selectRun, sink func(vals []any) (bool, error)) e
 			return err
 		}
 		for i, r := range winRows {
-			e.row, e.aggs, e.wins = r.row, r.aggs, vals[i]
+			e.row, e.aggs, e.group, e.wins = r.row, r.aggs, r.group, vals[i]
 			if err := project(); err != nil {
 				return err
 			}
@@ -590,7 +712,7 @@ func (x *execCtx) runStreaming(r *selectRun, sink func(vals []any) (bool, error)
 	}
 	s := streamState{x: x, p: p, sink: sink, limit: r.limit, offset: r.offset}
 	s.e = &s.env
-	s.e.args = x.args
+	s.e.args, s.e.x = x.args, x
 	if n := len(p.sc.cols); n <= len(s.e.buf) {
 		s.e.row = s.e.buf[:n:n]
 	} else {
@@ -638,6 +760,7 @@ func (s *streamState) emit() (bool, error) {
 type group struct {
 	row    []any
 	states []*aggState
+	keys   *groupKeys // nil if there is just one grouping
 }
 
 // runGrouped aggregates in a hash table. When the groups outgrow the sort
@@ -646,18 +769,51 @@ type group struct {
 func (x *execCtx) runGrouped(p *selectPlan, e *env, project func() error) error {
 	groups := map[string]*group{}
 	var order []*group
-	newGroup := func() *group {
-		g := &group{row: append([]any(nil), e.row...)}
+	newGroup := func(set int) (g *group, err error) {
+		g = &group{row: append([]any(nil), e.row...)}
 		for _, s := range p.aggs {
 			g.states = append(g.states, newAggState(s))
 		}
-		return g
+		if p.groups != nil {
+			g.keys, err = p.groups.start(set, e)
+		}
+		return g, err
+	}
+	step := func(g *group) error {
+		for i, st := range g.states {
+			used, err := st.step(e)
+			if err != nil {
+				return err
+			}
+			// With MIN or MAX, the other columns come from its row.
+			if i == p.bare && used && st.acc.(*extremeAcc).last {
+				copy(g.row, e.row)
+			}
+		}
+		return nil
 	}
 	cfg := x.spillCfg()
 	used := 0
 	spill := newSorter(cfg, func(a, b []any) bool { return bytes.Compare(a[0].([]byte), b[0].([]byte)) < 0 })
 	defer spill.Close()
 	spilling := false
+	add := func(set int, key []byte) error {
+		g := groups[string(key)]
+		if g == nil {
+			if spilling {
+				return spill.Add(append([]any{key}, e.row...))
+			}
+			var err error
+			if g, err = newGroup(set); err != nil {
+				return err
+			}
+			groups[string(key)] = g
+			order = append(order, g)
+			used += 2*len(key) + rowBytes(g.row) + 160*len(g.states) + 160 // map entry, group, states
+			spilling = cfg.limit > 0 && used > cfg.limit/2
+		}
+		return step(g)
+	}
 	emit := func() (bool, error) {
 		var key []byte
 		for _, f := range p.groupBy {
@@ -665,25 +821,32 @@ func (x *execCtx) runGrouped(p *selectPlan, e *env, project func() error) error 
 			if err != nil {
 				return false, err
 			}
-			key = value.AppendKey(key, v)
+			key = value.AppendEqualKey(key, v)
 		}
-		g := groups[string(key)]
-		if g == nil {
-			if spilling {
-				return true, spill.Add(append([]any{key}, e.row...))
+		return true, add(0, key)
+	}
+	if p.groups != nil {
+		// The keys of the groupings start with the number of the grouping.
+		parts := make([][]byte, len(p.groupBy))
+		emit = func() (bool, error) {
+			for i, f := range p.groupBy {
+				v, err := f(e)
+				if err != nil {
+					return false, err
+				}
+				parts[i] = value.AppendEqualKey(parts[i][:0], v)
 			}
-			g = newGroup()
-			groups[string(key)] = g
-			order = append(order, g)
-			used += 2*len(key) + rowBytes(g.row) + 160*len(g.states) + 160 // map entry, group, states
-			spilling = cfg.limit > 0 && used > cfg.limit/2
-		}
-		for _, st := range g.states {
-			if err := st.step(e); err != nil {
-				return false, err
+			for set, terms := range p.groups.sets {
+				key := binary.BigEndian.AppendUint16(nil, uint16(set))
+				for _, i := range terms {
+					key = append(key, parts[i]...)
+				}
+				if err := add(set, key); err != nil {
+					return false, err
+				}
 			}
+			return true, nil
 		}
-		return true, nil
 	}
 	if len(p.levels) == 0 {
 		if ok, err := passes(p.final, e); err != nil {
@@ -696,15 +859,35 @@ func (x *execCtx) runGrouped(p *selectPlan, e *env, project func() error) error 
 	} else if err := x.runJoin(p.levels, p.final, e, emit); err != nil {
 		return err
 	}
-	// An aggregate query without GROUP BY always yields one row.
-	if len(order) == 0 && len(p.groupBy) == 0 {
+	// An aggregate query without GROUP BY always yields one row, and so does
+	// a grouping by nothing.
+	if len(order) == 0 {
 		for i := range e.row {
 			e.row[i] = nil
 		}
-		order = append(order, newGroup())
+		sets := [][]int{nil}
+		if p.groups != nil {
+			sets = p.groups.sets
+		} else if len(p.groupBy) > 0 {
+			sets = nil
+		}
+		for set, terms := range sets {
+			if len(terms) == 0 {
+				g, err := newGroup(set)
+				if err != nil {
+					return err
+				}
+				order = append(order, g)
+			}
+		}
+	} else if p.groups != nil {
+		slices.SortStableFunc(order, func(a, b *group) int { return a.keys.set - b.keys.set })
 	}
 	finish := func(g *group) error {
-		e.row = g.row
+		e.row, e.group = g.row, g.keys
+		if p.groups != nil {
+			p.groups.clear(g.keys.set, g.row)
+		}
 		e.aggs = make([]any, len(g.states))
 		for i, st := range g.states {
 			v, err := st.result()
@@ -757,12 +940,17 @@ func (x *execCtx) runGrouped(p *selectPlan, e *env, project func() error) error 
 		copy(row, rec[1:])
 		e.row = row
 		if cur == nil {
-			cur, curKey = newGroup(), rec[0].([]byte)
-		}
-		for _, st := range cur.states {
-			if err := st.step(e); err != nil {
+			curKey = rec[0].([]byte)
+			set := 0
+			if p.groups != nil {
+				set = int(binary.BigEndian.Uint16(curKey))
+			}
+			if cur, err = newGroup(set); err != nil {
 				return err
 			}
+		}
+		if err := step(cur); err != nil {
+			return err
 		}
 	}
 }
@@ -794,7 +982,8 @@ func (x *execCtx) explain(s sql.Stmt) (Result, error) {
 		}()
 	case *sql.Update:
 		defer x.pushCTEs(st.With)()
-		_, lv, _, err := x.buildLevels([]sql.TableRef{{Name: st.Table, Base: true}}, []bool{false}, []sql.Expr{nil}, st.Where)
+		items := append([]fromItem{{ref: sql.TableRef{Schema: st.Schema, Name: st.Table, Alias: st.Alias, Base: true}}}, fromItems(st.From, st.Joins)...)
+		_, lv, _, err := x.buildLevels(items, st.Where, nil)
 		if err != nil {
 			return res, err
 		}
@@ -802,7 +991,8 @@ func (x *execCtx) explain(s sql.Stmt) (Result, error) {
 		add("UPDATE " + st.Table)
 	case *sql.Delete:
 		defer x.pushCTEs(st.With)()
-		_, lv, _, err := x.buildLevels([]sql.TableRef{{Name: st.Table, Base: true}}, []bool{false}, []sql.Expr{nil}, st.Where)
+		items := []fromItem{{ref: sql.TableRef{Schema: st.Schema, Name: st.Table, Alias: st.Alias, Base: true}}}
+		_, lv, _, err := x.buildLevels(items, st.Where, nil)
 		if err != nil {
 			return res, err
 		}
@@ -813,637 +1003,9 @@ func (x *execCtx) explain(s sql.Stmt) (Result, error) {
 		return res, nil
 	}
 	for i, l := range levels {
-		line := strings.Repeat("  ", i) + l.acc.desc
-		if l.left {
-			line += " (LEFT JOIN)"
-		}
-		add(line)
+		add(strings.Repeat("  ", i) + l.acc.desc + l.joinDesc())
 	}
 	return res, nil
-}
-
-// ---- DML ----
-
-// tableScope is the scope of one table's columns plus its hidden rowid.
-func tableScope(t *Table, alias string, level int, qualifiedOnly bool) []scopeCol {
-	var cols []scopeCol
-	for _, c := range t.Columns {
-		cols = append(cols, scopeCol{table: strings.ToLower(alias), name: strings.ToLower(c.Name), level: level, hidden: qualifiedOnly, coll: c.Collate})
-	}
-	return append(cols, scopeCol{table: strings.ToLower(alias), name: "rowid", level: level, hidden: true})
-}
-
-// returning evaluates a RETURNING list for changed rows.
-type returning struct {
-	cols []string
-	fns  []evalFn
-	e    *env
-}
-
-func (x *execCtx) compileReturning(t *Table, items []sql.SelectItem) (*returning, error) {
-	if len(items) == 0 {
-		return nil, nil
-	}
-	sc := &scope{cols: tableScope(t, t.Name, 0, false)}
-	c := &compiler{x: x, sc: sc}
-	r := &returning{e: &env{row: make([]any, len(sc.cols)), args: x.args}}
-	for _, it := range items {
-		if it.Star {
-			if it.StarTable != "" && !strings.EqualFold(it.StarTable, t.Name) {
-				return nil, fmt.Errorf("bangdb: no such table: %s", it.StarTable)
-			}
-			for i, col := range t.Columns {
-				i := i
-				r.cols = append(r.cols, col.Name)
-				r.fns = append(r.fns, func(e *env) (any, error) { return e.row[i], nil })
-			}
-			continue
-		}
-		if hasAggregate(it.Expr) {
-			return nil, errors.New("bangdb: aggregate functions are not allowed in RETURNING")
-		}
-		f, err := c.compile(it.Expr)
-		if err != nil {
-			return nil, err
-		}
-		r.cols = append(r.cols, outputName(it))
-		r.fns = append(r.fns, f)
-	}
-	return r, nil
-}
-
-// add appends the RETURNING values of one row to res.
-func (r *returning) add(res *Result, rowid int64, row []any) error {
-	if r == nil {
-		return nil
-	}
-	copy(r.e.row, row)
-	r.e.row[len(row)] = rowid
-	out := make([]any, len(r.fns))
-	for i, f := range r.fns {
-		v, err := f(r.e)
-		if err != nil {
-			return err
-		}
-		out[i] = v
-	}
-	res.Rows = append(res.Rows, out)
-	return nil
-}
-
-// conflict is an existing row that clashes with a new row.
-type conflict struct {
-	rowid int64
-	cols  []string // the PRIMARY KEY / UNIQUE columns that clash
-}
-
-// conflicts lists existing rows that share a key with row.
-func (x *execCtx) conflicts(t *Table, row []any) ([]conflict, error) {
-	var out []conflict
-	if t.RowidCol >= 0 && row[t.RowidCol] != nil {
-		if _, ok, err := x.getRow(t, row[t.RowidCol].(int64)); err != nil {
-			return nil, err
-		} else if ok {
-			out = append(out, conflict{row[t.RowidCol].(int64), []string{t.Columns[t.RowidCol].Name}})
-		}
-	}
-	for _, ix := range t.indexes {
-		if !ix.Unique || ix.hasNull(row) {
-			continue
-		}
-		if ok, err := ix.covers(row); err != nil {
-			return nil, err
-		} else if !ok {
-			continue
-		}
-		id, found, err := x.findKey(t, ix, row, math.MinInt64)
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			out = append(out, conflict{id, ix.Columns})
-		}
-	}
-	return out, nil
-}
-
-func sameColumns(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for _, x := range a {
-		found := false
-		for _, y := range b {
-			found = found || strings.EqualFold(x, y)
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
-}
-
-// upsert is a compiled ON CONFLICT DO UPDATE clause.
-type upsert struct {
-	sets  []colSet
-	where evalFn
-	e     *env
-}
-
-type colSet struct {
-	col int
-	fn  evalFn
-}
-
-func (x *execCtx) execInsert(st *sql.Insert) (Result, error) {
-	t, err := x.table(st.Table)
-	if err != nil {
-		return Result{}, err
-	}
-	positions := make([]int, 0, len(t.Columns))
-	if len(st.Columns) == 0 {
-		positions = t.storedColumns()
-	} else {
-		used := map[int]bool{}
-		for _, name := range st.Columns {
-			i := t.ColIndex(name)
-			if i < 0 {
-				return Result{}, fmt.Errorf("bangdb: table %s has no column named %s", t.Name, name)
-			}
-			if used[i] {
-				return Result{}, fmt.Errorf("bangdb: column %s specified more than once", name)
-			}
-			if t.Columns[i].Generated != "" {
-				return Result{}, fmt.Errorf("bangdb: cannot INSERT into generated column %s", t.Columns[i].Name)
-			}
-			used[i] = true
-			positions = append(positions, i)
-		}
-	}
-	// Defaults for columns that were not given.
-	defaults := make([]evalFn, len(t.Columns))
-	for i, c := range t.Columns {
-		if c.defExpr != nil {
-			if defaults[i], err = (&compiler{}).compile(c.defExpr); err != nil {
-				return Result{}, err
-			}
-		}
-	}
-	e := &env{args: x.args}
-
-	// Source rows: evaluated completely before anything is inserted, so
-	// INSERT INTO t SELECT ... FROM t sees the table as it was.
-	var src [][]any
-	if st.Select != nil {
-		res, err := x.execSelect(st.Select)
-		if err != nil {
-			return Result{}, err
-		}
-		if len(res.Columns) != len(positions) {
-			return Result{}, fmt.Errorf("bangdb: SELECT returns %d columns for %d target columns", len(res.Columns), len(positions))
-		}
-		src = res.Rows
-	} else {
-		c := &compiler{x: x, sc: &scope{outer: x.outer}} // outer: NEW/OLD in a trigger
-		for _, exprs := range st.Rows {
-			if len(exprs) != len(positions) {
-				return Result{}, fmt.Errorf("bangdb: %d values for %d columns", len(exprs), len(positions))
-			}
-			vals := make([]any, len(exprs))
-			for j, ex := range exprs {
-				f, err := c.compile(ex)
-				if err != nil {
-					return Result{}, err
-				}
-				if vals[j], err = f(e); err != nil {
-					return Result{}, err
-				}
-			}
-			src = append(src, vals)
-		}
-	}
-
-	ret, err := x.compileReturning(t, st.Returning)
-	if err != nil {
-		return Result{}, err
-	}
-	oc := st.OnConflict
-	if oc != nil && len(oc.Target) > 0 {
-		ok := t.RowidCol >= 0 && sameColumns(oc.Target, []string{t.Columns[t.RowidCol].Name})
-		for _, ix := range t.indexes {
-			ok = ok || ix.Unique && sameColumns(oc.Target, ix.Columns)
-		}
-		if !ok {
-			return Result{}, errors.New("bangdb: ON CONFLICT target does not match any PRIMARY KEY or UNIQUE constraint")
-		}
-	}
-	var up *upsert
-	if oc != nil && !oc.DoNothing {
-		sc := &scope{cols: append(tableScope(t, t.Name, 0, false), tableScope(t, "excluded", 1, true)...)}
-		c := &compiler{x: x, sc: sc}
-		up = &upsert{e: &env{row: make([]any, len(sc.cols)), args: x.args}}
-		for _, a := range oc.Sets {
-			i := t.ColIndex(a.Column)
-			if i < 0 {
-				return Result{}, fmt.Errorf("bangdb: no such column: %s", a.Column)
-			}
-			if t.Columns[i].Generated != "" {
-				return Result{}, fmt.Errorf("bangdb: cannot UPDATE generated column %s", t.Columns[i].Name)
-			}
-			f, err := c.compile(a.Value)
-			if err != nil {
-				return Result{}, err
-			}
-			up.sets = append(up.sets, colSet{i, f})
-		}
-		if oc.Where != nil {
-			if up.where, err = c.compile(oc.Where); err != nil {
-				return Result{}, err
-			}
-		}
-	}
-
-	res := Result{Columns: nil}
-	if ret != nil {
-		res.Columns = ret.cols
-	}
-	var maxID int64
-	for _, vals := range src {
-		row := make([]any, len(t.Columns))
-		given := make([]bool, len(t.Columns))
-		for j, v := range vals {
-			row[positions[j]] = v
-			given[positions[j]] = true
-		}
-		for i := range row {
-			if !given[i] && defaults[i] != nil {
-				if row[i], err = defaults[i](e); err != nil {
-					return Result{}, err
-				}
-			}
-		}
-		if err := prepareRow(t, row); err != nil {
-			return Result{}, err
-		}
-		if oc != nil || st.Or != "" {
-			clashes, err := x.conflicts(t, row)
-			if err != nil {
-				return Result{}, err
-			}
-			var hit *conflict
-			for i := range clashes {
-				if oc == nil || len(oc.Target) == 0 || sameColumns(oc.Target, clashes[i].cols) {
-					hit = &clashes[i]
-					break
-				}
-			}
-			switch {
-			case hit == nil:
-				// No (matching) conflict: insert normally; other conflicts
-				// raise the usual constraint error.
-			case st.Or == "IGNORE" || oc != nil && oc.DoNothing:
-				continue
-			case st.Or == "REPLACE":
-				done := map[int64]bool{}
-				for _, cf := range clashes {
-					if done[cf.rowid] {
-						continue
-					}
-					done[cf.rowid] = true
-					old, ok, err := x.getRow(t, cf.rowid)
-					if err != nil {
-						return Result{}, err
-					}
-					if ok {
-						if err := x.removeRow(t, cf.rowid, old); err != nil {
-							return Result{}, err
-						}
-					}
-				}
-			default: // DO UPDATE
-				old, _, err := x.getRow(t, hit.rowid)
-				if err != nil {
-					return Result{}, err
-				}
-				n := len(t.Columns) + 1
-				copy(up.e.row, old)
-				up.e.row[n-1] = hit.rowid
-				copy(up.e.row[n:], row)
-				up.e.row[2*n-1] = nil
-				if up.where != nil {
-					v, err := up.where(up.e)
-					if err != nil {
-						return Result{}, err
-					}
-					if ok, _ := value.Truthy(v); !ok {
-						continue
-					}
-				}
-				newRow := append([]any(nil), old...)
-				setCols := make([]int, len(up.sets))
-				for i, s := range up.sets {
-					if newRow[s.col], err = s.fn(up.e); err != nil {
-						return Result{}, err
-					}
-					setCols[i] = s.col
-				}
-				if t.hasGen { // for the triggers; computed again when stored
-					if err := t.generate(newRow); err != nil {
-						return Result{}, err
-					}
-				}
-				if err := x.fireTriggers(t, "BEFORE", "UPDATE", hit.rowid, old, hit.rowid, newRow, setCols); err != nil {
-					if errors.Is(err, errIgnoreRow) {
-						continue
-					}
-					return Result{}, err
-				}
-				id, err := x.updateRow(t, hit.rowid, old, newRow)
-				if err != nil {
-					return Result{}, err
-				}
-				res.RowsAffected++
-				if err := ret.add(&res, id, newRow); err != nil {
-					return Result{}, err
-				}
-				if err := x.afterTriggers(t, "UPDATE", hit.rowid, old, id, newRow, setCols); err != nil {
-					return Result{}, err
-				}
-				continue
-			}
-		}
-		newID := int64(-1) // as in SQLite: unknown before the insert
-		if t.RowidCol >= 0 && row[t.RowidCol] != nil {
-			newID = row[t.RowidCol].(int64)
-		}
-		if err := x.fireTriggers(t, "BEFORE", "INSERT", 0, nil, newID, row, nil); err != nil {
-			if errors.Is(err, errIgnoreRow) {
-				continue
-			}
-			return Result{}, err
-		}
-		id, err := x.insertRow(t, row)
-		if err != nil {
-			return Result{}, err
-		}
-		if err := x.afterTriggers(t, "INSERT", 0, nil, id, row, nil); err != nil {
-			return Result{}, err
-		}
-		res.RowsAffected++
-		res.LastInsertID = id
-		maxID = max(maxID, id)
-		if err := ret.add(&res, id, row); err != nil {
-			return Result{}, err
-		}
-	}
-	return res, x.recordSequence(t, maxID)
-}
-
-type target struct {
-	rowid int64
-	row   []any
-}
-
-// collect finds the rows of a single table matching where.
-// collectRowsKept is the number of target rows collect keeps in memory; the
-// others keep only their rowid, so that changing millions of rows does not
-// hold them all.
-const collectRowsKept = 4096
-
-func (x *execCtx) collect(t *Table, where sql.Expr) (*scope, []target, error) {
-	sc, levels, final, err := x.buildLevels([]sql.TableRef{{Name: t.Name, Base: true}}, []bool{false}, []sql.Expr{nil}, where)
-	if err != nil {
-		return nil, nil, err
-	}
-	e := &env{row: make([]any, len(sc.cols)), args: x.args}
-	var out []target
-	err = x.runJoin(levels, final, e, func() (bool, error) {
-		tg := target{rowid: e.row[len(t.Columns)].(int64)}
-		if len(out) < collectRowsKept { // beyond that, read again when used
-			tg.row = append([]any(nil), e.row[:len(t.Columns)]...)
-		}
-		out = append(out, tg)
-		return true, nil
-	})
-	return sc, out, err
-}
-
-func (x *execCtx) execDelete(st *sql.Delete) (Result, error) {
-	t, err := x.table(st.Table)
-	if err != nil {
-		return Result{}, err
-	}
-	ret, err := x.compileReturning(t, st.Returning)
-	if err != nil {
-		return Result{}, err
-	}
-	triggers := x.hasTriggers(t)
-	if ret == nil && !triggers {
-		if n, done, err := x.deleteByTime(t, st.Where); done || err != nil {
-			return Result{RowsAffected: n}, err
-		}
-	}
-	_, targets, err := x.collect(t, st.Where)
-	if err != nil {
-		return Result{}, err
-	}
-	res := Result{RowsAffected: int64(len(targets))}
-	if ret != nil {
-		res.Columns = ret.cols
-	}
-	for _, tg := range targets {
-		if tg.row == nil || len(t.referencedBy) > 0 || triggers {
-			// Foreign key actions or triggers may have removed or changed the row.
-			row, ok, err := x.getRow(t, tg.rowid)
-			if err != nil {
-				return Result{}, err
-			}
-			if !ok {
-				res.RowsAffected--
-				continue
-			}
-			tg.row = row
-		}
-		if err := x.fireTriggers(t, "BEFORE", "DELETE", tg.rowid, tg.row, 0, nil, nil); err != nil {
-			if errors.Is(err, errIgnoreRow) {
-				res.RowsAffected--
-				continue
-			}
-			return Result{}, err
-		}
-		if err := ret.add(&res, tg.rowid, tg.row); err != nil {
-			return Result{}, err
-		}
-		if err := x.removeRow(t, tg.rowid, tg.row); err != nil {
-			return Result{}, err
-		}
-		if err := x.afterTriggers(t, "DELETE", tg.rowid, tg.row, 0, nil, nil); err != nil {
-			return Result{}, err
-		}
-	}
-	return res, nil
-}
-
-func (x *execCtx) execUpdate(st *sql.Update) (Result, error) {
-	t, err := x.table(st.Table)
-	if err != nil {
-		return Result{}, err
-	}
-	ret, err := x.compileReturning(t, st.Returning)
-	if err != nil {
-		return Result{}, err
-	}
-	sc, targets, err := x.collect(t, st.Where)
-	if err != nil {
-		return Result{}, err
-	}
-	c := &compiler{x: x, sc: sc}
-	var sets []colSet
-	for _, a := range st.Sets {
-		i := t.ColIndex(a.Column)
-		if i < 0 {
-			return Result{}, fmt.Errorf("bangdb: no such column: %s", a.Column)
-		}
-		if t.Columns[i].Generated != "" {
-			return Result{}, fmt.Errorf("bangdb: cannot UPDATE generated column %s", t.Columns[i].Name)
-		}
-		f, err := c.compile(a.Value)
-		if err != nil {
-			return Result{}, err
-		}
-		sets = append(sets, colSet{i, f})
-	}
-	res := Result{RowsAffected: int64(len(targets))}
-	if ret != nil {
-		res.Columns = ret.cols
-	}
-	e := &env{row: make([]any, len(sc.cols)), args: x.args}
-	triggers := x.hasTriggers(t)
-	setCols := make([]int, len(sets))
-	for i, s := range sets {
-		setCols[i] = s.col
-	}
-	for _, tg := range targets {
-		if tg.row == nil || len(t.referencedBy) > 0 || triggers {
-			row, ok, err := x.getRow(t, tg.rowid)
-			if err != nil {
-				return Result{}, err
-			}
-			if !ok {
-				res.RowsAffected--
-				continue
-			}
-			tg.row = row
-		}
-		copy(e.row, tg.row)
-		e.row[len(t.Columns)] = tg.rowid
-		newRow := append([]any(nil), tg.row...)
-		for _, s := range sets {
-			v, err := s.fn(e)
-			if err != nil {
-				return Result{}, err
-			}
-			newRow[s.col] = v
-		}
-		if t.hasGen && triggers { // for the triggers; computed again when stored
-			if err := t.generate(newRow); err != nil {
-				return Result{}, err
-			}
-		}
-		if err := x.fireTriggers(t, "BEFORE", "UPDATE", tg.rowid, tg.row, tg.rowid, newRow, setCols); err != nil {
-			if errors.Is(err, errIgnoreRow) {
-				res.RowsAffected--
-				continue
-			}
-			return Result{}, err
-		}
-		id, err := x.updateRow(t, tg.rowid, tg.row, newRow)
-		if err != nil {
-			return Result{}, err
-		}
-		if err := ret.add(&res, id, newRow); err != nil {
-			return Result{}, err
-		}
-		if err := x.afterTriggers(t, "UPDATE", tg.rowid, tg.row, id, newRow, setCols); err != nil {
-			return Result{}, err
-		}
-	}
-	return res, nil
-}
-
-// updateRow replaces row oldID (with content old) by newRow, checking
-// types, NOT NULL and uniqueness and maintaining indexes. It returns the
-// row's (possibly changed) rowid.
-func (x *execCtx) updateRow(t *Table, oldID int64, old, newRow []any) (int64, error) {
-	if err := prepareRow(t, newRow); err != nil {
-		return 0, err
-	}
-	newID := oldID
-	if t.RowidCol >= 0 {
-		if newRow[t.RowidCol] == nil {
-			return 0, constraintErr("NOT NULL constraint failed: %s.%s", t.Name, t.Columns[t.RowidCol].Name)
-		}
-		newID = newRow[t.RowidCol].(int64)
-	}
-	if tc := t.timeColumn(); tc >= 0 && !bytes.Equal(value.AppendKey(nil, old[tc]), value.AppendKey(nil, newRow[tc])) {
-		// The row's time is its position: it moves.
-		var err error
-		if newID, err = x.rows(t).(store.RowidAssigner).AssignRowid(newRow); err != nil {
-			return 0, err
-		}
-	}
-	if newID != oldID {
-		if _, exists, err := x.getRow(t, newID); err != nil {
-			return 0, err
-		} else if exists {
-			return 0, constraintErr("UNIQUE constraint failed: %s.%s", t.Name, t.Columns[t.RowidCol].Name)
-		}
-	}
-	for _, ix := range t.indexes {
-		if newID == oldID && ix.pred == nil && bytes.Equal(ix.fullKey(old), ix.fullKey(newRow)) {
-			continue
-		}
-		if err := x.checkUnique(t, ix, newRow, oldID); err != nil {
-			return 0, err
-		}
-	}
-	if len(t.ForeignKeys) > 0 {
-		if err := x.checkParents(t, newRow, old); err != nil {
-			return 0, err
-		}
-	}
-	if err := x.deleteRow(t, oldID, old); err != nil {
-		return 0, err
-	}
-	if err := x.writeRow(t, newID, newRow); err != nil {
-		return 0, err
-	}
-	x.closureUpdated(t, old, newRow)
-	x.noteRowid(t, newID)
-	if err := x.parentUpdated(t, old, newRow); err != nil {
-		return 0, err
-	}
-	return newID, x.recordSequence(t, newID)
-}
-
-// writeRow stores a row and its index entries without constraint checks.
-func (x *execCtx) writeRow(t *Table, rowid int64, row []any) error {
-	for _, ix := range t.indexes {
-		k, err := indexEntry(ix, row, rowid)
-		if err != nil {
-			return err
-		}
-		if k == nil {
-			continue
-		}
-		if err := x.index(ix).Put(k); err != nil {
-			return err
-		}
-	}
-	if err := x.rows(t).Put(rowid, row); err != nil {
-		return err
-	}
-	return x.v.SpillPoint()
 }
 
 // prepareCompound plans every SELECT of a UNION / INTERSECT / EXCEPT chain.
@@ -1456,7 +1018,7 @@ func (x *execCtx) prepareCompound(st *sql.Select) (*selectRun, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &selectRun{st: st, p: &selectPlan{cols: first.p.cols, types: first.p.types}, limit: -1, parts: []*selectRun{first}}
+	r := &selectRun{st: st, p: &selectPlan{cols: first.p.cols, types: first.p.types, outTypes: first.p.outTypes, colls: append([]string(nil), first.p.colls...)}, limit: -1, parts: []*selectRun{first}}
 	for _, op := range st.Compound {
 		part, err := x.prepareSelect(op.Select)
 		if err != nil {
@@ -1465,47 +1027,38 @@ func (x *execCtx) prepareCompound(st *sql.Select) (*selectRun, error) {
 		if len(part.p.cols) != len(first.p.cols) {
 			return nil, fmt.Errorf("bangdb: SELECTs to the left and right of %s do not have the same number of result columns", op.Op)
 		}
+		for i := range r.p.colls { // the leftmost collation of a column counts
+			if r.p.colls[i] == "" {
+				r.p.colls[i] = part.p.colls[i]
+			}
+		}
 		r.parts = append(r.parts, part)
 		r.ops = append(r.ops, op.Op)
 	}
-	for _, o := range st.OrderBy {
-		col := -1
-		switch e := o.Expr.(type) {
-		case *sql.Literal:
-			if n, ok := e.Value.(int64); ok && n >= 1 && int(n) <= len(r.p.cols) {
-				col = int(n) - 1
-			}
-		case *sql.ColumnRef:
-			for i, name := range r.p.cols {
-				if e.Table == "" && strings.EqualFold(name, e.Name) {
-					col = i
-					break
+	if r.order, err = compoundOrders(st.OrderBy, r.p.cols, r.p.colls); err != nil {
+		return nil, err
+	}
+	if x.pushed {
+		for _, part := range r.parts {
+			for i := range r.p.colls {
+				if part.p.colls[i] != r.p.colls[i] || part.affinity(i) != r.affinity(i) {
+					return nil, errNoPush
 				}
 			}
 		}
-		if col < 0 {
-			return nil, fmt.Errorf("bangdb: ORDER BY term %s does not match any column of the compound result", sql.FormatExpr(o.Expr))
-		}
-		r.order = append(r.order, compoundOrder{col, o.Desc})
 	}
-	if st.Limit != nil {
-		if r.limit, err = evalInt(st.Limit, x.args, "LIMIT"); err != nil {
-			return nil, err
-		}
-	}
-	if st.Offset != nil {
-		if r.offset, err = evalInt(st.Offset, x.args, "OFFSET"); err != nil {
-			return nil, err
-		}
-		r.offset = max(r.offset, 0)
-	}
-	return r, nil
+	r.limit, r.offset, err = x.limits(st)
+	return r, err
 }
 
-func rowKey(vals []any) string {
+// rowKey is equal for rows whose values compare equal.
+func rowKey(vals []any, colls []string) string {
 	var k []byte
-	for _, v := range vals {
-		k = append(k, numKey(v)...)
+	for i, v := range vals {
+		if i < len(colls) {
+			v = foldValue(v, colls[i])
+		}
+		k = value.AppendEqualKey(k, v)
 	}
 	return string(k)
 }
@@ -1523,7 +1076,7 @@ func (x *execCtx) runCompound(r *selectRun, sink func(vals []any) (bool, error))
 		seen := map[string]bool{}
 		out := rows[:0]
 		for _, row := range rows {
-			if k := rowKey(row); !seen[k] {
+			if k := rowKey(row, r.p.colls); !seen[k] {
 				seen[k] = true
 				out = append(out, row)
 			}
@@ -1547,11 +1100,11 @@ func (x *execCtx) runCompound(r *selectRun, sink func(vals []any) (bool, error))
 		case "INTERSECT", "EXCEPT":
 			in := map[string]bool{}
 			for _, row := range right {
-				in[rowKey(row)] = true
+				in[rowKey(row, r.p.colls)] = true
 			}
 			var out [][]any
 			for _, row := range distinct(rows) {
-				if in[rowKey(row)] == (op == "INTERSECT") {
+				if in[rowKey(row, r.p.colls)] == (op == "INTERSECT") {
 					out = append(out, row)
 				}
 			}
@@ -1559,17 +1112,10 @@ func (x *execCtx) runCompound(r *selectRun, sink func(vals []any) (bool, error))
 		}
 	}
 	if len(r.order) > 0 {
-		sort.SliceStable(rows, func(i, j int) bool {
-			for _, o := range r.order {
-				if c := value.Compare(rows[i][o.col], rows[j][o.col]); c != 0 {
-					return (c < 0) != o.desc
-				}
-			}
-			return false
-		})
+		sortStable(rows, func(a, b []any) bool { return compareCompound(r.order, a, b) < 0 })
 	}
 	if r.offset > 0 {
-		rows = rows[min(int(r.offset), len(rows)):]
+		rows = rows[min(r.offset, int64(len(rows))):]
 	}
 	if r.limit >= 0 && int64(len(rows)) > r.limit {
 		rows = rows[:r.limit]
@@ -1590,12 +1136,31 @@ func (p *selectPlan) useScanOrder(st *sql.Select) bool {
 	if l.virtual != nil {
 		return false
 	}
+	for _, l := range p.levels {
+		if l.right {
+			return false // rows without a partner come last
+		}
+	}
 	var cols []int // table column positions; -1 = rowid
+	var colls []string
 	var dirs []bool
+	c := &compiler{sc: p.sc}
 	for i, o := range st.OrderBy {
 		e := o.Expr
 		if of := p.orderBy[i]; of.outIdx >= 0 {
 			e = p.exprs[of.outIdx]
+		}
+		if o.NullsFlip {
+			return false // an index has NULLs as the smallest values
+		}
+		coll := indexCollation(c.collationOf(e))
+		colls = append(colls, coll)
+		for {
+			x, ok := e.(*sql.Collate)
+			if !ok {
+				break
+			}
+			e = x.X
 		}
 		ref, ok := e.(*sql.ColumnRef)
 		if !ok {
@@ -1608,8 +1173,8 @@ func (p *selectPlan) useScanOrder(st *sql.Select) bool {
 			dirs = append(dirs, o.Desc)
 			continue
 		}
-		idx, err := p.sc.resolve(ref.Table, ref.Name)
-		if err != nil || p.sc.cols[idx].level != 0 {
+		idx := p.sc.column(ref)
+		if idx < 0 || p.sc.cols[idx].level != 0 {
 			return false
 		}
 		col := idx - l.offset
@@ -1641,7 +1206,7 @@ func (p *selectPlan) useScanOrder(st *sql.Select) bool {
 	if len(cols) == 1 && cols[0] == -1 {
 		desc := dirs[0]
 		switch acc.kind {
-		case accFull, accRowidRange, accTimeRange:
+		case accFull, accRowidRange, accTimeRange, accRowidIn:
 			acc.reverse = desc
 			if l.t.timeColumn() >= 0 {
 				acc.desc += " (ordered by time)"
@@ -1656,12 +1221,12 @@ func (p *selectPlan) useScanOrder(st *sql.Select) bool {
 	}
 	// Index entries are ordered by (columns..., rowid), so a trailing rowid
 	// matches once every index column is used.
-	matches := func(ix *Index, from int, want []int) bool {
-		for i, c := range want {
+	matches := func(ix *Index, from int, want []int) bool { // want: positions in cols
+		for i, w := range want {
 			pos := from + i
 			switch {
-			case c == -1 && pos == len(ix.cols) && i == len(want)-1:
-			case pos >= len(ix.cols) || c == -1 || ix.cols[pos] != c:
+			case cols[w] == -1 && pos == len(ix.cols) && i == len(want)-1:
+			case pos >= len(ix.cols) || cols[w] == -1 || ix.cols[pos] != cols[w] || ix.colls[pos] != colls[w]:
 				return false
 			}
 		}
@@ -1677,11 +1242,11 @@ func (p *selectPlan) useScanOrder(st *sql.Select) bool {
 		var rest []int
 		isFixed := map[int]bool{}
 		for i, c := range cols {
-			for _, ec := range acc.ix.cols[:eqN] {
-				isFixed[i] = isFixed[i] || ec == c
+			for k, ec := range acc.ix.cols[:eqN] {
+				isFixed[i] = isFixed[i] || ec == c && acc.ix.colls[k] == colls[i]
 			}
 			if !isFixed[i] {
-				rest = append(rest, c)
+				rest = append(rest, i)
 			}
 		}
 		desc, ok := uniform(func(i int) bool { return !isFixed[i] })
@@ -1698,8 +1263,12 @@ func (p *selectPlan) useScanOrder(st *sql.Select) bool {
 		if st.Limit == nil || !ok {
 			return false
 		}
-		for _, ix := range l.t.indexes {
-			if ix.Where == "" && matches(ix, 0, cols) {
+		whole := make([]int, len(cols))
+		for i := range whole {
+			whole[i] = i
+		}
+		for _, ix := range l.indexes() {
+			if ix.Where == "" && !ix.stale && matches(ix, 0, whole) {
 				l.acc = &access{kind: accIndex, ix: ix, reverse: desc,
 					desc: fmt.Sprintf("SCAN %s USING INDEX %s (ordered by index)", l.t.Name, ix.Name)}
 				return true
@@ -1752,10 +1321,7 @@ func (x *execCtx) explainAnalyze(s sql.Stmt) (Result, error) {
 			add("CONSTANT ROW")
 		}
 		for d, l := range p.levels {
-			line := strings.Repeat("  ", d) + l.acc.desc
-			if l.left {
-				line += " (LEFT JOIN)"
-			}
+			line := strings.Repeat("  ", d) + l.acc.desc + l.joinDesc()
 			add(fmt.Sprintf("%s (loops=%d scanned=%d rows=%d)", line, l.stats.loops, l.stats.scanned, l.stats.rows))
 		}
 		if p.agg {

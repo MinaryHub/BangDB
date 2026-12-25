@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -333,5 +334,53 @@ func TestServerUserRoles(t *testing.T) {
 	}
 	if res := mustExec(t, r, "SELECT count(*) FROM t"); res.Rows[0][0] != int64(1) {
 		t.Fatalf("reader query: %v", res.Rows)
+	}
+	// TEMP objects belong to the connection: a writer may have them.
+	mustExec(t, w, "CREATE TEMP TABLE t (x INT); INSERT INTO t VALUES (7), (8); CREATE TEMP VIEW v AS SELECT sum(x) FROM t")
+	if res := mustExec(t, w, "SELECT * FROM v, main.t"); res.Rows[0][0] != int64(15) || res.Rows[0][1] != int64(1) {
+		t.Fatalf("TEMP table: %v", res.Rows)
+	}
+	if _, err := r.Exec(context.Background(), "CREATE TEMP TABLE y (x)"); !errors.Is(err, client.ErrForbidden) {
+		t.Fatalf("reader made a TEMP table: %v", err)
+	}
+	if res := mustExec(t, dial(t, addr, &client.Options{User: "writer", Password: "w"}), "SELECT x FROM t"); res.Rows[0][0] != int64(1) {
+		t.Fatalf("another connection sees the TEMP table: %v", res.Rows)
+	}
+	mustExec(t, w, "DROP TABLE temp.t")
+	if res := mustExec(t, w, "SELECT x FROM t"); res.Rows[0][0] != int64(1) {
+		t.Fatalf("after DROP TABLE temp.t: %v", res.Rows)
+	}
+	// Nobody writes files on the server.
+	_, _, addr = start(t, server.Options{})
+	file := filepath.Join(t.TempDir(), "x.db")
+	if _, err := dial(t, addr, nil).Exec(context.Background(), "VACUUM INTO ?", file); !errors.Is(err, client.ErrForbidden) {
+		t.Fatalf("VACUUM INTO through the server: %v", err)
+	}
+}
+
+// The client knows about transactions that a failed request began or ended.
+func TestInTxAfterErrors(t *testing.T) {
+	_, _, addr := start(t, server.Options{})
+	c := dial(t, addr, nil)
+	mustExec(t, c, "CREATE TABLE a (x INT UNIQUE); INSERT INTO a VALUES (1)")
+	for _, step := range []struct {
+		sql         string
+		fails, want bool
+	}{
+		{"BEGIN; INSERT INTO a VALUES (1)", true, true},
+		{"INSERT INTO a VALUES (1)", true, true},
+		{"INSERT OR ROLLBACK INTO a VALUES (1)", true, false},
+		{"INSERT OR ROLLBACK INTO a VALUES (1)", true, false},
+		{"BEGIN", false, true},
+		{"COMMIT; INSERT INTO a VALUES (1)", true, false},
+		{"SELECT 1", false, false},
+	} {
+		_, err := c.Exec(context.Background(), step.sql)
+		if (err != nil) != step.fails || err != nil && !errors.Is(err, bangdb.ErrConstraint) {
+			t.Errorf("%s: %v", step.sql, err)
+		}
+		if c.InTx() != step.want {
+			t.Errorf("%s: InTx = %v", step.sql, c.InTx())
+		}
 	}
 }

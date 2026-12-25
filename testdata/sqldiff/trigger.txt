@@ -1,0 +1,144 @@
+# Triggers and foreign keys.
+> CREATE TABLE t (id INTEGER PRIMARY KEY, v INT)
+> CREATE TABLE lg (n INTEGER PRIMARY KEY, msg TEXT)
+> CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO lg (msg) VALUES ('ins ' || NEW.id || ' ' || coalesce(NEW.v, 'null')); END
+> CREATE TRIGGER t_bu BEFORE UPDATE OF v ON t FOR EACH ROW WHEN NEW.v IS NOT OLD.v BEGIN INSERT INTO lg (msg) VALUES ('upd ' || OLD.v || '>' || NEW.v); END
+> CREATE TRIGGER t_bd BEFORE DELETE ON t BEGIN SELECT RAISE(ABORT, 'keep') WHERE OLD.v = 99; INSERT INTO lg (msg) VALUES ('del ' || OLD.id); END
+> INSERT INTO t VALUES (1, 5), (2, NULL), (3, 99)
+> UPDATE t SET v = 6 WHERE id = 1
+> UPDATE t SET v = 6 WHERE id = 1
+> UPDATE t SET id = 10 WHERE id = 2
+> DELETE FROM t WHERE id = 10
+> DELETE FROM t
+error
+> SELECT * FROM t ORDER BY id
+1 | 6
+3 | 99
+> SELECT msg FROM lg ORDER BY n
+'ins 1 5'
+'ins 2 null'
+'ins 3 99'
+'upd 5>6'
+'del 10'
+> CREATE TRIGGER t_ig BEFORE INSERT ON t WHEN NEW.v < 0 BEGIN SELECT RAISE(IGNORE); END
+> INSERT INTO t VALUES (20, -1), (21, 1)
+> SELECT id FROM t ORDER BY id
+1
+3
+21
+> CREATE TRIGGER t_up AFTER INSERT ON lg WHEN NEW.msg LIKE 'ins 3%' BEGIN UPDATE lg SET msg = upper(msg) WHERE n = NEW.n; DELETE FROM lg WHERE n = NEW.n - 1; END
+> INSERT INTO t VALUES (30, 7)
+> SELECT msg FROM lg ORDER BY n
+'ins 1 5'
+'ins 2 null'
+'ins 3 99'
+'upd 5>6'
+'del 10'
+'INS 30 7'
+> DROP TRIGGER t_ai
+> DROP TRIGGER t_ai
+error
+> DROP TRIGGER IF EXISTS t_ai
+
+# INSTEAD OF triggers.
+> CREATE TABLE base (id INTEGER PRIMARY KEY, a INT, b TEXT)
+> CREATE VIEW v AS SELECT id, a * 2 AS a2, b FROM base
+> CREATE TRIGGER v_i INSTEAD OF INSERT ON v BEGIN INSERT INTO base VALUES (NEW.id, NEW.a2 / 2, NEW.b); END
+> CREATE TRIGGER v_u INSTEAD OF UPDATE ON v BEGIN UPDATE base SET a = NEW.a2 / 2, b = NEW.b || OLD.b WHERE id = OLD.id; END
+> CREATE TRIGGER v_d INSTEAD OF DELETE ON v BEGIN DELETE FROM base WHERE id = OLD.id; END
+> INSERT INTO v VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')
+> INSERT INTO v (id) VALUES (4)
+> UPDATE v SET a2 = a2 + 2, b = 'n' WHERE id < 3
+> DELETE FROM v WHERE a2 = 30
+> SELECT * FROM base ORDER BY id
+1 | 6 | 'nx'
+2 | 11 | 'ny'
+4 | NULL | NULL
+> SELECT * FROM v ORDER BY id
+1 | 12 | 'nx'
+2 | 22 | 'ny'
+4 | NULL | NULL
+
+# Foreign keys: actions.
+> CREATE TABLE p (id INTEGER PRIMARY KEY, k TEXT UNIQUE)
+> CREATE TABLE cc (id INTEGER PRIMARY KEY, pid INT REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE)
+> CREATE TABLE cn (id INTEGER PRIMARY KEY, pk TEXT REFERENCES p (k) ON DELETE SET NULL ON UPDATE SET NULL)
+> CREATE TABLE cd (id INTEGER PRIMARY KEY, pid INT DEFAULT 1 REFERENCES p (id) ON DELETE SET DEFAULT)
+> CREATE TABLE cr (id INTEGER PRIMARY KEY, pid INT REFERENCES p (id) ON DELETE RESTRICT)
+> INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')
+> INSERT INTO cc VALUES (1, 2), (2, 3), (3, NULL)
+> INSERT INTO cn VALUES (1, 'b'), (2, 'c')
+> INSERT INTO cd VALUES (1, 2), (2, 3)
+> INSERT INTO cr VALUES (1, 4)
+> INSERT INTO cc VALUES (9, 99)
+error
+> UPDATE cc SET pid = 98 WHERE id = 1
+error
+> DELETE FROM p WHERE id = 2
+> DELETE FROM p WHERE id = 4
+error
+> UPDATE p SET id = 30, k = 'cc' WHERE id = 3
+error
+> SELECT * FROM cc ORDER BY id
+2 | 3
+3 | NULL
+> SELECT * FROM cn ORDER BY id
+1 | NULL
+2 | 'c'
+> SELECT * FROM cd ORDER BY id
+1 | 1
+2 | 3
+> SELECT * FROM p ORDER BY id
+1 | 'a'
+3 | 'c'
+4 | 'd'
+
+# Self references and checks at the end of a statement.
+> CREATE TABLE tree (id INTEGER PRIMARY KEY, up INT REFERENCES tree)
+> INSERT INTO tree VALUES (2, 1), (1, NULL), (3, 3)
+> INSERT INTO tree VALUES (5, 6)
+error
+> DELETE FROM tree WHERE id IN (1, 2)
+> SELECT * FROM tree ORDER BY id
+3 | 3
+> CREATE TABLE late (id INT REFERENCES later (id))
+> CREATE TABLE later (id INTEGER PRIMARY KEY)
+> INSERT INTO late VALUES (1)
+error
+> INSERT INTO later VALUES (1)
+> INSERT INTO late VALUES (1)
+
+# Deferred foreign keys.
+> CREATE TABLE d (id INTEGER PRIMARY KEY, pid INT REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED)
+> INSERT INTO d VALUES (1, 77)
+error
+> BEGIN
+> INSERT INTO d VALUES (1, 77)
+> COMMIT
+error
+> INSERT INTO p VALUES (77, 'late')
+> COMMIT
+> SELECT * FROM d
+1 | 77
+> BEGIN
+> DELETE FROM p WHERE id = 77
+> SAVEPOINT s
+> UPDATE d SET pid = 78
+> ROLLBACK TO s
+> COMMIT
+error
+> UPDATE d SET pid = NULL
+> COMMIT
+> SELECT * FROM d
+1 | NULL
+> SELECT count(*) FROM p WHERE id = 77
+0
+> BEGIN
+> PRAGMA defer_foreign_keys = on
+> INSERT INTO cc VALUES (50, 500)
+> INSERT INTO p VALUES (500, 'defer')
+> COMMIT
+> SELECT * FROM cc WHERE id = 50
+50 | 500
+> SELECT "from", "table", on_update, on_delete FROM pragma_foreign_key_list('cc')
+'pid' | 'p' | 'CASCADE' | 'CASCADE'

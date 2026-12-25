@@ -43,6 +43,12 @@ func (c *planCache) put(st *sql.Select, cat *Catalog, p *selectPlan) {
 	c.m[st] = cachedPlan{cat, p}
 }
 
+func (c *planCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m = nil
+}
+
 // cacheable reports whether p (planned from st) holds no run-time state.
 func (p *selectPlan) cacheable(st *sql.Select) bool {
 	if len(st.Compound) > 0 {
@@ -85,7 +91,7 @@ func (p *selectPlan) cacheable(st *sql.Select) bool {
 		return false
 	}
 	for _, l := range p.levels {
-		if l.virtual != nil || stateful(l.acc) {
+		if l.virtual != nil || l.lazy != nil || stateful(l.acc) {
 			return false
 		}
 	}
